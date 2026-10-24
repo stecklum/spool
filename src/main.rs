@@ -1,9 +1,6 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
-use tokio::{
-    sync::{Semaphore, mpsc},
-    time::sleep,
-};
+use tokio::{sync::mpsc, task::JoinSet, time::sleep};
 
 #[derive(Debug)]
 struct Event {
@@ -36,34 +33,37 @@ impl DeliveryWorker {
     }
 
     async fn run(mut self) -> Result<Vec<DeliveryReceipt>, tokio::task::JoinError> {
-        let semaphore = Arc::new(Semaphore::new(3));
-        let mut handles = Vec::new();
+        const MAX_CONCURRENT_DELIVERIES: usize = 3;
+
+        let mut tasks = JoinSet::<DeliveryReceipt>::new();
+        let mut receipts = Vec::new();
+        let mut channel_closed = false;
 
         loop {
-            let permit = Arc::clone(&semaphore)
-                .acquire_owned()
-                .await
-                .expect("semaphore should not be closed");
-
-            let Some(event) = self.receiver.recv().await else {
-                drop(permit);
+            if channel_closed && tasks.is_empty() {
                 break;
-            };
+            }
 
-            let handle = tokio::spawn(async move {
-                let _permit = permit;
+            tokio::select! {
+                event = self.receiver.recv(), if !channel_closed && tasks.len() < MAX_CONCURRENT_DELIVERIES => {
+                    match event {
+                        Some(event) => {
+                            tasks.spawn(async move {
+                                deliver_event(event).await
+                            });
+                        },
+                        None => {
+                            channel_closed = true
+                        },
+                    }
+                }
 
-                deliver_event(event).await
-            });
-
-            handles.push(handle);
-        }
-
-        let mut receipts = Vec::new();
-
-        for handle in handles {
-            let receipt = handle.await?;
-            receipts.push(receipt);
+                completed = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Some(result) = completed {
+                        receipts.push(result?);
+                    }
+                }
+            }
         }
 
         Ok(receipts)
@@ -160,9 +160,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use std::sync::Arc;
 
-    use tokio::sync::{Semaphore, TryAcquireError, mpsc};
+    use tokio::{
+        sync::{Semaphore, TryAcquireError, mpsc},
+        task::JoinSet,
+    };
 
     use crate::{DeliveryReceipt, DeliveryWorker, Event, deliver_event, produce_events};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn join_set_collects_all_task_results() {
+        let mut tasks = JoinSet::<u64>::new();
+
+        for value in [10, 20, 30] {
+            tasks.spawn(async move { value });
+        }
+
+        let mut results = Vec::new();
+
+        while let Some(result) = tasks.join_next().await {
+            results.push(result.expect("task should complete successfully"));
+        }
+
+        results.sort_unstable();
+
+        assert_eq!(results, vec![10, 20, 30]);
+        assert!(tasks.is_empty());
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn semaphore_limits_available_permits() {
@@ -454,14 +477,12 @@ mod tests {
 
         producer.await.unwrap();
 
-        for index in 0..event_count as u64 {
-            assert_eq!(
-                receipts[index as usize],
-                DeliveryReceipt {
-                    event_id: index,
-                    delivered: true
-                }
-            )
-        }
+        assert_eq!(receipts.len(), 5);
+        assert!(receipts.iter().all(|receipt| receipt.delivered));
+
+        let mut received_ids: Vec<u64> = receipts.iter().map(|receipt| receipt.event_id).collect();
+        received_ids.sort_unstable();
+
+        assert_eq!(received_ids, vec![0, 1, 2, 3, 4]);
     }
 }
