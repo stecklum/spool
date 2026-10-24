@@ -23,6 +23,25 @@ struct DeliveryReceipt {
     delivered: bool,
 }
 
+struct DeliveryWorker {
+    receiver: mpsc::Receiver<Event>,
+}
+
+impl DeliveryWorker {
+    fn new(receiver: mpsc::Receiver<Event>) -> Self {
+        Self { receiver }
+    }
+
+    async fn run(mut self) -> Vec<DeliveryReceipt> {
+        let mut receipts = Vec::new();
+        while let Some(event) = self.receiver.recv().await {
+            let receipt = deliver_event(event).await;
+            receipts.push(receipt);
+        }
+        receipts
+    }
+}
+
 async fn deliver_event(event: Event) -> DeliveryReceipt {
     println!("Delivering event #{} [{}]", event.id, event.topic);
 
@@ -40,7 +59,9 @@ async fn deliver_event(event: Event) -> DeliveryReceipt {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("SPOOL started\n");
 
-    let (sender, mut receiver) = mpsc::channel::<Event>(2);
+    let (sender, receiver) = mpsc::channel::<Event>(2);
+    let worker = DeliveryWorker::new(receiver);
+    let worker_handle = tokio::spawn(async move { worker.run().await });
 
     let events = vec![
         Event::new(1, "user.created"),
@@ -58,12 +79,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let mut receipts = Vec::new();
-
-    while let Some(event) = receiver.recv().await {
-        let receipt = deliver_event(event).await;
-        receipts.push(receipt);
-    }
+    let receipts = worker_handle.await?;
 
     producer.await?;
 
@@ -78,7 +94,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use tokio::sync::mpsc;
 
-    use crate::{DeliveryReceipt, Event, deliver_event};
+    use crate::{DeliveryReceipt, DeliveryWorker, Event, deliver_event};
 
     #[tokio::test(flavor = "current_thread")]
     async fn receives_all_events_before_channel_closes() {
@@ -231,5 +247,34 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn delivery_worker_processes_all_events() {
+        let (sender, receiver) = mpsc::channel::<Event>(3);
+        let worker = DeliveryWorker::new(receiver);
+        let worker_handle = tokio::spawn(async move { worker.run().await });
+        let event_count = 5usize;
+
+        let producer = tokio::spawn(async move {
+            for index in 0..event_count as u64 {
+                let event = Event::new(index, "test.event");
+                sender.send(event).await.expect("receiver should be open");
+            }
+        });
+
+        let receipts = worker_handle.await.unwrap();
+
+        producer.await.unwrap();
+
+        for index in 0..event_count as u64 {
+            assert_eq!(
+                receipts[index as usize],
+                DeliveryReceipt {
+                    event_id: index,
+                    delivered: true
+                }
+            )
+        }
     }
 }
