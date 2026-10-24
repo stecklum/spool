@@ -42,6 +42,22 @@ impl DeliveryWorker {
     }
 }
 
+async fn produce_events(
+    source: &'static str,
+    events: Vec<Event>,
+    sender: mpsc::Sender<Event>,
+) -> Result<usize, mpsc::error::SendError<Event>> {
+    let mut processed_events = 0usize;
+    for event in events {
+        let event_id = event.id;
+        sender.send(event).await?;
+        processed_events += 1;
+
+        println!("[{source}] Event #{event_id} queued");
+    }
+    Ok(processed_events)
+}
+
 async fn deliver_event(event: Event) -> DeliveryReceipt {
     println!("Delivering event #{} [{}]", event.id, event.topic);
 
@@ -60,32 +76,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("SPOOL started\n");
 
     let (sender, receiver) = mpsc::channel::<Event>(2);
+
+    let system_sender = sender.clone();
+    let billing_sender = sender.clone();
+    let orders_sender = sender.clone();
+
+    drop(sender);
+
     let worker = DeliveryWorker::new(receiver);
     let worker_handle = tokio::spawn(async move { worker.run().await });
 
-    let events = vec![
-        Event::new(1, "user.created"),
-        Event::new(2, "invoice.created"),
-        Event::new(3, "payment.received"),
-        Event::new(4, "shipment.initiated"),
-        Event::new(5, "shipment.completed"),
+    let system_events = vec![Event::new(1, "user.created"), Event::new(2, "user.updated")];
+
+    let billing_events = vec![
+        Event::new(3, "invoice.created"),
+        Event::new(4, "invoice.paid"),
     ];
 
-    let producer = tokio::spawn(async move {
-        for event in events {
-            let event_id = event.id;
-            sender.send(event).await.expect("receiver should be open");
-            println!("Event #{} queued", event_id);
-        }
-    });
+    let orders_events = vec![
+        Event::new(5, "order.placed"),
+        Event::new(6, "order.shipped"),
+    ];
+
+    let system_producer =
+        tokio::spawn(async move { produce_events("System", system_events, system_sender).await });
+
+    let billing_producer =
+        tokio::spawn(
+            async move { produce_events("Billing", billing_events, billing_sender).await },
+        );
+
+    let orders_producer =
+        tokio::spawn(async move { produce_events("Orders", orders_events, orders_sender).await });
 
     let receipts = worker_handle.await?;
 
-    producer.await?;
+    let producers = vec![system_producer, billing_producer, orders_producer];
 
-    let processed_events = receipts.iter().filter(|receipt| receipt.delivered).count();
+    let mut queued_count = 0;
 
-    println!("\nProcessed {processed_events} events successfully");
+    for producer in producers {
+        queued_count += producer.await??;
+    }
+
+    let delivered_count = receipts.iter().filter(|receipt| receipt.delivered).count();
+
+    println!("\n------------------------------------\n");
+    println!("Events queued: {queued_count}");
+    println!("Events delivered: {delivered_count}");
 
     Ok(())
 }
@@ -94,7 +132,64 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use tokio::sync::mpsc;
 
-    use crate::{DeliveryReceipt, DeliveryWorker, Event, deliver_event};
+    use crate::{DeliveryReceipt, DeliveryWorker, Event, deliver_event, produce_events};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn multiple_producers_deliver_all_events() {
+        let (sender, receiver) = mpsc::channel::<Event>(2);
+        let second_sender = sender.clone();
+        let worker = DeliveryWorker::new(receiver);
+        let worker_handle = tokio::spawn(worker.run());
+
+        let first_producer = tokio::spawn(produce_events(
+            "System",
+            vec![Event::new(1, "user.created"), Event::new(2, "user.updated")],
+            sender,
+        ));
+        let second_producer = tokio::spawn(produce_events(
+            "Billing",
+            vec![
+                Event::new(3, "invoice.created"),
+                Event::new(4, "invoice.paid"),
+            ],
+            second_sender,
+        ));
+
+        for producer in [first_producer, second_producer] {
+            let queued_count = producer
+                .await
+                .expect("producer task should complete successfully")
+                .expect("worker should receive all events");
+            assert_eq!(queued_count, 2);
+        }
+
+        let receipts = worker_handle
+            .await
+            .expect("worker task should complete successfully");
+
+        assert_eq!(receipts.len(), 4);
+        assert!(receipts.iter().all(|receipt| receipt.delivered));
+
+        let mut received_ids: Vec<_> = receipts.iter().map(|receipt| receipt.event_id).collect();
+        received_ids.sort_unstable();
+
+        assert_eq!(received_ids, vec![1, 2, 3, 4]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn channel_closes_after_last_sender_is_dropped() {
+        let (sender, mut receiver) = mpsc::channel::<u64>(2);
+        let second_sender = sender.clone();
+
+        assert!(!receiver.is_closed());
+
+        drop(sender);
+        assert!(!receiver.is_closed());
+
+        drop(second_sender);
+        assert!(receiver.is_closed());
+        assert_eq!(receiver.recv().await, None);
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn receives_all_events_before_channel_closes() {
