@@ -1,6 +1,9 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use tokio::{sync::mpsc, time::sleep};
+use tokio::{
+    sync::{Semaphore, mpsc},
+    time::sleep,
+};
 
 #[derive(Debug)]
 struct Event {
@@ -32,13 +35,38 @@ impl DeliveryWorker {
         Self { receiver }
     }
 
-    async fn run(mut self) -> Vec<DeliveryReceipt> {
+    async fn run(mut self) -> Result<Vec<DeliveryReceipt>, tokio::task::JoinError> {
+        let semaphore = Arc::new(Semaphore::new(3));
+        let mut handles = Vec::new();
+
+        loop {
+            let permit = Arc::clone(&semaphore)
+                .acquire_owned()
+                .await
+                .expect("semaphore should not be closed");
+
+            let Some(event) = self.receiver.recv().await else {
+                drop(permit);
+                break;
+            };
+
+            let handle = tokio::spawn(async move {
+                let _permit = permit;
+
+                deliver_event(event).await
+            });
+
+            handles.push(handle);
+        }
+
         let mut receipts = Vec::new();
-        while let Some(event) = self.receiver.recv().await {
-            let receipt = deliver_event(event).await;
+
+        for handle in handles {
+            let receipt = handle.await?;
             receipts.push(receipt);
         }
-        receipts
+
+        Ok(receipts)
     }
 }
 
@@ -109,7 +137,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let orders_producer =
         tokio::spawn(async move { produce_events("Orders", orders_events, orders_sender).await });
 
-    let receipts = worker_handle.await?;
+    let receipts = worker_handle.await??;
 
     let producers = vec![system_producer, billing_producer, orders_producer];
 
@@ -130,9 +158,69 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use tokio::sync::mpsc;
+    use std::sync::Arc;
+
+    use tokio::sync::{Semaphore, TryAcquireError, mpsc};
 
     use crate::{DeliveryReceipt, DeliveryWorker, Event, deliver_event, produce_events};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn semaphore_limits_available_permits() {
+        let semaphore = Arc::new(Semaphore::new(2));
+
+        let first_permit = Arc::clone(&semaphore)
+            .acquire_owned()
+            .await
+            .expect("semaphore should be open");
+        let _second_permit = Arc::clone(&semaphore)
+            .acquire_owned()
+            .await
+            .expect("semaphore should be open");
+
+        assert_eq!(semaphore.available_permits(), 0);
+        assert!(matches!(
+            Arc::clone(&semaphore).try_acquire_owned(),
+            Err(TryAcquireError::NoPermits)
+        ));
+
+        drop(first_permit);
+
+        assert_eq!(semaphore.available_permits(), 1);
+
+        let _replacement_permit = Arc::clone(&semaphore)
+            .try_acquire_owned()
+            .expect("dropping a permit should free capacity");
+
+        assert_eq!(semaphore.available_permits(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_worker_delivers_all_events() {
+        let (sender, receiver) = mpsc::channel::<Event>(4);
+        let worker = DeliveryWorker::new(receiver);
+        let worker_handle = tokio::spawn(worker.run());
+        let events = (1..=6).map(|id| Event::new(id, "test.event")).collect();
+        let producer = tokio::spawn(produce_events("Test", events, sender));
+
+        let queued_count = producer
+            .await
+            .expect("producer task should complete successfully")
+            .expect("worker should receive all events");
+        assert_eq!(queued_count, 6);
+
+        let receipts = worker_handle
+            .await
+            .expect("worker task should complete successfully")
+            .expect("delivery tasks should complete successfully");
+
+        assert_eq!(receipts.len(), 6);
+        assert!(receipts.iter().all(|receipt| receipt.delivered));
+
+        let mut received_ids: Vec<_> = receipts.iter().map(|receipt| receipt.event_id).collect();
+        received_ids.sort_unstable();
+
+        assert_eq!(received_ids, vec![1, 2, 3, 4, 5, 6]);
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn multiple_producers_deliver_all_events() {
@@ -165,7 +253,8 @@ mod tests {
 
         let receipts = worker_handle
             .await
-            .expect("worker task should complete successfully");
+            .expect("worker task should complete successfully")
+            .expect("delivery tasks should complete successfully");
 
         assert_eq!(receipts.len(), 4);
         assert!(receipts.iter().all(|receipt| receipt.delivered));
@@ -358,7 +447,10 @@ mod tests {
             }
         });
 
-        let receipts = worker_handle.await.unwrap();
+        let receipts = worker_handle
+            .await
+            .expect("worker task should complete successfully")
+            .expect("delivery tasks should complete successfully");
 
         producer.await.unwrap();
 
