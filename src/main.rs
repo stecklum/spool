@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use tokio::time::sleep;
+use tokio::{sync::mpsc, time::sleep};
 
 #[derive(Debug)]
 struct Event {
@@ -38,8 +38,9 @@ async fn deliver_event(event: Event) -> DeliveryReceipt {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("SPOOL started");
-    println!();
+    println!("SPOOL started\n");
+
+    let (sender, mut receiver) = mpsc::channel::<Event>(2);
 
     let events = vec![
         Event::new(1, "user.created"),
@@ -49,19 +50,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Event::new(5, "shipment.completed"),
     ];
 
-    let mut handles = Vec::new();
-
-    for event in events {
-        let handle = tokio::spawn(async move { deliver_event(event).await });
-        handles.push(handle);
-    }
+    let producer = tokio::spawn(async move {
+        for event in events {
+            let event_id = event.id;
+            sender.send(event).await.expect("receiver should be open");
+            println!("Event #{} queued", event_id);
+        }
+    });
 
     let mut receipts = Vec::new();
 
-    for handle in handles {
-        let receipt = handle.await?;
+    while let Some(event) = receiver.recv().await {
+        let receipt = deliver_event(event).await;
         receipts.push(receipt);
     }
+
+    producer.await?;
 
     let processed_events = receipts.iter().filter(|receipt| receipt.delivered).count();
 
@@ -72,7 +76,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    use tokio::sync::mpsc;
+
     use crate::{DeliveryReceipt, Event, deliver_event};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn receives_all_events_before_channel_closes() {
+        let (sender, mut receiver) = mpsc::channel::<Event>(3);
+        let events = [
+            Event::new(1, "user.created"),
+            Event::new(2, "invoice.created"),
+            Event::new(3, "payment.received"),
+        ];
+
+        for event in events {
+            sender.send(event).await.expect("receiver should be open");
+        }
+        drop(sender);
+
+        let mut received_ids = Vec::new();
+
+        while let Some(event) = receiver.recv().await {
+            received_ids.push(event.id);
+        }
+
+        assert_eq!(received_ids, vec![1, 2, 3]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bounded_channel_respects_capacity() {
+        let (sender, mut receiver) = mpsc::channel::<u64>(1);
+
+        sender.try_send(1).expect("channel should have capacity");
+
+        assert!(matches!(
+            sender.try_send(2),
+            Err(mpsc::error::TrySendError::Full(2))
+        ));
+
+        assert_eq!(receiver.recv().await, Some(1));
+
+        sender.try_send(2).expect("receiving should free capacity");
+
+        assert_eq!(receiver.recv().await, Some(2));
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn join_handle_returns_task_result() {
