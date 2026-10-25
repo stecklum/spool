@@ -75,6 +75,13 @@ impl DeliveryWorker {
 #[derive(Debug, PartialEq, Eq)]
 enum DeliveryError {
     Rejected { event_id: u64 },
+    Unavailable { event_id: u64 },
+}
+
+impl DeliveryError {
+    fn is_retryable(&self) -> bool {
+        matches!(self, Self::Unavailable { .. })
+    }
 }
 
 impl std::error::Error for DeliveryError {}
@@ -82,7 +89,12 @@ impl std::error::Error for DeliveryError {}
 impl std::fmt::Display for DeliveryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            DeliveryError::Rejected { event_id } => write!(f, "event #{event_id} was rejected"),
+            DeliveryError::Rejected { event_id } => {
+                write!(f, "event #{event_id} was rejected")
+            }
+            DeliveryError::Unavailable { event_id } => {
+                write!(f, "event #{event_id} is unavailable")
+            }
         }
     }
 }
@@ -104,12 +116,45 @@ async fn produce_events(
 }
 
 async fn deliver_event(event: Event) -> Result<DeliveryReceipt, DeliveryError> {
-    println!("Delivering event #{} [{}]", event.id, event.topic);
+    const MAX_ATTEMPTS: u32 = 3;
+    const BASE_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+    let mut attempt = 1;
+
+    loop {
+        match attempt_delivery(&event, attempt).await {
+            Ok(receipt) => return Ok(receipt),
+            Err(error) if !error.is_retryable() || attempt >= MAX_ATTEMPTS => {
+                return Err(error);
+            }
+            Err(error) => {
+                let delay = BASE_RETRY_DELAY * 2_u32.pow(attempt - 1);
+                println!("Delivery failed: {error}. Retrying in {delay:?}");
+                sleep(delay).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+async fn attempt_delivery(event: &Event, attempt: u32) -> Result<DeliveryReceipt, DeliveryError> {
+    println!(
+        "Delivering event #{} [{}], attempt: {}",
+        event.id, event.topic, attempt
+    );
 
     sleep(Duration::from_millis(300)).await;
 
     if event.topic == "simulation.reject" {
         return Err(DeliveryError::Rejected { event_id: event.id });
+    }
+
+    if event.topic == "simulation.flaky" && attempt < 3 {
+        return Err(DeliveryError::Unavailable { event_id: event.id });
+    }
+
+    if event.topic == "simulation.unavailable" {
+        return Err(DeliveryError::Unavailable { event_id: event.id });
     }
 
     println!("Event #{} delivered", event.id);
@@ -139,6 +184,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Event::new(1, "user.created"),
         Event::new(2, "user.updated"),
         Event::new(7, "simulation.reject"),
+        Event::new(8, "simulation.flaky"),
+        Event::new(9, "simulation.unavailable"),
     ];
 
     let billing_events = vec![
@@ -199,8 +246,44 @@ mod tests {
     };
 
     use crate::{
-        DeliveryError, DeliveryReceipt, DeliveryWorker, Event, deliver_event, produce_events,
+        DeliveryError, DeliveryReceipt, DeliveryWorker, Event, attempt_delivery, deliver_event,
+        produce_events,
     };
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn flaky_delivery_succeeds_after_retries() {
+        let event = Event::new(42, "simulation.flaky");
+
+        for attempt in 1..=2 {
+            assert_eq!(
+                attempt_delivery(&event, attempt).await,
+                Err(DeliveryError::Unavailable { event_id: 42 })
+            );
+        }
+
+        let expected_receipt = DeliveryReceipt {
+            event_id: 42,
+            delivered: true,
+        };
+
+        assert_eq!(attempt_delivery(&event, 3).await, Ok(expected_receipt));
+
+        let receipt = deliver_event(event)
+            .await
+            .expect("flaky delivery should eventually succeed");
+
+        assert_eq!(receipt.event_id, 42);
+        assert!(receipt.delivered);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unavailable_delivery_fails_after_max_attempts() {
+        let event = Event::new(43, "simulation.unavailable");
+
+        let result = deliver_event(event).await;
+
+        assert_eq!(result, Err(DeliveryError::Unavailable { event_id: 43 }));
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn delivery_rejection_returns_error() {
