@@ -32,10 +32,12 @@ impl DeliveryWorker {
         Self { receiver }
     }
 
-    async fn run(mut self) -> Result<Vec<DeliveryReceipt>, tokio::task::JoinError> {
+    async fn run(
+        mut self,
+    ) -> Result<Vec<Result<DeliveryReceipt, DeliveryError>>, tokio::task::JoinError> {
         const MAX_CONCURRENT_DELIVERIES: usize = 3;
 
-        let mut tasks = JoinSet::<DeliveryReceipt>::new();
+        let mut tasks = JoinSet::<Result<DeliveryReceipt, DeliveryError>>::new();
         let mut receipts = Vec::new();
         let mut channel_closed = false;
 
@@ -70,6 +72,21 @@ impl DeliveryWorker {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DeliveryError {
+    Rejected { event_id: u64 },
+}
+
+impl std::error::Error for DeliveryError {}
+
+impl std::fmt::Display for DeliveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeliveryError::Rejected { event_id } => write!(f, "event #{event_id} was rejected"),
+        }
+    }
+}
+
 async fn produce_events(
     source: &'static str,
     events: Vec<Event>,
@@ -86,17 +103,21 @@ async fn produce_events(
     Ok(processed_events)
 }
 
-async fn deliver_event(event: Event) -> DeliveryReceipt {
+async fn deliver_event(event: Event) -> Result<DeliveryReceipt, DeliveryError> {
     println!("Delivering event #{} [{}]", event.id, event.topic);
 
     sleep(Duration::from_millis(300)).await;
 
+    if event.topic == "simulation.reject" {
+        return Err(DeliveryError::Rejected { event_id: event.id });
+    }
+
     println!("Event #{} delivered", event.id);
 
-    DeliveryReceipt {
+    Ok(DeliveryReceipt {
         event_id: event.id,
         delivered: true,
-    }
+    })
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -114,7 +135,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let worker = DeliveryWorker::new(receiver);
     let worker_handle = tokio::spawn(async move { worker.run().await });
 
-    let system_events = vec![Event::new(1, "user.created"), Event::new(2, "user.updated")];
+    let system_events = vec![
+        Event::new(1, "user.created"),
+        Event::new(2, "user.updated"),
+        Event::new(7, "simulation.reject"),
+    ];
 
     let billing_events = vec![
         Event::new(3, "invoice.created"),
@@ -137,7 +162,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let orders_producer =
         tokio::spawn(async move { produce_events("Orders", orders_events, orders_sender).await });
 
-    let receipts = worker_handle.await??;
+    let outcomes = worker_handle.await??;
 
     let producers = vec![system_producer, billing_producer, orders_producer];
 
@@ -147,11 +172,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         queued_count += producer.await??;
     }
 
-    let delivered_count = receipts.iter().filter(|receipt| receipt.delivered).count();
+    let delivered_count = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+    let failed_count = outcomes.iter().filter(|outcome| outcome.is_err()).count();
+
+    for outcome in &outcomes {
+        if let Err(error) = outcome {
+            eprintln!("Delivery failed: {error}");
+        }
+    }
 
     println!("\n------------------------------------\n");
     println!("Events queued: {queued_count}");
     println!("Events delivered: {delivered_count}");
+    println!("Events failed to deliver: {failed_count}");
 
     Ok(())
 }
@@ -165,7 +198,63 @@ mod tests {
         task::JoinSet,
     };
 
-    use crate::{DeliveryReceipt, DeliveryWorker, Event, deliver_event, produce_events};
+    use crate::{
+        DeliveryError, DeliveryReceipt, DeliveryWorker, Event, deliver_event, produce_events,
+    };
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn delivery_rejection_returns_error() {
+        let event = Event::new(42, "simulation.reject");
+
+        let result = deliver_event(event).await;
+
+        assert_eq!(result, Err(DeliveryError::Rejected { event_id: 42 }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_continues_after_delivery_failure() {
+        let (sender, receiver) = mpsc::channel::<Event>(2);
+        let worker = DeliveryWorker::new(receiver);
+        let worker_handle = tokio::spawn(worker.run());
+        let events = vec![
+            Event::new(1, "user.created"),
+            Event::new(2, "simulation.reject"),
+            Event::new(3, "invoice.created"),
+        ];
+        let producer = tokio::spawn(produce_events("Test", events, sender));
+
+        let queued_count = producer
+            .await
+            .expect("producer task should complete successfully")
+            .expect("worker should receive all events");
+        assert_eq!(queued_count, 3);
+
+        let outcomes = worker_handle
+            .await
+            .expect("worker task should complete successfully")
+            .expect("a delivery failure should not stop the worker");
+
+        assert_eq!(outcomes.len(), 3);
+
+        let mut receipts = Vec::new();
+        let mut errors = Vec::new();
+
+        for outcome in outcomes {
+            match outcome {
+                Ok(receipt) => receipts.push(receipt),
+                Err(error) => errors.push(error),
+            }
+        }
+
+        assert_eq!(receipts.len(), 2);
+        assert!(receipts.iter().all(|receipt| receipt.delivered));
+
+        let mut received_ids: Vec<_> = receipts.iter().map(|receipt| receipt.event_id).collect();
+        received_ids.sort_unstable();
+
+        assert_eq!(received_ids, vec![1, 3]);
+        assert_eq!(errors, vec![DeliveryError::Rejected { event_id: 2 }]);
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn join_set_collects_all_task_results() {
@@ -231,10 +320,14 @@ mod tests {
             .expect("worker should receive all events");
         assert_eq!(queued_count, 6);
 
-        let receipts = worker_handle
+        let outcomes = worker_handle
             .await
             .expect("worker task should complete successfully")
             .expect("delivery tasks should complete successfully");
+        let receipts: Vec<DeliveryReceipt> = outcomes
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("all deliveries should succeed");
 
         assert_eq!(receipts.len(), 6);
         assert!(receipts.iter().all(|receipt| receipt.delivered));
@@ -274,10 +367,14 @@ mod tests {
             assert_eq!(queued_count, 2);
         }
 
-        let receipts = worker_handle
+        let outcomes = worker_handle
             .await
             .expect("worker task should complete successfully")
             .expect("delivery tasks should complete successfully");
+        let receipts: Vec<DeliveryReceipt> = outcomes
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("all deliveries should succeed");
 
         assert_eq!(receipts.len(), 4);
         assert!(receipts.iter().all(|receipt| receipt.delivered));
@@ -362,7 +459,7 @@ mod tests {
             topic: String::from("test.started"),
         };
 
-        let receipt = deliver_event(event).await;
+        let receipt = deliver_event(event).await.expect("delivery should succeed");
 
         assert_eq!(receipt.event_id, event_id);
         assert!(receipt.delivered);
@@ -392,21 +489,21 @@ mod tests {
         );
 
         assert_eq!(
-            user_created_receipt,
+            user_created_receipt.expect("user event delivery should succeed"),
             DeliveryReceipt {
                 event_id: 1,
                 delivered: true,
             }
         );
         assert_eq!(
-            invoice_created_receipt,
+            invoice_created_receipt.expect("invoice event delivery should succeed"),
             DeliveryReceipt {
                 event_id: 2,
                 delivered: true,
             }
         );
         assert_eq!(
-            payment_received_receipt,
+            payment_received_receipt.expect("payment event delivery should succeed"),
             DeliveryReceipt {
                 event_id: 3,
                 delivered: true,
@@ -433,7 +530,10 @@ mod tests {
         let mut receipts = Vec::new();
 
         for handle in handles {
-            let receipt = handle.await.unwrap();
+            let receipt = handle
+                .await
+                .expect("task should complete successfully")
+                .expect("delivery should succeed");
             receipts.push(receipt);
         }
 
@@ -470,10 +570,14 @@ mod tests {
             }
         });
 
-        let receipts = worker_handle
+        let outcomes = worker_handle
             .await
             .expect("worker task should complete successfully")
             .expect("delivery tasks should complete successfully");
+        let receipts: Vec<DeliveryReceipt> = outcomes
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("all deliveries should succeed");
 
         producer.await.unwrap();
 
