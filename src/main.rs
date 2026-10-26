@@ -1,6 +1,10 @@
 use std::{num::NonZeroU32, time::Duration};
 
-use tokio::{sync::mpsc, task::JoinSet, time::sleep};
+use tokio::{
+    sync::mpsc,
+    task::JoinSet,
+    time::{sleep, timeout},
+};
 
 #[derive(Debug)]
 struct Event {
@@ -76,11 +80,12 @@ impl DeliveryWorker {
 enum DeliveryError {
     Rejected { event_id: u64 },
     Unavailable { event_id: u64 },
+    TimedOut { event_id: u64 },
 }
 
 impl DeliveryError {
     fn is_retryable(&self) -> bool {
-        matches!(self, Self::Unavailable { .. })
+        matches!(self, Self::Unavailable { .. } | Self::TimedOut { .. })
     }
 }
 
@@ -94,6 +99,9 @@ impl std::fmt::Display for DeliveryError {
             }
             DeliveryError::Unavailable { event_id } => {
                 write!(f, "event #{event_id} is unavailable")
+            }
+            DeliveryError::TimedOut { event_id } => {
+                write!(f, "timeout while processing event #{event_id}")
             }
         }
     }
@@ -154,11 +162,18 @@ async fn deliver_event_with_policy(
     policy: RetryPolicy,
     mut on_attempt: impl FnMut(u32),
 ) -> Result<DeliveryReceipt, DeliveryError> {
+    const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
     let mut attempt = 1;
 
     loop {
         on_attempt(attempt);
-        match attempt_delivery(&event, attempt).await {
+
+        let attempt_result = timeout(ATTEMPT_TIMEOUT, attempt_delivery(&event, attempt))
+            .await
+            .map_err(|_| DeliveryError::TimedOut { event_id: event.id })
+            .and_then(|result| result);
+
+        match attempt_result {
             Ok(receipt) => return Ok(receipt),
             Err(error) if !error.is_retryable() => {
                 return Err(error);
@@ -196,6 +211,10 @@ async fn attempt_delivery(event: &Event, attempt: u32) -> Result<DeliveryReceipt
         return Err(DeliveryError::Unavailable { event_id: event.id });
     }
 
+    if event.topic == "simulation.timeout" {
+        sleep(Duration::from_millis(300)).await;
+    }
+
     println!("Event #{} delivered", event.id);
 
     Ok(DeliveryReceipt {
@@ -225,6 +244,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Event::new(7, "simulation.reject"),
         Event::new(8, "simulation.flaky"),
         Event::new(9, "simulation.unavailable"),
+        Event::new(10, "simulation.timeout"),
     ];
 
     let billing_events = vec![
@@ -752,5 +772,60 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(attempted, vec![1, 2, 3]);
         assert_eq!(start.elapsed(), Duration::from_millis(1500))
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn timed_out_delivery_stops_after_max_attempts() {
+        let policy = RetryPolicy::default();
+        let mut attempted = Vec::new();
+        let event = Event::new(42, "simulation.timeout");
+        let start = tokio::time::Instant::now();
+
+        let result =
+            deliver_event_with_policy(event, policy, |attempt| attempted.push(attempt)).await;
+
+        assert!(result.is_err());
+        assert_eq!(attempted, vec![1, 2, 3]);
+        assert_eq!(start.elapsed(), Duration::from_millis(2100));
+        assert_eq!(
+            result.err().unwrap(),
+            DeliveryError::TimedOut { event_id: 42 }
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn worker_continues_after_timeout() {
+        let (sender, receiver) = mpsc::channel::<Event>(3);
+
+        let worker = DeliveryWorker::new(receiver);
+        let worker_handle = tokio::spawn(async move { worker.run().await });
+
+        let events = vec![
+            Event::new(1, "user.created"),
+            Event::new(2, "user.updated"),
+            Event::new(8, "simulation.flaky"),
+            Event::new(10, "simulation.timeout"),
+        ];
+
+        let producer = tokio::spawn(async move { produce_events("System", events, sender).await });
+        let outcomes = worker_handle.await.unwrap().unwrap();
+
+        let queued_count = producer.await.unwrap().unwrap();
+
+        let delivered_count = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+        let failed_count = outcomes.iter().filter(|outcome| outcome.is_err()).count();
+
+        assert_eq!(queued_count, 4);
+        assert_eq!(delivered_count, 3);
+        assert_eq!(failed_count, 1);
+
+        let mut delivered_ids: Vec<_> = outcomes
+            .iter()
+            .filter_map(|outcome| outcome.as_ref().ok())
+            .map(|receipt| receipt.event_id)
+            .collect();
+        delivered_ids.sort_unstable();
+
+        assert_eq!(delivered_ids, vec![1, 2, 8]);
     }
 }
