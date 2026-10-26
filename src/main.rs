@@ -5,6 +5,7 @@ use tokio::{
     task::JoinSet,
     time::{sleep, timeout},
 };
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
 struct Event {
@@ -38,19 +39,27 @@ impl DeliveryWorker {
 
     async fn run(
         mut self,
+        shutdown: CancellationToken,
     ) -> Result<Vec<Result<DeliveryReceipt, DeliveryError>>, tokio::task::JoinError> {
         const MAX_CONCURRENT_DELIVERIES: usize = 3;
 
         let mut tasks = JoinSet::<Result<DeliveryReceipt, DeliveryError>>::new();
         let mut receipts = Vec::new();
         let mut channel_closed = false;
+        let mut draining = false;
 
         loop {
             if channel_closed && tasks.is_empty() {
+                println!("Delivery worker finished");
                 break;
             }
 
             tokio::select! {
+                _ = shutdown.cancelled(), if !draining => {
+                    draining = true;
+                    println!("Delivery worker draining remaining events...");
+                }
+
                 event = self.receiver.recv(), if !channel_closed && tasks.len() < MAX_CONCURRENT_DELIVERIES => {
                     match event {
                         Some(event) => {
@@ -141,14 +150,36 @@ async fn produce_events(
     source: &'static str,
     events: Vec<Event>,
     sender: mpsc::Sender<Event>,
+    shutdown: CancellationToken,
 ) -> Result<usize, mpsc::error::SendError<Event>> {
     let mut processed_events = 0usize;
     for event in events {
-        let event_id = event.id;
-        sender.send(event).await?;
-        processed_events += 1;
+        tokio::select! {
+            biased;
 
-        println!("[{source}] Event #{event_id} queued");
+            _ = shutdown.cancelled() => {
+                println!("[{source}] Producer stopped");
+                break;
+            }
+
+            reservation = sender.reserve() => {
+                match reservation {
+                    Ok(permit) => {
+                        if shutdown.is_cancelled() {
+                            println!("[{source}] Producer stopped");
+                            break;
+                        }
+
+                        let event_id = event.id;
+                        permit.send(event);
+                        processed_events += 1;
+
+                        println!("[{source}] Event #{event_id} queued");
+                    },
+                    Err(_) => return Err(mpsc::error::SendError(event)),
+                }
+            }
+        }
     }
     Ok(processed_events)
 }
@@ -235,8 +266,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     drop(sender);
 
+    let shutdown = CancellationToken::new();
+
+    let worker_shutdown = shutdown.clone();
     let worker = DeliveryWorker::new(receiver);
-    let worker_handle = tokio::spawn(async move { worker.run().await });
+    let worker_handle = tokio::spawn(async move { worker.run(worker_shutdown).await });
 
     let system_events = vec![
         Event::new(1, "user.created"),
@@ -257,16 +291,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Event::new(6, "order.shipped"),
     ];
 
-    let system_producer =
-        tokio::spawn(async move { produce_events("System", system_events, system_sender).await });
+    let system_shutdown = shutdown.clone();
+    let billing_shutdown = shutdown.clone();
+    let orders_shutdown = shutdown.clone();
+    let signal_shutdown = shutdown.clone();
 
-    let billing_producer =
-        tokio::spawn(
-            async move { produce_events("Billing", billing_events, billing_sender).await },
-        );
+    let signal_handle = tokio::spawn(async move {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => {
+                println!("Shutdown requested");
+                signal_shutdown.cancel();
+            }
+            Err(error) => {
+                eprintln!("Failed to listen for Ctrl+C: {error}");
+            }
+        }
+    });
 
-    let orders_producer =
-        tokio::spawn(async move { produce_events("Orders", orders_events, orders_sender).await });
+    let system_producer = tokio::spawn(async move {
+        produce_events("System", system_events, system_sender, system_shutdown).await
+    });
+
+    let billing_producer = tokio::spawn(async move {
+        produce_events("Billing", billing_events, billing_sender, billing_shutdown).await
+    });
+
+    let orders_producer = tokio::spawn(async move {
+        produce_events("Orders", orders_events, orders_sender, orders_shutdown).await
+    });
 
     let outcomes = worker_handle.await??;
 
@@ -277,6 +329,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for producer in producers {
         queued_count += producer.await??;
     }
+
+    signal_handle.abort();
 
     let delivered_count = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
     let failed_count = outcomes.iter().filter(|outcome| outcome.is_err()).count();
@@ -292,6 +346,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Events delivered: {delivered_count}");
     println!("Events failed to deliver: {failed_count}");
 
+    if shutdown.is_cancelled() {
+        println!("\nSPOOL stopped gracefully");
+    }
+
     Ok(())
 }
 
@@ -303,6 +361,7 @@ mod tests {
         sync::{Semaphore, TryAcquireError, mpsc},
         task::JoinSet,
     };
+    use tokio_util::sync::CancellationToken;
 
     use crate::{
         DeliveryError, DeliveryReceipt, DeliveryWorker, Event, RetryPolicy, attempt_delivery,
@@ -357,13 +416,18 @@ mod tests {
     async fn worker_continues_after_delivery_failure() {
         let (sender, receiver) = mpsc::channel::<Event>(2);
         let worker = DeliveryWorker::new(receiver);
-        let worker_handle = tokio::spawn(worker.run());
+        let worker_handle = tokio::spawn(worker.run(CancellationToken::default()));
         let events = vec![
             Event::new(1, "user.created"),
             Event::new(2, "simulation.reject"),
             Event::new(3, "invoice.created"),
         ];
-        let producer = tokio::spawn(produce_events("Test", events, sender));
+        let producer = tokio::spawn(produce_events(
+            "Test",
+            events,
+            sender,
+            CancellationToken::default(),
+        ));
 
         let queued_count = producer
             .await
@@ -452,9 +516,14 @@ mod tests {
     async fn concurrent_worker_delivers_all_events() {
         let (sender, receiver) = mpsc::channel::<Event>(4);
         let worker = DeliveryWorker::new(receiver);
-        let worker_handle = tokio::spawn(worker.run());
+        let worker_handle = tokio::spawn(worker.run(CancellationToken::default()));
         let events = (1..=6).map(|id| Event::new(id, "test.event")).collect();
-        let producer = tokio::spawn(produce_events("Test", events, sender));
+        let producer = tokio::spawn(produce_events(
+            "Test",
+            events,
+            sender,
+            CancellationToken::default(),
+        ));
 
         let queued_count = producer
             .await
@@ -485,12 +554,13 @@ mod tests {
         let (sender, receiver) = mpsc::channel::<Event>(2);
         let second_sender = sender.clone();
         let worker = DeliveryWorker::new(receiver);
-        let worker_handle = tokio::spawn(worker.run());
+        let worker_handle = tokio::spawn(worker.run(CancellationToken::default()));
 
         let first_producer = tokio::spawn(produce_events(
             "System",
             vec![Event::new(1, "user.created"), Event::new(2, "user.updated")],
             sender,
+            CancellationToken::default(),
         ));
         let second_producer = tokio::spawn(produce_events(
             "Billing",
@@ -499,6 +569,7 @@ mod tests {
                 Event::new(4, "invoice.paid"),
             ],
             second_sender,
+            CancellationToken::default(),
         ));
 
         for producer in [first_producer, second_producer] {
@@ -702,7 +773,8 @@ mod tests {
     async fn delivery_worker_processes_all_events() {
         let (sender, receiver) = mpsc::channel::<Event>(3);
         let worker = DeliveryWorker::new(receiver);
-        let worker_handle = tokio::spawn(async move { worker.run().await });
+        let worker_handle =
+            tokio::spawn(async move { worker.run(CancellationToken::default()).await });
         let event_count = 5usize;
 
         let producer = tokio::spawn(async move {
@@ -798,7 +870,8 @@ mod tests {
         let (sender, receiver) = mpsc::channel::<Event>(3);
 
         let worker = DeliveryWorker::new(receiver);
-        let worker_handle = tokio::spawn(async move { worker.run().await });
+        let worker_handle =
+            tokio::spawn(async move { worker.run(CancellationToken::default()).await });
 
         let events = vec![
             Event::new(1, "user.created"),
@@ -807,7 +880,9 @@ mod tests {
             Event::new(10, "simulation.timeout"),
         ];
 
-        let producer = tokio::spawn(async move { produce_events("System", events, sender).await });
+        let producer = tokio::spawn(async move {
+            produce_events("System", events, sender, CancellationToken::default()).await
+        });
         let outcomes = worker_handle.await.unwrap().unwrap();
 
         let queued_count = producer.await.unwrap().unwrap();
@@ -827,5 +902,37 @@ mod tests {
         delivered_ids.sort_unstable();
 
         assert_eq!(delivered_ids, vec![1, 2, 8]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancellation_stops_producer_without_dropping_queued_events() {
+        let (sender, mut receiver) = mpsc::channel::<Event>(1);
+        sender
+            .send(Event::new(1, "user.created"))
+            .await
+            .expect("channel should accept the first event");
+
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+
+        let queued_count = produce_events(
+            "Test",
+            vec![Event::new(2, "user.updated")],
+            sender,
+            shutdown,
+        )
+        .await
+        .expect("cancellation should stop the producer successfully");
+
+        assert_eq!(queued_count, 0);
+        assert!(receiver.is_closed());
+
+        let event = receiver
+            .recv()
+            .await
+            .expect("the queued event should survive cancellation");
+        assert_eq!(event.id, 1);
+        assert_eq!(event.topic, "user.created");
+        assert!(receiver.recv().await.is_none());
     }
 }
