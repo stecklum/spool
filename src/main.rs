@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{num::NonZeroU32, time::Duration};
 
 use tokio::{sync::mpsc, task::JoinSet, time::sleep};
 
@@ -99,6 +99,36 @@ impl std::fmt::Display for DeliveryError {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RetryPolicy {
+    max_attempts: NonZeroU32,
+    base_delay: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self::new(NonZeroU32::new(3).unwrap(), Duration::from_millis(200))
+    }
+}
+
+impl RetryPolicy {
+    fn new(max_attempts: NonZeroU32, base_delay: Duration) -> Self {
+        Self {
+            max_attempts,
+            base_delay,
+        }
+    }
+
+    fn delay_after(&self, failed_attempt: u32) -> Option<Duration> {
+        if failed_attempt == 0 || failed_attempt >= self.max_attempts.get() {
+            return None;
+        }
+
+        let multiplier = 2_u32.checked_pow(failed_attempt - 1)?;
+        self.base_delay.checked_mul(multiplier)
+    }
+}
+
 async fn produce_events(
     source: &'static str,
     events: Vec<Event>,
@@ -116,23 +146,32 @@ async fn produce_events(
 }
 
 async fn deliver_event(event: Event) -> Result<DeliveryReceipt, DeliveryError> {
-    const MAX_ATTEMPTS: u32 = 3;
-    const BASE_RETRY_DELAY: Duration = Duration::from_millis(200);
+    deliver_event_with_policy(event, RetryPolicy::default(), |_| {}).await
+}
 
+async fn deliver_event_with_policy(
+    event: Event,
+    policy: RetryPolicy,
+    mut on_attempt: impl FnMut(u32),
+) -> Result<DeliveryReceipt, DeliveryError> {
     let mut attempt = 1;
 
     loop {
+        on_attempt(attempt);
         match attempt_delivery(&event, attempt).await {
             Ok(receipt) => return Ok(receipt),
-            Err(error) if !error.is_retryable() || attempt >= MAX_ATTEMPTS => {
+            Err(error) if !error.is_retryable() => {
                 return Err(error);
             }
-            Err(error) => {
-                let delay = BASE_RETRY_DELAY * 2_u32.pow(attempt - 1);
-                println!("Delivery failed: {error}. Retrying in {delay:?}");
-                sleep(delay).await;
-                attempt += 1;
-            }
+            Err(error) => match policy.delay_after(attempt) {
+                Some(delay) => {
+                    println!("Delivery failed: {error}. Retrying in {delay:?}");
+                    sleep(delay).await;
+                    attempt += 1;
+                    continue;
+                }
+                None => return Err(error),
+            },
         }
     }
 }
@@ -238,7 +277,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
     use tokio::{
         sync::{Semaphore, TryAcquireError, mpsc},
@@ -246,8 +285,8 @@ mod tests {
     };
 
     use crate::{
-        DeliveryError, DeliveryReceipt, DeliveryWorker, Event, attempt_delivery, deliver_event,
-        produce_events,
+        DeliveryError, DeliveryReceipt, DeliveryWorker, Event, RetryPolicy, attempt_delivery,
+        deliver_event, deliver_event_with_policy, produce_events,
     };
 
     #[tokio::test(flavor = "current_thread")]
@@ -671,5 +710,47 @@ mod tests {
         received_ids.sort_unstable();
 
         assert_eq!(received_ids, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn retry_policy_calculates_backoff() {
+        let mut policy = RetryPolicy::default();
+
+        assert_eq!(policy.delay_after(1), Some(Duration::from_millis(200)));
+        assert_eq!(policy.delay_after(2), Some(Duration::from_millis(400)));
+        assert_eq!(policy.delay_after(3), None);
+        assert_eq!(policy.delay_after(0), None);
+
+        policy = RetryPolicy {
+            max_attempts: NonZeroU32::new(2).unwrap(),
+            base_delay: Duration::from_millis(200),
+        };
+
+        assert_eq!(policy.delay_after(1), Some(Duration::from_millis(200)));
+        assert_eq!(policy.delay_after(2), None);
+        assert_eq!(policy.delay_after(3), None);
+        assert_eq!(policy.delay_after(0), None);
+
+        policy = RetryPolicy {
+            max_attempts: NonZeroU32::new(34).unwrap(),
+            base_delay: Duration::from_millis(200),
+        };
+
+        assert_eq!(policy.delay_after(33), None);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn flaky_delivery_uses_three_attempts() {
+        let policy = RetryPolicy::default();
+        let mut attempted = Vec::new();
+        let event = Event::new(1, "simulation.flaky");
+        let start = tokio::time::Instant::now();
+
+        let result =
+            deliver_event_with_policy(event, policy, |attempt| attempted.push(attempt)).await;
+
+        assert!(result.is_ok());
+        assert_eq!(attempted, vec![1, 2, 3]);
+        assert_eq!(start.elapsed(), Duration::from_millis(1500))
     }
 }
