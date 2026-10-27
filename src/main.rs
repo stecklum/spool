@@ -1,11 +1,14 @@
 use std::{num::NonZeroU32, time::Duration};
 
+use futures_util::StreamExt;
 use tokio::{
     sync::mpsc,
     task::JoinSet,
     time::{sleep, timeout},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, time::DelayQueue};
+
+const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug)]
 struct Event {
@@ -37,54 +40,99 @@ impl DeliveryWorker {
         Self { receiver }
     }
 
+    // Der Worker wird nicht abgebrochen: Er verarbeitet bei Shutdown auch
+    // bereits angenommene Events sowie alle ausstehenden Retries.
     async fn run(
         mut self,
-        shutdown: CancellationToken,
     ) -> Result<Vec<Result<DeliveryReceipt, DeliveryError>>, tokio::task::JoinError> {
         const MAX_CONCURRENT_DELIVERIES: usize = 3;
+        const MAX_TRACKED_EVENTS: usize = 12;
 
-        let mut tasks = JoinSet::<Result<DeliveryReceipt, DeliveryError>>::new();
-        let mut receipts = Vec::new();
+        let policy = RetryPolicy::default();
+        let mut tasks = JoinSet::<AttemptOutcome>::new();
+        let mut retries = DelayQueue::<ScheduledDelivery>::new();
+        let mut outcomes = Vec::new();
         let mut channel_closed = false;
-        let mut draining = false;
 
         loop {
-            if channel_closed && tasks.is_empty() {
+            // Auch die ausstehenden Wiederholungen müssen abgearbeitet sein.
+            if channel_closed && tasks.is_empty() && retries.is_empty() {
                 println!("Delivery worker finished");
                 break;
             }
 
             tokio::select! {
-                _ = shutdown.cancelled(), if !draining => {
-                    draining = true;
-                    println!("Delivery worker draining remaining events...");
-                }
+                // Eine Task liefert ihr Event und das Ergebnis genau eines Versuchs.
+                completed = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Some(join_result) = completed {
+                        let (delivery, result) = join_result?;
 
-                event = self.receiver.recv(), if !channel_closed && tasks.len() < MAX_CONCURRENT_DELIVERIES => {
-                    match event {
-                        Some(event) => {
-                            tasks.spawn(async move {
-                                deliver_event(event).await
-                            });
-                        },
-                        None => {
-                            channel_closed = true
-                        },
+                        match result {
+                            Ok(receipt) => {
+                                // Ein endgültiges Ergebnis, keine Wiederholung.
+                                outcomes.push(Ok(receipt));
+                            }
+
+                            Err(error) if error.is_retryable() => {
+                                match policy.delay_after(delivery.attempt) {
+                                    Some(delay) => {
+                                        // Der aktuelle Versuch ist bereits beendet.
+                                        // Wir speichern das Event für den nächsten Versuch.
+                                        let next_delivery = ScheduledDelivery {
+                                            event: delivery.event,
+                                            attempt: delivery.attempt + 1,
+                                        };
+
+                                        retries.insert(next_delivery, delay);
+                                    }
+                                    None => {
+                                        // Maximale Versuchszahl erreicht.
+                                        outcomes.push(Err(error));
+                                    }
+                                }
+                            }
+
+                            Err(error) => {
+                                // Dauerhaft abgelehnt: keine Wiederholung.
+                                outcomes.push(Err(error));
+                            }
+                        }
                     }
                 }
 
-                completed = tasks.join_next(), if !tasks.is_empty() => {
-                    if let Some(result) = completed {
-                        receipts.push(result?);
+                // Ein geplanter Retry ist fällig und es ist ein Task-Platz frei.
+                expired = retries.next(),
+                    if !retries.is_empty()
+                        && tasks.len() < MAX_CONCURRENT_DELIVERIES => {
+                    if let Some(expired) = expired {
+                        let delivery = expired.into_inner();
+                        spawn_attempt(&mut tasks, delivery);
+                    }
+                }
+
+                // Nur neue Events zählen zusätzlich zum Worker-Gesamtbestand.
+                event = self.receiver.recv(),
+                    if !channel_closed
+                        && tasks.len() < MAX_CONCURRENT_DELIVERIES
+                        && tasks.len() + retries.len() < MAX_TRACKED_EVENTS => {
+                    match event {
+                        Some(event) => {
+                            spawn_attempt(
+                                &mut tasks,
+                                ScheduledDelivery { event, attempt: 1 },
+                            );
+                        }
+                        None => {
+                            channel_closed = true;
+                        }
                     }
                 }
             }
         }
 
-        Ok(receipts)
+        Ok(outcomes)
     }
 }
-
 #[derive(Debug, PartialEq, Eq)]
 enum DeliveryError {
     Rejected { event_id: u64 },
@@ -114,6 +162,12 @@ impl std::fmt::Display for DeliveryError {
             }
         }
     }
+}
+
+#[derive(Debug)]
+struct ScheduledDelivery {
+    event: Event,
+    attempt: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -184,25 +238,43 @@ async fn produce_events(
     Ok(processed_events)
 }
 
+type AttemptOutcome = (ScheduledDelivery, Result<DeliveryReceipt, DeliveryError>);
+
+fn spawn_attempt(tasks: &mut JoinSet<AttemptOutcome>, delivery: ScheduledDelivery) {
+    tasks.spawn(async move {
+        let result = attempt_with_timeout(&delivery.event, delivery.attempt).await;
+
+        (delivery, result)
+    });
+}
+
+async fn attempt_with_timeout(
+    event: &Event,
+    attempt: u32,
+) -> Result<DeliveryReceipt, DeliveryError> {
+    timeout(ATTEMPT_TIMEOUT, attempt_delivery(event, attempt))
+        .await
+        .map_err(|_| DeliveryError::TimedOut { event_id: event.id })
+        .and_then(|result| result)
+}
+
+#[cfg(test)]
 async fn deliver_event(event: Event) -> Result<DeliveryReceipt, DeliveryError> {
     deliver_event_with_policy(event, RetryPolicy::default(), |_| {}).await
 }
 
+#[cfg(test)]
 async fn deliver_event_with_policy(
     event: Event,
     policy: RetryPolicy,
     mut on_attempt: impl FnMut(u32),
 ) -> Result<DeliveryReceipt, DeliveryError> {
-    const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
     let mut attempt = 1;
 
     loop {
         on_attempt(attempt);
 
-        let attempt_result = timeout(ATTEMPT_TIMEOUT, attempt_delivery(&event, attempt))
-            .await
-            .map_err(|_| DeliveryError::TimedOut { event_id: event.id })
-            .and_then(|result| result);
+        let attempt_result = attempt_with_timeout(&event, attempt).await;
 
         match attempt_result {
             Ok(receipt) => return Ok(receipt),
@@ -228,7 +300,12 @@ async fn attempt_delivery(event: &Event, attempt: u32) -> Result<DeliveryReceipt
         event.id, event.topic, attempt
     );
 
-    sleep(Duration::from_millis(300)).await;
+    let simulated_delay = if event.topic == "simulation.timeout" {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_millis(300)
+    };
+    sleep(simulated_delay).await;
 
     if event.topic == "simulation.reject" {
         return Err(DeliveryError::Rejected { event_id: event.id });
@@ -240,10 +317,6 @@ async fn attempt_delivery(event: &Event, attempt: u32) -> Result<DeliveryReceipt
 
     if event.topic == "simulation.unavailable" {
         return Err(DeliveryError::Unavailable { event_id: event.id });
-    }
-
-    if event.topic == "simulation.timeout" {
-        sleep(Duration::from_millis(300)).await;
     }
 
     println!("Event #{} delivered", event.id);
@@ -268,9 +341,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let shutdown = CancellationToken::new();
 
-    let worker_shutdown = shutdown.clone();
     let worker = DeliveryWorker::new(receiver);
-    let worker_handle = tokio::spawn(async move { worker.run(worker_shutdown).await });
+    let worker_handle = tokio::spawn(async move { worker.run().await });
 
     let system_events = vec![
         Event::new(1, "user.created"),
@@ -332,12 +404,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     signal_handle.abort();
 
-    let delivered_count = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+    let delivered_count = outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, Ok(receipt) if receipt.delivered))
+        .count();
     let failed_count = outcomes.iter().filter(|outcome| outcome.is_err()).count();
 
     for outcome in &outcomes {
-        if let Err(error) = outcome {
-            eprintln!("Delivery failed: {error}");
+        match outcome {
+            Ok(receipt) => println!("Final receipt for event #{}", receipt.event_id),
+            Err(error) => eprintln!("Delivery failed: {error}"),
         }
     }
 
@@ -357,15 +433,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
+    use futures_util::StreamExt;
     use tokio::{
         sync::{Semaphore, TryAcquireError, mpsc},
         task::JoinSet,
     };
-    use tokio_util::sync::CancellationToken;
+    use tokio_util::{sync::CancellationToken, time::DelayQueue};
 
     use crate::{
-        DeliveryError, DeliveryReceipt, DeliveryWorker, Event, RetryPolicy, attempt_delivery,
-        deliver_event, deliver_event_with_policy, produce_events,
+        DeliveryError, DeliveryReceipt, DeliveryWorker, Event, RetryPolicy, ScheduledDelivery,
+        attempt_delivery, deliver_event, deliver_event_with_policy, produce_events,
     };
 
     #[tokio::test(flavor = "current_thread")]
@@ -416,7 +493,7 @@ mod tests {
     async fn worker_continues_after_delivery_failure() {
         let (sender, receiver) = mpsc::channel::<Event>(2);
         let worker = DeliveryWorker::new(receiver);
-        let worker_handle = tokio::spawn(worker.run(CancellationToken::default()));
+        let worker_handle = tokio::spawn(worker.run());
         let events = vec![
             Event::new(1, "user.created"),
             Event::new(2, "simulation.reject"),
@@ -516,7 +593,7 @@ mod tests {
     async fn concurrent_worker_delivers_all_events() {
         let (sender, receiver) = mpsc::channel::<Event>(4);
         let worker = DeliveryWorker::new(receiver);
-        let worker_handle = tokio::spawn(worker.run(CancellationToken::default()));
+        let worker_handle = tokio::spawn(worker.run());
         let events = (1..=6).map(|id| Event::new(id, "test.event")).collect();
         let producer = tokio::spawn(produce_events(
             "Test",
@@ -554,7 +631,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel::<Event>(2);
         let second_sender = sender.clone();
         let worker = DeliveryWorker::new(receiver);
-        let worker_handle = tokio::spawn(worker.run(CancellationToken::default()));
+        let worker_handle = tokio::spawn(worker.run());
 
         let first_producer = tokio::spawn(produce_events(
             "System",
@@ -773,8 +850,7 @@ mod tests {
     async fn delivery_worker_processes_all_events() {
         let (sender, receiver) = mpsc::channel::<Event>(3);
         let worker = DeliveryWorker::new(receiver);
-        let worker_handle =
-            tokio::spawn(async move { worker.run(CancellationToken::default()).await });
+        let worker_handle = tokio::spawn(async move { worker.run().await });
         let event_count = 5usize;
 
         let producer = tokio::spawn(async move {
@@ -870,8 +946,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel::<Event>(3);
 
         let worker = DeliveryWorker::new(receiver);
-        let worker_handle =
-            tokio::spawn(async move { worker.run(CancellationToken::default()).await });
+        let worker_handle = tokio::spawn(async move { worker.run().await });
 
         let events = vec![
             Event::new(1, "user.created"),
@@ -902,6 +977,27 @@ mod tests {
         delivered_ids.sort_unstable();
 
         assert_eq!(delivered_ids, vec![1, 2, 8]);
+    }
+
+    // Prüft nur das Queue-Verhalten, ohne simulierte Fehler-Topics.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn scheduled_retry_preserves_event_and_attempt() {
+        let mut retries = DelayQueue::<ScheduledDelivery>::new();
+        retries.insert(
+            ScheduledDelivery {
+                event: Event::new(42, "invoice.created"),
+                attempt: 2,
+            },
+            Duration::from_millis(200),
+        );
+
+        let expired = retries.next().await.expect("retry should expire");
+        let delivery = expired.into_inner();
+
+        assert_eq!(delivery.event.id, 42);
+        assert_eq!(delivery.event.topic, "invoice.created");
+        assert_eq!(delivery.attempt, 2);
+        assert!(retries.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
