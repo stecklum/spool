@@ -41,7 +41,7 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
 
 async fn attempt_delivery(event: &Event, attempt: u32) -> DeliveryOutcome {
     println!(
-        "Delivering event #{} [{}], attempt: {}",
+        "[ATTEMPT]   #{:02} | {:<22} | attempt: {}",
         event.id(),
         event.topic(),
         attempt
@@ -71,8 +71,6 @@ async fn attempt_delivery(event: &Event, attempt: u32) -> DeliveryOutcome {
             event_id: event.id(),
         });
     }
-
-    println!("Event #{} delivered", event.id());
 
     Ok(DeliveryReceipt::success(event.id()))
 }
@@ -123,7 +121,7 @@ mod tests {
                     Some(delay) => {
                         use tokio::time::sleep;
 
-                        println!("Delivery failed: {error}. Retrying in {delay:?}");
+                        println!("[RETRY]     {error} | next attempt in {delay:?}");
                         sleep(delay).await;
                         attempt += 1;
                         continue;
@@ -154,7 +152,7 @@ mod tests {
             .expect("flaky delivery should eventually succeed");
 
         assert_eq!(receipt.event_id(), 42);
-        assert!(receipt.is_delivered());
+        assert_eq!(receipt, DeliveryReceipt::success(42));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -184,7 +182,7 @@ mod tests {
         let receipt = deliver_event(event).await.expect("delivery should succeed");
 
         assert_eq!(receipt.event_id(), event_id);
-        assert!(receipt.is_delivered());
+        assert_eq!(receipt, DeliveryReceipt::success(event_id));
     }
 
     #[tokio::test(flavor = "current_thread")]

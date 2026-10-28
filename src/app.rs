@@ -2,12 +2,18 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    delivery::DeliveryOutcome, event::Event, producer::produce_events, results::collect_results,
-    worker::DeliveryWorker,
+    delivery::DeliveryOutcome,
+    dispatcher::Dispatcher,
+    event::Event,
+    producer::produce_events,
+    results::collect_results,
+    worker::{DeliveryWorker, WorkerLimits},
 };
 
+const WORKER_COUNT: usize = 3;
+
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    println!("SPOOL started\n");
+    println!("[SPOOL]     Started\n");
 
     let (sender, receiver) = mpsc::channel::<Event>(2);
     let (results_sender, results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
@@ -22,8 +28,21 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let shutdown = CancellationToken::new();
 
-    let worker = DeliveryWorker::new(receiver, results_sender);
-    let worker_handle = tokio::spawn(async move { worker.run().await });
+    let mut worker_senders = Vec::new();
+    let mut worker_handles = Vec::new();
+
+    for _ in 0..WORKER_COUNT {
+        let (sender, receiver) = mpsc::channel::<Event>(1);
+        worker_senders.push(sender);
+        let worker = DeliveryWorker::new(receiver, results_sender.clone(), WorkerLimits::new(1, 4));
+        let worker_handle = tokio::spawn(async move { worker.run().await });
+        worker_handles.push(worker_handle);
+    }
+
+    drop(results_sender);
+
+    let dispatcher = Dispatcher::new(receiver, worker_senders);
+    let dispatcher_handle = tokio::spawn(async move { dispatcher.run().await });
 
     let system_events = vec![
         Event::new(1, "user.created"),
@@ -52,11 +71,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let signal_handle = tokio::spawn(async move {
         match tokio::signal::ctrl_c().await {
             Ok(()) => {
-                println!("Shutdown requested");
+                println!("[SPOOL]     Shutdown requested; draining accepted events");
                 signal_shutdown.cancel();
             }
             Err(error) => {
-                eprintln!("Failed to listen for Ctrl+C: {error}");
+                eprintln!("[ERROR]     Failed to listen for Ctrl+C: {error}");
             }
         }
     });
@@ -73,7 +92,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         produce_events("Orders", orders_events, orders_sender, orders_shutdown).await
     });
 
-    worker_handle.await??;
+    let forwarded_count = dispatcher_handle.await??;
+
+    for handle in worker_handles {
+        handle.await??;
+    }
 
     let summary = results_handle.await?;
 
@@ -87,13 +110,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     signal_handle.abort();
 
-    println!("\n------------------------------------\n");
-    println!("Events queued: {}", queued_count);
-    println!("Events delivered: {}", summary.delivered());
-    println!("Events failed to deliver: {}", summary.failed());
+    println!("\nSPOOL | Summary\n------------------------");
+    println!("  Queued:     {:>6}", queued_count);
+    println!("  Forwarded:  {:>6}", forwarded_count);
+    println!("  Delivered:  {:>6}", summary.delivered());
+    println!("  Failed:     {:>6}", summary.failed());
 
     if shutdown.is_cancelled() {
-        println!("\nSPOOL stopped gracefully");
+        println!("\n[SPOOL]     Stopped gracefully");
     }
 
     Ok(())

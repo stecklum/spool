@@ -1,5 +1,6 @@
 mod app;
 mod delivery;
+mod dispatcher;
 mod event;
 mod producer;
 mod results;

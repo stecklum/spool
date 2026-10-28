@@ -15,7 +15,7 @@ pub(crate) async fn produce_events(
             biased;
 
             _ = shutdown.cancelled() => {
-                println!("[{source}] Producer stopped");
+                println!("[STOPPED]   Producer: {source}");
                 break;
             }
 
@@ -23,7 +23,7 @@ pub(crate) async fn produce_events(
                 match reservation {
                     Ok(permit) => {
                         if shutdown.is_cancelled() {
-                            println!("[{source}] Producer stopped");
+                            println!("[STOPPED]   Producer: {source}");
                             break;
                         }
 
@@ -31,7 +31,7 @@ pub(crate) async fn produce_events(
                         permit.send(event);
                         processed_events += 1;
 
-                        println!("[{source}] Event #{event_id} queued");
+                        println!("[QUEUED]    #{event_id:02} | source: {source}");
                     },
                     Err(_) => return Err(mpsc::error::SendError(event)),
                 }

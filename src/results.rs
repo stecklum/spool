@@ -27,11 +27,11 @@ pub(crate) async fn collect_results(
         match outcome {
             Ok(receipt) => {
                 summary.delivered += 1;
-                println!("Successfully delivered Event #{}", receipt.event_id())
+                println!("[DELIVERED] #{:02}", receipt.event_id())
             }
             Err(error) => {
                 summary.failed += 1;
-                eprintln!("Error delivering Event: {}", error)
+                eprintln!("[FAILED]    {}", error)
             }
         }
     }

@@ -11,8 +11,29 @@ use crate::{
     retry::RetryPolicy,
 };
 
-const MAX_CONCURRENT_DELIVERIES: usize = 3;
-const MAX_TRACKED_EVENTS: usize = 12;
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WorkerLimits {
+    max_concurrent: usize,
+    max_tracked: usize,
+}
+
+impl WorkerLimits {
+    pub(crate) fn new(max_concurrent: usize, max_tracked: usize) -> Self {
+        assert!(max_concurrent > 0);
+        assert!(max_tracked >= max_concurrent);
+
+        Self {
+            max_concurrent,
+            max_tracked,
+        }
+    }
+}
+
+impl Default for WorkerLimits {
+    fn default() -> Self {
+        WorkerLimits::new(3, 12)
+    }
+}
 
 #[derive(Debug)]
 pub(crate) enum WorkerError {
@@ -46,16 +67,19 @@ type AttemptOutcome = (ScheduledDelivery, Result<DeliveryReceipt, DeliveryError>
 pub(crate) struct DeliveryWorker {
     receiver: mpsc::Receiver<Event>,
     results_sender: mpsc::Sender<DeliveryOutcome>,
+    limits: WorkerLimits,
 }
 
 impl DeliveryWorker {
     pub(crate) fn new(
         receiver: mpsc::Receiver<Event>,
         results_sender: mpsc::Sender<DeliveryOutcome>,
+        limits: WorkerLimits,
     ) -> Self {
         Self {
             receiver,
             results_sender,
+            limits,
         }
     }
 
@@ -70,7 +94,6 @@ impl DeliveryWorker {
         loop {
             // Auch die ausstehenden Wiederholungen müssen abgearbeitet sein.
             if channel_closed && tasks.is_empty() && retries.is_empty() {
-                println!("Delivery worker finished");
                 break;
             }
 
@@ -106,7 +129,7 @@ impl DeliveryWorker {
                 // Ein geplanter Retry ist fällig und es ist ein Task-Platz frei.
                 expired = retries.next(),
                     if !retries.is_empty()
-                        && tasks.len() < MAX_CONCURRENT_DELIVERIES => {
+                        && tasks.len() < self.limits.max_concurrent => {
                     if let Some(expired) = expired {
                         let delivery = expired.into_inner();
                         spawn_attempt(&mut tasks, delivery);
@@ -116,8 +139,8 @@ impl DeliveryWorker {
                 // Nur neue Events zählen zusätzlich zum Worker-Gesamtbestand.
                 event = self.receiver.recv(),
                     if !channel_closed
-                        && tasks.len() < MAX_CONCURRENT_DELIVERIES
-                        && tasks.len() + retries.len() < MAX_TRACKED_EVENTS => {
+                        && tasks.len() < self.limits.max_concurrent
+                        && tasks.len() + retries.len() < self.limits.max_tracked => {
                     match event {
                         Some(event) => {
                             spawn_attempt(
@@ -160,7 +183,7 @@ mod tests {
         delivery::{DeliveryError, DeliveryOutcome},
         event::{DeliveryReceipt, Event},
         producer::produce_events,
-        worker::{DeliveryWorker, ScheduledDelivery},
+        worker::{DeliveryWorker, ScheduledDelivery, WorkerLimits},
     };
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -188,7 +211,7 @@ mod tests {
         let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
 
         let (sender, receiver) = mpsc::channel::<Event>(2);
-        let worker = DeliveryWorker::new(receiver, results_sender);
+        let worker = DeliveryWorker::new(receiver, results_sender, WorkerLimits::default());
         let worker_handle = tokio::spawn(worker.run());
 
         let collector_handle = tokio::spawn(async move {
@@ -239,12 +262,12 @@ mod tests {
         }
 
         assert_eq!(receipts.len(), 2);
-        assert!(receipts.iter().all(|receipt| receipt.is_delivered()));
+        receipts.sort_unstable_by_key(DeliveryReceipt::event_id);
 
-        let mut received_ids: Vec<_> = receipts.iter().map(|receipt| receipt.event_id()).collect();
-        received_ids.sort_unstable();
-
-        assert_eq!(received_ids, vec![1, 3]);
+        assert_eq!(
+            receipts,
+            vec![DeliveryReceipt::success(1), DeliveryReceipt::success(3)]
+        );
         assert_eq!(errors, vec![DeliveryError::Rejected { event_id: 2 }]);
     }
 
@@ -302,7 +325,7 @@ mod tests {
     async fn concurrent_worker_delivers_all_events() {
         let (sender, receiver) = mpsc::channel::<Event>(4);
         let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
-        let worker = DeliveryWorker::new(receiver, results_sender);
+        let worker = DeliveryWorker::new(receiver, results_sender, WorkerLimits::default());
         let worker_handle = tokio::spawn(worker.run());
         let collector_handle = tokio::spawn(async move {
             let mut outcomes = Vec::new();
@@ -332,18 +355,25 @@ mod tests {
             .expect("worker task should complete successfully")
             .expect("delivery tasks should complete successfully");
         let outcomes = collector_handle.await.unwrap();
-        let receipts: Vec<DeliveryReceipt> = outcomes
+        let mut receipts: Vec<DeliveryReceipt> = outcomes
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
             .expect("all deliveries should succeed");
 
         assert_eq!(receipts.len(), 6);
-        assert!(receipts.iter().all(|receipt| receipt.is_delivered()));
+        receipts.sort_unstable_by_key(DeliveryReceipt::event_id);
 
-        let mut received_ids: Vec<_> = receipts.iter().map(|receipt| receipt.event_id()).collect();
-        received_ids.sort_unstable();
-
-        assert_eq!(received_ids, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            receipts,
+            vec![
+                DeliveryReceipt::success(1),
+                DeliveryReceipt::success(2),
+                DeliveryReceipt::success(3),
+                DeliveryReceipt::success(4),
+                DeliveryReceipt::success(5),
+                DeliveryReceipt::success(6),
+            ]
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -351,7 +381,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel::<Event>(2);
         let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
         let second_sender = sender.clone();
-        let worker = DeliveryWorker::new(receiver, results_sender);
+        let worker = DeliveryWorker::new(receiver, results_sender, WorkerLimits::default());
         let worker_handle = tokio::spawn(worker.run());
         let collector_handle = tokio::spawn(async move {
             let mut outcomes = Vec::new();
@@ -394,18 +424,23 @@ mod tests {
 
         let outcomes = collector_handle.await.unwrap();
 
-        let receipts: Vec<DeliveryReceipt> = outcomes
+        let mut receipts: Vec<DeliveryReceipt> = outcomes
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
             .expect("all deliveries should succeed");
 
         assert_eq!(receipts.len(), 4);
-        assert!(receipts.iter().all(|receipt| receipt.is_delivered()));
+        receipts.sort_unstable_by_key(DeliveryReceipt::event_id);
 
-        let mut received_ids: Vec<_> = receipts.iter().map(|receipt| receipt.event_id()).collect();
-        received_ids.sort_unstable();
-
-        assert_eq!(received_ids, vec![1, 2, 3, 4]);
+        assert_eq!(
+            receipts,
+            vec![
+                DeliveryReceipt::success(1),
+                DeliveryReceipt::success(2),
+                DeliveryReceipt::success(3),
+                DeliveryReceipt::success(4),
+            ]
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -421,7 +456,7 @@ mod tests {
     async fn delivery_worker_processes_all_events() {
         let (sender, receiver) = mpsc::channel::<Event>(3);
         let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
-        let worker = DeliveryWorker::new(receiver, results_sender);
+        let worker = DeliveryWorker::new(receiver, results_sender, WorkerLimits::default());
         let worker_handle = tokio::spawn(async move { worker.run().await });
         let collector_handle = tokio::spawn(async move {
             let mut outcomes = Vec::new();
@@ -447,7 +482,7 @@ mod tests {
             .expect("worker task should complete successfully")
             .expect("delivery tasks should complete successfully");
         let outcomes = collector_handle.await.unwrap();
-        let receipts: Vec<DeliveryReceipt> = outcomes
+        let mut receipts: Vec<DeliveryReceipt> = outcomes
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
             .expect("all deliveries should succeed");
@@ -455,13 +490,18 @@ mod tests {
         producer.await.unwrap();
 
         assert_eq!(receipts.len(), 5);
-        assert!(receipts.iter().all(|receipt| receipt.is_delivered()));
+        receipts.sort_unstable_by_key(DeliveryReceipt::event_id);
 
-        let mut received_ids: Vec<u64> =
-            receipts.iter().map(|receipt| receipt.event_id()).collect();
-        received_ids.sort_unstable();
-
-        assert_eq!(received_ids, vec![0, 1, 2, 3, 4]);
+        assert_eq!(
+            receipts,
+            vec![
+                DeliveryReceipt::success(0),
+                DeliveryReceipt::success(1),
+                DeliveryReceipt::success(2),
+                DeliveryReceipt::success(3),
+                DeliveryReceipt::success(4),
+            ]
+        );
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -469,7 +509,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel::<Event>(3);
         let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
 
-        let worker = DeliveryWorker::new(receiver, results_sender);
+        let worker = DeliveryWorker::new(receiver, results_sender, WorkerLimits::default());
         let worker_handle = tokio::spawn(async move { worker.run().await });
         let collector_handle = tokio::spawn(async move {
             let mut outcomes = Vec::new();

@@ -24,23 +24,14 @@ impl Event {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct DeliveryReceipt {
     event_id: u64,
-    delivered: bool,
 }
 
 impl DeliveryReceipt {
     pub(crate) fn success(event_id: u64) -> Self {
-        Self {
-            event_id,
-            delivered: true,
-        }
+        Self { event_id }
     }
 
     pub(crate) fn event_id(&self) -> u64 {
         self.event_id
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_delivered(&self) -> bool {
-        self.delivered
     }
 }
