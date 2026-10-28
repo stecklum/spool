@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -7,6 +9,7 @@ use crate::{
     event::Event,
     producer::produce_events,
     results::collect_results,
+    transport::{ConsoleTransport, DeliveryTransport},
     worker::{DeliveryWorker, WorkerLimits},
 };
 
@@ -31,10 +34,17 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut worker_senders = Vec::new();
     let mut worker_handles = Vec::new();
 
+    let transport: Arc<dyn DeliveryTransport> = Arc::new(ConsoleTransport);
+
     for _ in 0..WORKER_COUNT {
         let (sender, receiver) = mpsc::channel::<Event>(1);
         worker_senders.push(sender);
-        let worker = DeliveryWorker::new(receiver, results_sender.clone(), WorkerLimits::new(1, 4));
+        let worker = DeliveryWorker::new(
+            receiver,
+            results_sender.clone(),
+            WorkerLimits::new(1, 4),
+            Arc::clone(&transport),
+        );
         let worker_handle = tokio::spawn(async move { worker.run().await });
         worker_handles.push(worker_handle);
     }
@@ -47,10 +57,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let system_events = vec![
         Event::new(1, "user.created"),
         Event::new(2, "user.updated"),
-        Event::new(7, "simulation.reject"),
-        Event::new(8, "simulation.flaky"),
-        Event::new(9, "simulation.unavailable"),
-        Event::new(10, "simulation.timeout"),
+        Event::new(7, "user.deleted"),
+        Event::new(8, "user.verified"),
+        Event::new(9, "account.suspended"),
+        Event::new(10, "notification.created"),
     ];
 
     let billing_events = vec![

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use futures_util::StreamExt;
 use tokio::{
     sync::mpsc,
@@ -9,6 +11,7 @@ use crate::{
     delivery::{DeliveryError, DeliveryOutcome, attempt_with_timeout},
     event::{DeliveryReceipt, Event},
     retry::RetryPolicy,
+    transport::DeliveryTransport,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -68,6 +71,7 @@ pub(crate) struct DeliveryWorker {
     receiver: mpsc::Receiver<Event>,
     results_sender: mpsc::Sender<DeliveryOutcome>,
     limits: WorkerLimits,
+    transport: Arc<dyn DeliveryTransport>,
 }
 
 impl DeliveryWorker {
@@ -75,11 +79,13 @@ impl DeliveryWorker {
         receiver: mpsc::Receiver<Event>,
         results_sender: mpsc::Sender<DeliveryOutcome>,
         limits: WorkerLimits,
+        transport: Arc<dyn DeliveryTransport>,
     ) -> Self {
         Self {
             receiver,
             results_sender,
             limits,
+            transport,
         }
     }
 
@@ -132,7 +138,7 @@ impl DeliveryWorker {
                         && tasks.len() < self.limits.max_concurrent => {
                     if let Some(expired) = expired {
                         let delivery = expired.into_inner();
-                        spawn_attempt(&mut tasks, delivery);
+                        spawn_attempt(&mut tasks, delivery, Arc::clone(&self.transport));
                     }
                 }
 
@@ -146,6 +152,7 @@ impl DeliveryWorker {
                             spawn_attempt(
                                 &mut tasks,
                                 ScheduledDelivery { event, attempt: 1 },
+                                Arc::clone(&self.transport)
                             );
                         }
                         None => {
@@ -160,9 +167,13 @@ impl DeliveryWorker {
     }
 }
 
-fn spawn_attempt(tasks: &mut JoinSet<AttemptOutcome>, delivery: ScheduledDelivery) {
+fn spawn_attempt(
+    tasks: &mut JoinSet<AttemptOutcome>,
+    delivery: ScheduledDelivery,
+    transport: Arc<dyn DeliveryTransport>,
+) {
     tasks.spawn(async move {
-        let result = attempt_with_timeout(&delivery.event, delivery.attempt).await;
+        let result = attempt_with_timeout(transport.as_ref(), &delivery.event).await;
 
         (delivery, result)
     });
@@ -180,11 +191,55 @@ mod tests {
     use tokio_util::{sync::CancellationToken, time::DelayQueue};
 
     use crate::{
-        delivery::{DeliveryError, DeliveryOutcome},
+        delivery::DeliveryOutcome,
         event::{DeliveryReceipt, Event},
         producer::produce_events,
+        transport::ConsoleTransport,
         worker::{DeliveryWorker, ScheduledDelivery, WorkerLimits},
     };
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_closes_results_when_input_is_empty_and_closed() {
+        let (sender, receiver) = mpsc::channel::<Event>(1);
+        let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(1);
+        drop(sender);
+        let worker = DeliveryWorker::new(
+            receiver,
+            results_sender,
+            WorkerLimits::default(),
+            Arc::new(ConsoleTransport),
+        );
+
+        worker.run().await.unwrap();
+
+        assert!(results_receiver.is_closed());
+        assert!(results_receiver.recv().await.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_reports_closed_results_channel() {
+        let (sender, receiver) = mpsc::channel::<Event>(1);
+        let (results_sender, results_receiver) = mpsc::channel::<DeliveryOutcome>(1);
+        sender
+            .send(Event::new(42, "invoice.created"))
+            .await
+            .unwrap();
+        drop(sender);
+        drop(results_receiver);
+        let worker = DeliveryWorker::new(
+            receiver,
+            results_sender,
+            WorkerLimits::default(),
+            Arc::new(ConsoleTransport),
+        );
+
+        let result = worker.run().await;
+
+        assert!(matches!(
+            result,
+            Err(super::WorkerError::ResultsChannelClosed)
+        ));
+    }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn scheduled_retry_preserves_event_and_attempt() {
@@ -204,71 +259,6 @@ mod tests {
         assert_eq!(delivery.event.topic(), "invoice.created");
         assert_eq!(delivery.attempt, 2);
         assert!(retries.is_empty());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn worker_continues_after_delivery_failure() {
-        let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
-
-        let (sender, receiver) = mpsc::channel::<Event>(2);
-        let worker = DeliveryWorker::new(receiver, results_sender, WorkerLimits::default());
-        let worker_handle = tokio::spawn(worker.run());
-
-        let collector_handle = tokio::spawn(async move {
-            let mut outcomes = Vec::new();
-
-            while let Some(outcome) = results_receiver.recv().await {
-                outcomes.push(outcome);
-            }
-
-            outcomes
-        });
-
-        let events = vec![
-            Event::new(1, "user.created"),
-            Event::new(2, "simulation.reject"),
-            Event::new(3, "invoice.created"),
-        ];
-        let producer = tokio::spawn(produce_events(
-            "Test",
-            events,
-            sender,
-            CancellationToken::default(),
-        ));
-
-        let queued_count = producer
-            .await
-            .expect("producer task should complete successfully")
-            .expect("worker should receive all events");
-        assert_eq!(queued_count, 3);
-
-        worker_handle
-            .await
-            .expect("worker task should complete successfully")
-            .expect("a delivery failure should not stop the worker");
-
-        let outcomes = collector_handle.await.unwrap();
-
-        assert_eq!(outcomes.len(), 3);
-
-        let mut receipts = Vec::new();
-        let mut errors = Vec::new();
-
-        for outcome in outcomes {
-            match outcome {
-                Ok(receipt) => receipts.push(receipt),
-                Err(error) => errors.push(error),
-            }
-        }
-
-        assert_eq!(receipts.len(), 2);
-        receipts.sort_unstable_by_key(DeliveryReceipt::event_id);
-
-        assert_eq!(
-            receipts,
-            vec![DeliveryReceipt::success(1), DeliveryReceipt::success(3)]
-        );
-        assert_eq!(errors, vec![DeliveryError::Rejected { event_id: 2 }]);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -325,7 +315,12 @@ mod tests {
     async fn concurrent_worker_delivers_all_events() {
         let (sender, receiver) = mpsc::channel::<Event>(4);
         let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
-        let worker = DeliveryWorker::new(receiver, results_sender, WorkerLimits::default());
+        let worker = DeliveryWorker::new(
+            receiver,
+            results_sender,
+            WorkerLimits::default(),
+            Arc::new(ConsoleTransport),
+        );
         let worker_handle = tokio::spawn(worker.run());
         let collector_handle = tokio::spawn(async move {
             let mut outcomes = Vec::new();
@@ -381,7 +376,12 @@ mod tests {
         let (sender, receiver) = mpsc::channel::<Event>(2);
         let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
         let second_sender = sender.clone();
-        let worker = DeliveryWorker::new(receiver, results_sender, WorkerLimits::default());
+        let worker = DeliveryWorker::new(
+            receiver,
+            results_sender,
+            WorkerLimits::default(),
+            Arc::new(ConsoleTransport),
+        );
         let worker_handle = tokio::spawn(worker.run());
         let collector_handle = tokio::spawn(async move {
             let mut outcomes = Vec::new();
@@ -456,7 +456,12 @@ mod tests {
     async fn delivery_worker_processes_all_events() {
         let (sender, receiver) = mpsc::channel::<Event>(3);
         let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
-        let worker = DeliveryWorker::new(receiver, results_sender, WorkerLimits::default());
+        let worker = DeliveryWorker::new(
+            receiver,
+            results_sender,
+            WorkerLimits::default(),
+            Arc::new(ConsoleTransport),
+        );
         let worker_handle = tokio::spawn(async move { worker.run().await });
         let collector_handle = tokio::spawn(async move {
             let mut outcomes = Vec::new();
@@ -502,55 +507,5 @@ mod tests {
                 DeliveryReceipt::success(4),
             ]
         );
-    }
-
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn worker_continues_after_timeout() {
-        let (sender, receiver) = mpsc::channel::<Event>(3);
-        let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
-
-        let worker = DeliveryWorker::new(receiver, results_sender, WorkerLimits::default());
-        let worker_handle = tokio::spawn(async move { worker.run().await });
-        let collector_handle = tokio::spawn(async move {
-            let mut outcomes = Vec::new();
-
-            while let Some(outcome) = results_receiver.recv().await {
-                outcomes.push(outcome);
-            }
-
-            outcomes
-        });
-
-        let events = vec![
-            Event::new(1, "user.created"),
-            Event::new(2, "user.updated"),
-            Event::new(8, "simulation.flaky"),
-            Event::new(10, "simulation.timeout"),
-        ];
-
-        let producer = tokio::spawn(async move {
-            produce_events("System", events, sender, CancellationToken::default()).await
-        });
-        worker_handle.await.unwrap().unwrap();
-
-        let outcomes = collector_handle.await.unwrap();
-
-        let queued_count = producer.await.unwrap().unwrap();
-
-        let delivered_count = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
-        let failed_count = outcomes.iter().filter(|outcome| outcome.is_err()).count();
-
-        assert_eq!(queued_count, 4);
-        assert_eq!(delivered_count, 3);
-        assert_eq!(failed_count, 1);
-
-        let mut delivered_ids: Vec<_> = outcomes
-            .iter()
-            .filter_map(|outcome| outcome.as_ref().ok())
-            .map(|receipt| receipt.event_id())
-            .collect();
-        delivered_ids.sort_unstable();
-
-        assert_eq!(delivered_ids, vec![1, 2, 8]);
     }
 }

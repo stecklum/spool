@@ -49,6 +49,67 @@ mod tests {
     use crate::{event::Event, producer::produce_events};
 
     #[tokio::test(flavor = "current_thread")]
+    async fn producer_returns_unsent_event_when_receiver_is_closed() {
+        let (sender, receiver) = mpsc::channel::<Event>(1);
+        drop(receiver);
+
+        let error = produce_events(
+            "Test",
+            vec![Event::new(42, "invoice.created")],
+            sender,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.0.id(), 42);
+        assert_eq!(error.0.topic(), "invoice.created");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancellation_takes_priority_over_available_channel_capacity() {
+        let (sender, mut receiver) = mpsc::channel::<Event>(1);
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+
+        let queued = produce_events(
+            "Test",
+            vec![Event::new(1, "user.created")],
+            sender,
+            shutdown,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(queued, 0);
+        assert!(receiver.is_closed());
+        assert!(receiver.recv().await.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancellation_interrupts_blocked_producer_and_preserves_accepted_event() {
+        let (sender, mut receiver) = mpsc::channel::<Event>(1);
+        let shutdown = CancellationToken::new();
+        let production = produce_events(
+            "Test",
+            vec![Event::new(1, "user.created"), Event::new(2, "user.updated")],
+            sender,
+            shutdown.clone(),
+        );
+        tokio::pin!(production);
+
+        assert!(futures_util::poll!(&mut production).is_pending());
+        shutdown.cancel();
+
+        assert_eq!(production.await.unwrap(), 1);
+        let accepted = receiver.recv().await.unwrap();
+        assert_eq!(accepted.id(), 1);
+        assert_eq!(accepted.topic(), "user.created");
+        assert!(receiver.is_closed());
+        assert!(receiver.recv().await.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn channel_closes_after_last_sender_is_dropped() {
         let (sender, mut receiver) = mpsc::channel::<u64>(2);
         let second_sender = sender.clone();

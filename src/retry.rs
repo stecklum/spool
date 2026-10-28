@@ -37,6 +37,23 @@ mod tests {
     use crate::retry::RetryPolicy;
 
     #[test]
+    fn retry_policy_with_one_attempt_never_schedules_retry() {
+        let policy = RetryPolicy::new(NonZeroU32::new(1).unwrap(), Duration::from_millis(200));
+
+        assert_eq!(policy.delay_after(0), None);
+        assert_eq!(policy.delay_after(1), None);
+        assert_eq!(policy.delay_after(2), None);
+    }
+
+    #[test]
+    fn retry_policy_stops_when_delay_duration_would_overflow() {
+        let policy = RetryPolicy::new(NonZeroU32::new(3).unwrap(), Duration::MAX);
+
+        assert_eq!(policy.delay_after(1), Some(Duration::MAX));
+        assert_eq!(policy.delay_after(2), None);
+    }
+
+    #[test]
     fn retry_policy_calculates_backoff() {
         let mut policy = RetryPolicy::default();
 
