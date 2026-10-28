@@ -1,15 +1,39 @@
 use futures_util::StreamExt;
-use tokio::{sync::mpsc, task::JoinSet};
+use tokio::{
+    sync::mpsc,
+    task::{JoinError, JoinSet},
+};
 use tokio_util::time::DelayQueue;
 
 use crate::{
-    delivery::{DeliveryError, attempt_with_timeout},
+    delivery::{DeliveryError, DeliveryOutcome, attempt_with_timeout},
     event::{DeliveryReceipt, Event},
     retry::RetryPolicy,
 };
 
 const MAX_CONCURRENT_DELIVERIES: usize = 3;
 const MAX_TRACKED_EVENTS: usize = 12;
+
+#[derive(Debug)]
+pub(crate) enum WorkerError {
+    TaskJoin(JoinError),
+    ResultsChannelClosed,
+}
+
+impl std::error::Error for WorkerError {}
+
+impl std::fmt::Display for WorkerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WorkerError::TaskJoin(join_error) => {
+                write!(f, "error delivering event: {};", join_error)
+            }
+            WorkerError::ResultsChannelClosed => {
+                write!(f, "results channel was unexpectedly closed")
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 struct ScheduledDelivery {
@@ -21,22 +45,26 @@ type AttemptOutcome = (ScheduledDelivery, Result<DeliveryReceipt, DeliveryError>
 
 pub(crate) struct DeliveryWorker {
     receiver: mpsc::Receiver<Event>,
+    results_sender: mpsc::Sender<DeliveryOutcome>,
 }
 
 impl DeliveryWorker {
-    pub(crate) fn new(receiver: mpsc::Receiver<Event>) -> Self {
-        Self { receiver }
+    pub(crate) fn new(
+        receiver: mpsc::Receiver<Event>,
+        results_sender: mpsc::Sender<DeliveryOutcome>,
+    ) -> Self {
+        Self {
+            receiver,
+            results_sender,
+        }
     }
 
     // Der Worker wird nicht abgebrochen: Er verarbeitet bei Shutdown auch
     // bereits angenommene Events sowie alle ausstehenden Retries.
-    pub(crate) async fn run(
-        mut self,
-    ) -> Result<Vec<Result<DeliveryReceipt, DeliveryError>>, tokio::task::JoinError> {
+    pub(crate) async fn run(mut self) -> Result<(), WorkerError> {
         let policy = RetryPolicy::default();
         let mut tasks = JoinSet::<AttemptOutcome>::new();
         let mut retries = DelayQueue::<ScheduledDelivery>::new();
-        let mut outcomes = Vec::new();
         let mut channel_closed = false;
 
         loop {
@@ -50,37 +78,27 @@ impl DeliveryWorker {
                 // Eine Task liefert ihr Event und das Ergebnis genau eines Versuchs.
                 completed = tasks.join_next(), if !tasks.is_empty() => {
                     if let Some(join_result) = completed {
-                        let (delivery, result) = join_result?;
+                        let (delivery, attempt_result) = join_result.map_err(WorkerError::TaskJoin)?;
 
-                        match result {
-                            Ok(receipt) => {
-                                // Ein endgültiges Ergebnis, keine Wiederholung.
-                                outcomes.push(Ok(receipt));
-                            }
+                        let final_outcome: Option<DeliveryOutcome> = match attempt_result {
+                            Ok(receipt) => Some(Ok(receipt)),
 
-                            Err(error) if error.is_retryable() => {
-                                match policy.delay_after(delivery.attempt) {
-                                    Some(delay) => {
-                                        // Der aktuelle Versuch ist bereits beendet.
-                                        // Wir speichern das Event für den nächsten Versuch.
-                                        let next_delivery = ScheduledDelivery {
+                            Err(error) => {
+                                if error.is_retryable() && let Some(delay) = policy.delay_after(delivery.attempt) {
+                                    let next_delivery = ScheduledDelivery {
                                             event: delivery.event,
                                             attempt: delivery.attempt + 1,
                                         };
-
-                                        retries.insert(next_delivery, delay);
-                                    }
-                                    None => {
-                                        // Maximale Versuchszahl erreicht.
-                                        outcomes.push(Err(error));
-                                    }
+                                    retries.insert(next_delivery, delay);
+                                    None
+                                } else {
+                                    Some(Err(error))
                                 }
                             }
+                        };
 
-                            Err(error) => {
-                                // Dauerhaft abgelehnt: keine Wiederholung.
-                                outcomes.push(Err(error));
-                            }
+                        if let Some(outcome) = final_outcome {
+                            self.results_sender.send(outcome).await.map_err(|_| WorkerError::ResultsChannelClosed)?
                         }
                     }
                 }
@@ -115,7 +133,7 @@ impl DeliveryWorker {
             }
         }
 
-        Ok(outcomes)
+        Ok(())
     }
 }
 
@@ -139,7 +157,7 @@ mod tests {
     use tokio_util::{sync::CancellationToken, time::DelayQueue};
 
     use crate::{
-        delivery::DeliveryError,
+        delivery::{DeliveryError, DeliveryOutcome},
         event::{DeliveryReceipt, Event},
         producer::produce_events,
         worker::{DeliveryWorker, ScheduledDelivery},
@@ -167,9 +185,22 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn worker_continues_after_delivery_failure() {
+        let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
+
         let (sender, receiver) = mpsc::channel::<Event>(2);
-        let worker = DeliveryWorker::new(receiver);
+        let worker = DeliveryWorker::new(receiver, results_sender);
         let worker_handle = tokio::spawn(worker.run());
+
+        let collector_handle = tokio::spawn(async move {
+            let mut outcomes = Vec::new();
+
+            while let Some(outcome) = results_receiver.recv().await {
+                outcomes.push(outcome);
+            }
+
+            outcomes
+        });
+
         let events = vec![
             Event::new(1, "user.created"),
             Event::new(2, "simulation.reject"),
@@ -188,10 +219,12 @@ mod tests {
             .expect("worker should receive all events");
         assert_eq!(queued_count, 3);
 
-        let outcomes = worker_handle
+        worker_handle
             .await
             .expect("worker task should complete successfully")
             .expect("a delivery failure should not stop the worker");
+
+        let outcomes = collector_handle.await.unwrap();
 
         assert_eq!(outcomes.len(), 3);
 
@@ -268,8 +301,18 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn concurrent_worker_delivers_all_events() {
         let (sender, receiver) = mpsc::channel::<Event>(4);
-        let worker = DeliveryWorker::new(receiver);
+        let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
+        let worker = DeliveryWorker::new(receiver, results_sender);
         let worker_handle = tokio::spawn(worker.run());
+        let collector_handle = tokio::spawn(async move {
+            let mut outcomes = Vec::new();
+
+            while let Some(outcome) = results_receiver.recv().await {
+                outcomes.push(outcome);
+            }
+
+            outcomes
+        });
         let events = (1..=6).map(|id| Event::new(id, "test.event")).collect();
         let producer = tokio::spawn(produce_events(
             "Test",
@@ -284,10 +327,11 @@ mod tests {
             .expect("worker should receive all events");
         assert_eq!(queued_count, 6);
 
-        let outcomes = worker_handle
+        worker_handle
             .await
             .expect("worker task should complete successfully")
             .expect("delivery tasks should complete successfully");
+        let outcomes = collector_handle.await.unwrap();
         let receipts: Vec<DeliveryReceipt> = outcomes
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
@@ -305,9 +349,19 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn multiple_producers_deliver_all_events() {
         let (sender, receiver) = mpsc::channel::<Event>(2);
+        let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
         let second_sender = sender.clone();
-        let worker = DeliveryWorker::new(receiver);
+        let worker = DeliveryWorker::new(receiver, results_sender);
         let worker_handle = tokio::spawn(worker.run());
+        let collector_handle = tokio::spawn(async move {
+            let mut outcomes = Vec::new();
+
+            while let Some(outcome) = results_receiver.recv().await {
+                outcomes.push(outcome);
+            }
+
+            outcomes
+        });
 
         let first_producer = tokio::spawn(produce_events(
             "System",
@@ -333,10 +387,13 @@ mod tests {
             assert_eq!(queued_count, 2);
         }
 
-        let outcomes = worker_handle
+        worker_handle
             .await
             .expect("worker task should complete successfully")
             .expect("delivery tasks should complete successfully");
+
+        let outcomes = collector_handle.await.unwrap();
+
         let receipts: Vec<DeliveryReceipt> = outcomes
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
@@ -363,8 +420,19 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn delivery_worker_processes_all_events() {
         let (sender, receiver) = mpsc::channel::<Event>(3);
-        let worker = DeliveryWorker::new(receiver);
+        let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
+        let worker = DeliveryWorker::new(receiver, results_sender);
         let worker_handle = tokio::spawn(async move { worker.run().await });
+        let collector_handle = tokio::spawn(async move {
+            let mut outcomes = Vec::new();
+
+            while let Some(outcome) = results_receiver.recv().await {
+                outcomes.push(outcome);
+            }
+
+            outcomes
+        });
+
         let event_count = 5usize;
 
         let producer = tokio::spawn(async move {
@@ -374,10 +442,11 @@ mod tests {
             }
         });
 
-        let outcomes = worker_handle
+        worker_handle
             .await
             .expect("worker task should complete successfully")
             .expect("delivery tasks should complete successfully");
+        let outcomes = collector_handle.await.unwrap();
         let receipts: Vec<DeliveryReceipt> = outcomes
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
@@ -398,9 +467,19 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn worker_continues_after_timeout() {
         let (sender, receiver) = mpsc::channel::<Event>(3);
+        let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
 
-        let worker = DeliveryWorker::new(receiver);
+        let worker = DeliveryWorker::new(receiver, results_sender);
         let worker_handle = tokio::spawn(async move { worker.run().await });
+        let collector_handle = tokio::spawn(async move {
+            let mut outcomes = Vec::new();
+
+            while let Some(outcome) = results_receiver.recv().await {
+                outcomes.push(outcome);
+            }
+
+            outcomes
+        });
 
         let events = vec![
             Event::new(1, "user.created"),
@@ -412,7 +491,9 @@ mod tests {
         let producer = tokio::spawn(async move {
             produce_events("System", events, sender, CancellationToken::default()).await
         });
-        let outcomes = worker_handle.await.unwrap().unwrap();
+        worker_handle.await.unwrap().unwrap();
+
+        let outcomes = collector_handle.await.unwrap();
 
         let queued_count = producer.await.unwrap().unwrap();
 

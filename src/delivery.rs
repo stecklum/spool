@@ -35,9 +35,11 @@ impl std::fmt::Display for DeliveryError {
     }
 }
 
+pub(crate) type DeliveryOutcome = Result<DeliveryReceipt, DeliveryError>;
+
 const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
 
-async fn attempt_delivery(event: &Event, attempt: u32) -> Result<DeliveryReceipt, DeliveryError> {
+async fn attempt_delivery(event: &Event, attempt: u32) -> DeliveryOutcome {
     println!(
         "Delivering event #{} [{}], attempt: {}",
         event.id(),
@@ -75,10 +77,7 @@ async fn attempt_delivery(event: &Event, attempt: u32) -> Result<DeliveryReceipt
     Ok(DeliveryReceipt::success(event.id()))
 }
 
-pub(crate) async fn attempt_with_timeout(
-    event: &Event,
-    attempt: u32,
-) -> Result<DeliveryReceipt, DeliveryError> {
+pub(crate) async fn attempt_with_timeout(event: &Event, attempt: u32) -> DeliveryOutcome {
     timeout(ATTEMPT_TIMEOUT, attempt_delivery(event, attempt))
         .await
         .map_err(|_| DeliveryError::TimedOut {
@@ -92,12 +91,12 @@ mod tests {
     use std::time::Duration;
 
     use crate::{
-        delivery::{DeliveryError, attempt_delivery, attempt_with_timeout},
+        delivery::{DeliveryError, DeliveryOutcome, attempt_delivery, attempt_with_timeout},
         event::{DeliveryReceipt, Event},
         retry::RetryPolicy,
     };
 
-    async fn deliver_event(event: Event) -> Result<DeliveryReceipt, DeliveryError> {
+    async fn deliver_event(event: Event) -> DeliveryOutcome {
         use crate::retry::RetryPolicy;
 
         deliver_event_with_policy(event, RetryPolicy::default(), |_| {}).await
@@ -107,7 +106,7 @@ mod tests {
         event: Event,
         policy: RetryPolicy,
         mut on_attempt: impl FnMut(u32),
-    ) -> Result<DeliveryReceipt, DeliveryError> {
+    ) -> DeliveryOutcome {
         let mut attempt = 1;
 
         loop {

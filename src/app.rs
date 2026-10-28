@@ -1,12 +1,18 @@
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::{event::Event, producer::produce_events, worker::DeliveryWorker};
+use crate::{
+    delivery::DeliveryOutcome, event::Event, producer::produce_events, results::collect_results,
+    worker::DeliveryWorker,
+};
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("SPOOL started\n");
 
     let (sender, receiver) = mpsc::channel::<Event>(2);
+    let (results_sender, results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
+
+    let results_handle = tokio::spawn(collect_results(results_receiver));
 
     let system_sender = sender.clone();
     let billing_sender = sender.clone();
@@ -16,7 +22,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let shutdown = CancellationToken::new();
 
-    let worker = DeliveryWorker::new(receiver);
+    let worker = DeliveryWorker::new(receiver, results_sender);
     let worker_handle = tokio::spawn(async move { worker.run().await });
 
     let system_events = vec![
@@ -67,7 +73,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         produce_events("Orders", orders_events, orders_sender, orders_shutdown).await
     });
 
-    let outcomes = worker_handle.await??;
+    worker_handle.await??;
+
+    let summary = results_handle.await?;
 
     let producers = vec![system_producer, billing_producer, orders_producer];
 
@@ -79,23 +87,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     signal_handle.abort();
 
-    let delivered_count = outcomes
-        .iter()
-        .filter(|outcome| matches!(outcome, Ok(receipt) if receipt.is_delivered()))
-        .count();
-    let failed_count = outcomes.iter().filter(|outcome| outcome.is_err()).count();
-
-    for outcome in &outcomes {
-        match outcome {
-            Ok(receipt) => println!("Final receipt for event #{}", receipt.event_id()),
-            Err(error) => eprintln!("Delivery failed: {error}"),
-        }
-    }
-
     println!("\n------------------------------------\n");
-    println!("Events queued: {queued_count}");
-    println!("Events delivered: {delivered_count}");
-    println!("Events failed to deliver: {failed_count}");
+    println!("Events queued: {}", queued_count);
+    println!("Events delivered: {}", summary.delivered());
+    println!("Events failed to deliver: {}", summary.failed());
 
     if shutdown.is_cancelled() {
         println!("\nSPOOL stopped gracefully");

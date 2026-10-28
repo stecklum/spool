@@ -39,6 +39,7 @@ impl DeliveryReceipt {
         self.event_id
     }
 
+    #[cfg(test)]
     pub(crate) fn is_delivered(&self) -> bool {
         self.delivered
     }
