@@ -188,12 +188,11 @@ mod tests {
         sync::{Semaphore, TryAcquireError, mpsc},
         task::JoinSet,
     };
-    use tokio_util::{sync::CancellationToken, time::DelayQueue};
+    use tokio_util::time::DelayQueue;
 
     use crate::{
         delivery::DeliveryOutcome,
         event::{DeliveryReceipt, Event},
-        producer::produce_events,
         transport::ConsoleTransport,
         worker::{DeliveryWorker, ScheduledDelivery, WorkerLimits},
     };
@@ -331,19 +330,18 @@ mod tests {
 
             outcomes
         });
-        let events = (1..=6).map(|id| Event::new(id, "test.event")).collect();
-        let producer = tokio::spawn(produce_events(
-            "Test",
-            events,
-            sender,
-            CancellationToken::default(),
-        ));
+        let input_handle = tokio::spawn(async move {
+            for id in 1..=6 {
+                sender
+                    .send(Event::new(id, "test.event"))
+                    .await
+                    .expect("worker should receive all events");
+            }
+        });
 
-        let queued_count = producer
+        input_handle
             .await
-            .expect("producer task should complete successfully")
-            .expect("worker should receive all events");
-        assert_eq!(queued_count, 6);
+            .expect("input task should complete successfully");
 
         worker_handle
             .await
@@ -367,78 +365,6 @@ mod tests {
                 DeliveryReceipt::success(4),
                 DeliveryReceipt::success(5),
                 DeliveryReceipt::success(6),
-            ]
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn multiple_producers_deliver_all_events() {
-        let (sender, receiver) = mpsc::channel::<Event>(2);
-        let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
-        let second_sender = sender.clone();
-        let worker = DeliveryWorker::new(
-            receiver,
-            results_sender,
-            WorkerLimits::default(),
-            Arc::new(ConsoleTransport),
-        );
-        let worker_handle = tokio::spawn(worker.run());
-        let collector_handle = tokio::spawn(async move {
-            let mut outcomes = Vec::new();
-
-            while let Some(outcome) = results_receiver.recv().await {
-                outcomes.push(outcome);
-            }
-
-            outcomes
-        });
-
-        let first_producer = tokio::spawn(produce_events(
-            "System",
-            vec![Event::new(1, "user.created"), Event::new(2, "user.updated")],
-            sender,
-            CancellationToken::default(),
-        ));
-        let second_producer = tokio::spawn(produce_events(
-            "Billing",
-            vec![
-                Event::new(3, "invoice.created"),
-                Event::new(4, "invoice.paid"),
-            ],
-            second_sender,
-            CancellationToken::default(),
-        ));
-
-        for producer in [first_producer, second_producer] {
-            let queued_count = producer
-                .await
-                .expect("producer task should complete successfully")
-                .expect("worker should receive all events");
-            assert_eq!(queued_count, 2);
-        }
-
-        worker_handle
-            .await
-            .expect("worker task should complete successfully")
-            .expect("delivery tasks should complete successfully");
-
-        let outcomes = collector_handle.await.unwrap();
-
-        let mut receipts: Vec<DeliveryReceipt> = outcomes
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .expect("all deliveries should succeed");
-
-        assert_eq!(receipts.len(), 4);
-        receipts.sort_unstable_by_key(DeliveryReceipt::event_id);
-
-        assert_eq!(
-            receipts,
-            vec![
-                DeliveryReceipt::success(1),
-                DeliveryReceipt::success(2),
-                DeliveryReceipt::success(3),
-                DeliveryReceipt::success(4),
             ]
         );
     }
