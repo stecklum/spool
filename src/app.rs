@@ -9,7 +9,7 @@ use crate::{
     dispatcher::Dispatcher,
     event::Event,
     results::collect_results,
-    transport::{ConsoleTransport, DeliveryTransport},
+    transport::{ConsoleTransport, DeliveryTransport, HttpTransport},
     worker::{DeliveryWorker, WorkerLimits},
 };
 
@@ -27,7 +27,27 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut worker_senders = Vec::new();
     let mut worker_handles = Vec::new();
 
-    let transport: Arc<dyn DeliveryTransport> = Arc::new(ConsoleTransport);
+    let transport: Arc<dyn DeliveryTransport> = match std::env::var("SPOOL_DELIVERY_URL") {
+        Ok(delivery_url) => {
+            let url = reqwest::Url::parse(&delivery_url)?;
+
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return Err("invalid delivery URL".into());
+            }
+
+            let transport = HttpTransport::new(url)?;
+
+            Arc::new(transport)
+        }
+        Err(error) => match error {
+            std::env::VarError::NotPresent => Arc::new(ConsoleTransport),
+            std::env::VarError::NotUnicode(..) => return Err(Box::new(error)),
+        },
+    };
 
     for _ in 0..WORKER_COUNT {
         let (sender, receiver) = mpsc::channel::<Event>(1);

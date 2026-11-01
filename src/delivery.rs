@@ -10,11 +10,13 @@ use crate::{
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DeliveryError {
     TimedOut { event_id: u64 },
+    Rejected { event_id: u64, status: u16 },
+    Unavailable { event_id: u64, status: Option<u16> },
 }
 
 impl DeliveryError {
     pub(crate) fn is_retryable(&self) -> bool {
-        matches!(self, Self::TimedOut { .. })
+        matches!(self, Self::TimedOut { .. } | Self::Unavailable { .. })
     }
 }
 
@@ -23,8 +25,26 @@ impl std::error::Error for DeliveryError {}
 impl std::fmt::Display for DeliveryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            DeliveryError::TimedOut { event_id } => {
-                write!(f, "timeout while processing event #{event_id}")
+            Self::TimedOut { event_id } => {
+                write!(f, "event #{event_id} timed out")
+            }
+            Self::Rejected { event_id, status } => {
+                write!(f, "event #{event_id} rejected by receiver (HTTP {status})")
+            }
+            Self::Unavailable {
+                event_id,
+                status: Some(status),
+            } => {
+                write!(
+                    f,
+                    "event #{event_id} temporarily unavailable (HTTP {status})"
+                )
+            }
+            Self::Unavailable {
+                event_id,
+                status: None,
+            } => {
+                write!(f, "event #{event_id} delivery failed: no HTTP response")
             }
         }
     }

@@ -20,6 +20,7 @@ ARCHIVE="$ARCHIVE_DIR/$ARCHIVE"
 INCLUDE=(
     "src"
     "tests"
+    "examples"
     "Cargo.toml"
     "Cargo.lock"
     "README.md"

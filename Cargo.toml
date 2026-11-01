@@ -10,3 +10,5 @@ futures-util = "0.3.34"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1.54.1", features = ["macros", "net", "rt", "signal", "sync", "test-util", "time"] }
 tokio-util = { version = "0.7.20", features = ["rt", "time"] }
+reqwest = { version = "0.13.5", features = ["json"] }
+
