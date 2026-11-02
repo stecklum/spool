@@ -3,9 +3,12 @@ mod app;
 mod delivery;
 mod dispatcher;
 mod event;
+#[cfg(test)]
 mod journal;
 mod results;
 mod retry;
+#[cfg(test)]
+mod storage;
 mod transport;
 mod worker;
 

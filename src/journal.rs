@@ -1,3 +1,5 @@
+use std::fmt::Display;
+
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
@@ -5,6 +7,15 @@ use tokio::io::AsyncWriteExt;
 pub(crate) enum JournalError {
     Serialization(serde_json::Error),
     Io(std::io::Error),
+}
+
+impl Display for JournalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            JournalError::Serialization(err) => write!(f, "serialization error: {}", err),
+            JournalError::Io(err) => write!(f, "I/O error: {}", err),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
