@@ -181,19 +181,28 @@ fn spawn_attempt(
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
+    use axum::{Router, extract::State, http::StatusCode, routing::post};
     use futures_util::StreamExt;
     use tokio::{
         sync::{Semaphore, TryAcquireError, mpsc},
         task::JoinSet,
+        time::timeout,
     };
     use tokio_util::time::DelayQueue;
 
     use crate::{
-        delivery::DeliveryOutcome,
+        delivery::{DeliveryError, DeliveryOutcome},
         event::{DeliveryReceipt, Event},
-        transport::ConsoleTransport,
+        test_support::TestServer,
+        transport::{ConsoleTransport, DeliveryTransport, HttpTransport},
         worker::{DeliveryWorker, ScheduledDelivery, WorkerLimits},
     };
 
@@ -432,6 +441,110 @@ mod tests {
                 DeliveryReceipt::success(3),
                 DeliveryReceipt::success(4),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_retries_temporary_http_failure() {
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .route(
+                "/deliver",
+                post(|State(count): State<Arc<AtomicUsize>>| async move {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    StatusCode::SERVICE_UNAVAILABLE
+                }),
+            )
+            .with_state(Arc::clone(&request_count));
+        let server = TestServer::start(router).await;
+        let transport: Arc<dyn DeliveryTransport> =
+            Arc::new(HttpTransport::new(server.endpoint.clone()).unwrap());
+        let (event_tx, event_rx) = mpsc::channel::<Event>(1);
+        let (results_tx, mut results_rx) = mpsc::channel::<DeliveryOutcome>(4);
+        let worker = DeliveryWorker::new(event_rx, results_tx, WorkerLimits::new(1, 4), transport);
+        let worker_handle = tokio::spawn(worker.run());
+
+        event_tx
+            .send(Event::new(42, "invoice.created"))
+            .await
+            .unwrap();
+        drop(event_tx);
+        let result = timeout(Duration::from_secs(5), results_rx.recv())
+            .await
+            .expect("worker did not produce a result")
+            .expect("results channel closed without a result");
+        timeout(Duration::from_secs(5), worker_handle)
+            .await
+            .expect("worker did not finish")
+            .expect("worker task panicked")
+            .expect("worker failed");
+        timeout(Duration::from_secs(5), server.shutdown())
+            .await
+            .expect("test server did not shut down");
+
+        assert_eq!(request_count.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            result,
+            Err(DeliveryError::Unavailable {
+                event_id: 42,
+                status: Some(503),
+            })
+        );
+        assert_eq!(
+            results_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_does_not_retry_rejected_event() {
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .route(
+                "/deliver",
+                post(|State(count): State<Arc<AtomicUsize>>| async move {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    StatusCode::BAD_REQUEST
+                }),
+            )
+            .with_state(Arc::clone(&request_count));
+        let server = TestServer::start(router).await;
+        let transport: Arc<dyn DeliveryTransport> =
+            Arc::new(HttpTransport::new(server.endpoint.clone()).unwrap());
+        let (event_tx, event_rx) = mpsc::channel::<Event>(1);
+        let (results_tx, mut results_rx) = mpsc::channel::<DeliveryOutcome>(4);
+        let worker = DeliveryWorker::new(event_rx, results_tx, WorkerLimits::new(1, 4), transport);
+        let worker_handle = tokio::spawn(worker.run());
+
+        event_tx
+            .send(Event::new(42, "invoice.created"))
+            .await
+            .unwrap();
+        drop(event_tx);
+        let result = timeout(Duration::from_secs(5), results_rx.recv())
+            .await
+            .expect("worker did not produce a result")
+            .expect("results channel closed without a result");
+        timeout(Duration::from_secs(5), worker_handle)
+            .await
+            .expect("worker did not finish")
+            .expect("worker task panicked")
+            .expect("worker failed");
+        timeout(Duration::from_secs(5), server.shutdown())
+            .await
+            .expect("test server did not shut down");
+
+        assert_eq!(request_count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            result,
+            Err(DeliveryError::Rejected {
+                event_id: 42,
+                status: 400,
+            })
+        );
+        assert_eq!(
+            results_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
         );
     }
 }

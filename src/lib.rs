@@ -8,4 +8,7 @@ mod retry;
 mod transport;
 mod worker;
 
+#[cfg(test)]
+mod test_support;
+
 pub use app::run;
