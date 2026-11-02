@@ -9,6 +9,7 @@ use crate::{
     dispatcher::Dispatcher,
     event::Event,
     results::collect_results,
+    storage::StorageWriter,
     transport::{ConsoleTransport, DeliveryTransport, HttpTransport},
     worker::{DeliveryWorker, WorkerLimits},
 };
@@ -49,6 +50,19 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
     };
 
+    let path = std::path::Path::new("events.jsonl");
+
+    match tokio::fs::metadata(path).await {
+        Ok(metadata) if metadata.len() > 0 => {
+            return Err("existing journal requires recovery (chapter 25)".into());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let (storage_handle, writer_handle) = StorageWriter::start_writer(path).await?;
+
     for _ in 0..WORKER_COUNT {
         let (sender, receiver) = mpsc::channel::<Event>(1);
         worker_senders.push(sender);
@@ -66,6 +80,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let dispatcher = Dispatcher::new(receiver, worker_senders);
     let dispatcher_handle = tokio::spawn(async move { dispatcher.run().await });
+
     let signal_shutdown = shutdown.clone();
 
     let signal_handle = tokio::spawn(async move {
@@ -81,7 +96,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let server_shutdown = shutdown.clone();
-    let server_result = api::run(sender, server_shutdown).await;
+    let server_result = api::run(sender, server_shutdown, storage_handle).await;
+    writer_handle.await?;
 
     let forwarded_count = dispatcher_handle.await??;
 
