@@ -24,8 +24,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (sender, receiver) = mpsc::channel::<Event>(2);
     let (results_sender, results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
 
-    let results_handle = tokio::spawn(collect_results(results_receiver));
-
     let mut worker_senders = Vec::new();
     let mut worker_handles = Vec::new();
 
@@ -55,6 +53,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let recovered = recover(path).await?;
 
     let (storage_handle, writer_handle) = StorageWriter::start_writer(path).await?;
+    let results_handle = tokio::spawn(collect_results(results_receiver, storage_handle.clone()));
 
     for _ in 0..WORKER_COUNT {
         let (sender, receiver) = mpsc::channel::<Event>(1);
@@ -105,7 +104,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     .await;
 
-    let writer_result = writer_handle.await;
     let dispatcher_result = dispatcher_handle.await;
 
     let mut worker_results = Vec::new();
@@ -114,16 +112,23 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let summary_result = results_handle.await;
+    let writer_result = writer_handle.await;
 
     signal_handle.abort();
+    let signal_result = signal_handle.await;
 
     // Propagate task errors only after every task has been joined.
     writer_result?;
+    let summary = summary_result??;
     let forwarded_count = dispatcher_result??;
     for result in worker_results {
         result??;
     }
-    let summary = summary_result?;
+    if let Err(error) = signal_result
+        && !error.is_cancelled()
+    {
+        return Err(error.into());
+    }
 
     println!("\nSPOOL | Summary\n------------------------");
     println!("  Forwarded:  {:>6}", forwarded_count);

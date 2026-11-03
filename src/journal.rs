@@ -1,4 +1,4 @@
-use std::fmt::Display;
+use std::{collections::HashSet, fmt::Display};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
@@ -56,6 +56,8 @@ impl Display for JournalError {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum JournalRecord {
     Accepted { id: u64, topic: String },
+    Delivered { id: u64 },
+    Failed { id: u64 },
 }
 
 #[derive(Debug)]
@@ -109,7 +111,8 @@ pub(crate) async fn recover(
         return Err(RecoveryError::MissingLineTerminator);
     }
 
-    let mut events = Vec::new();
+    let mut accepted = Vec::<Event>::new();
+    let mut completed = HashSet::<u64>::new();
 
     for (index, line) in content.lines().enumerate() {
         let record: JournalRecord =
@@ -118,19 +121,41 @@ pub(crate) async fn recover(
                 source,
             })?;
 
-        let event = match record {
-            JournalRecord::Accepted { id, topic } => Event::new(id, &topic),
+        match record {
+            JournalRecord::Accepted { id, topic } => {
+                let event = Event::new(id, &topic);
+                accepted.push(event);
+            }
+            JournalRecord::Delivered { id } => {
+                completed.insert(id);
+            }
+            JournalRecord::Failed { id } => {
+                completed.insert(id);
+            }
         };
-
-        events.push(event);
     }
 
-    match events.iter().map(|e| e.id()).max() {
-        Some(max_id) => match max_id.checked_add(1) {
-            Some(next_id) => Ok(RecoveryState { events, next_id }),
-            None => Err(RecoveryError::IdExhausted),
-        },
-        None => Ok(RecoveryState { events, next_id: 1 }),
+    let next_id = match accepted.iter().map(|e| e.id()).max() {
+        Some(max_id) => max_id.checked_add(1),
+        None => {
+            return Ok(RecoveryState {
+                events: Vec::new(),
+                next_id: 1,
+            });
+        }
+    };
+
+    let pending: Vec<Event> = accepted
+        .into_iter()
+        .filter(|event| !completed.contains(&event.id()))
+        .collect();
+
+    match next_id {
+        Some(next_id) => Ok(RecoveryState {
+            events: pending,
+            next_id,
+        }),
+        None => Err(RecoveryError::IdExhausted),
     }
 }
 
@@ -189,6 +214,82 @@ mod tests {
         assert_eq!(events, expected);
         assert_eq!(recovered.next_id, 13);
         assert_eq!(tokio::fs::read(&path).await.unwrap(), content_before);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn recover_skips_terminal_events() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let content = concat!(
+            "{\"type\":\"accepted\",\"id\":7,\"topic\":\"invoice.created\"}\n",
+            "{\"type\":\"accepted\",\"id\":2,\"topic\":\"payment.received\"}\n",
+            "{\"type\":\"accepted\",\"id\":12,\"topic\":\"shipment.sent\"}\n",
+            "{\"type\":\"delivered\",\"id\":7}\n",
+            "{\"type\":\"failed\",\"id\":2}\n",
+        );
+        tokio::fs::write(&path, content).await.unwrap();
+
+        let recovered = recover(&path).await.unwrap();
+        let events: Vec<_> = recovered
+            .events
+            .iter()
+            .map(|event| (event.id(), event.topic()))
+            .collect();
+
+        assert_eq!(events, vec![(12, "shipment.sent")]);
+        assert_eq!(recovered.next_id, 13);
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), content);
+
+        // Filtering completed events must also preserve the order of multiple pending events.
+        let content = format!(
+            "{content}{}\n{}\n",
+            r#"{"type":"accepted","id":4,"topic":"user.updated"}"#,
+            r#"{"type":"accepted","id":9,"topic":"user.created"}"#,
+        );
+        tokio::fs::write(&path, &content).await.unwrap();
+        let recovered = recover(&path).await.unwrap();
+        let ids: Vec<_> = recovered.events.iter().map(Event::id).collect();
+        assert_eq!(ids, vec![12, 4, 9]);
+        assert_eq!(recovered.next_id, 13);
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), content);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn recover_all_completed_preserves_next_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let content = concat!(
+            "{\"type\":\"accepted\",\"id\":100,\"topic\":\"invoice.created\"}\n",
+            "{\"type\":\"accepted\",\"id\":2,\"topic\":\"payment.received\"}\n",
+            "{\"type\":\"delivered\",\"id\":100}\n",
+            "{\"type\":\"failed\",\"id\":2}\n",
+        );
+        tokio::fs::write(&path, content).await.unwrap();
+
+        let recovered = recover(&path).await.unwrap();
+
+        assert!(recovered.events.is_empty());
+        assert_eq!(recovered.next_id, 101);
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), content);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn recover_rejects_id_overflow_even_when_event_is_completed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let content = format!(
+            "{{\"type\":\"accepted\",\"id\":{},\"topic\":\"invoice.created\"}}\n\
+             {{\"type\":\"delivered\",\"id\":{}}}\n",
+            u64::MAX,
+            u64::MAX,
+        );
+        tokio::fs::write(&path, &content).await.unwrap();
+
+        assert!(matches!(
+            recover(&path).await,
+            Err(RecoveryError::IdExhausted)
+        ));
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), content);
     }
 
     #[tokio::test(flavor = "current_thread")]

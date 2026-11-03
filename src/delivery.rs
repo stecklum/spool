@@ -15,6 +15,14 @@ pub(crate) enum DeliveryError {
 }
 
 impl DeliveryError {
+    pub(crate) fn event_id(&self) -> u64 {
+        match self {
+            Self::TimedOut { event_id }
+            | Self::Rejected { event_id, .. }
+            | Self::Unavailable { event_id, .. } => *event_id,
+        }
+    }
+
     pub(crate) fn is_retryable(&self) -> bool {
         matches!(self, Self::TimedOut { .. } | Self::Unavailable { .. })
     }

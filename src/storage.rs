@@ -21,6 +21,8 @@ pub(crate) enum StorageError {
     WriterStopped,
 }
 
+impl std::error::Error for StorageError {}
+
 impl Display for StorageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -216,7 +218,9 @@ mod tests {
             let ids: Vec<u64> = records
                 .iter()
                 .map(|record| {
-                    let JournalRecord::Accepted { id, topic } = record;
+                    let JournalRecord::Accepted { id, topic } = record else {
+                        panic!("unexpected terminal record in accepted-event journal");
+                    };
                     let expected_topic = if *id <= 10 {
                         "invoice.created"
                     } else {
