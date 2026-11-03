@@ -106,8 +106,9 @@ pub(crate) async fn run(
     sender: mpsc::Sender<Event>,
     shutdown: CancellationToken,
     storage: StorageHandle,
+    next_id: u64,
 ) -> Result<(), io::Error> {
-    let state = ApiState::new(sender, storage, Arc::new(AtomicU64::new(1)));
+    let state = ApiState::new(sender, storage, Arc::new(AtomicU64::new(next_id)));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
     axum::serve(listener, router(state))
         .with_graceful_shutdown(async move { shutdown.cancelled().await })

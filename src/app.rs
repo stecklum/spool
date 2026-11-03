@@ -8,6 +8,7 @@ use crate::{
     delivery::DeliveryOutcome,
     dispatcher::Dispatcher,
     event::Event,
+    journal::recover,
     results::collect_results,
     storage::StorageWriter,
     transport::{ConsoleTransport, DeliveryTransport, HttpTransport},
@@ -51,15 +52,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let path = std::path::Path::new("events.jsonl");
-
-    match tokio::fs::metadata(path).await {
-        Ok(metadata) if metadata.len() > 0 => {
-            return Err("existing journal requires recovery (chapter 25)".into());
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    let recovered = recover(path).await?;
 
     let (storage_handle, writer_handle) = StorageWriter::start_writer(path).await?;
 
@@ -81,6 +74,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let dispatcher = Dispatcher::new(receiver, worker_senders);
     let dispatcher_handle = tokio::spawn(async move { dispatcher.run().await });
 
+    let next_id = recovered.next_id;
+    let replay_events = recovered.events;
+
     let signal_shutdown = shutdown.clone();
 
     let signal_handle = tokio::spawn(async move {
@@ -96,18 +92,38 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let server_shutdown = shutdown.clone();
-    let server_result = api::run(sender, server_shutdown, storage_handle).await;
-    writer_handle.await?;
 
-    let forwarded_count = dispatcher_handle.await??;
+    let serving_result = async move {
+        for event in replay_events {
+            sender
+                .send(event)
+                .await
+                .map_err(|_| std::io::Error::other("dispatcher stopped during recovery replay"))?;
+        }
 
+        api::run(sender, server_shutdown, storage_handle, next_id).await
+    }
+    .await;
+
+    let writer_result = writer_handle.await;
+    let dispatcher_result = dispatcher_handle.await;
+
+    let mut worker_results = Vec::new();
     for handle in worker_handles {
-        handle.await??;
+        worker_results.push(handle.await);
     }
 
-    let summary = results_handle.await?;
+    let summary_result = results_handle.await;
 
     signal_handle.abort();
+
+    // Propagate task errors only after every task has been joined.
+    writer_result?;
+    let forwarded_count = dispatcher_result??;
+    for result in worker_results {
+        result??;
+    }
+    let summary = summary_result?;
 
     println!("\nSPOOL | Summary\n------------------------");
     println!("  Forwarded:  {:>6}", forwarded_count);
@@ -118,7 +134,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("\n[SPOOL]     Stopped gracefully");
     }
 
-    server_result?;
+    serving_result?;
 
     Ok(())
 }
