@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use futures_util::StreamExt;
 use tokio::{
@@ -10,7 +10,12 @@ use tokio_util::time::DelayQueue;
 use crate::{
     delivery::{DeliveryError, DeliveryOutcome, attempt_with_timeout},
     event::{DeliveryReceipt, Event},
-    retry::RetryPolicy,
+    journal::JournalRecord,
+    retry::{
+        RetryPolicy, RetrySchedule, RetryTimeError, current_unix_ms, deadline_unix_ms,
+        remaining_delay,
+    },
+    storage::{StorageError, StorageHandle},
     transport::DeliveryTransport,
 };
 
@@ -42,6 +47,8 @@ impl Default for WorkerLimits {
 pub(crate) enum WorkerError {
     TaskJoin(JoinError),
     ResultsChannelClosed,
+    Storage(StorageError),
+    Time(RetryTimeError),
 }
 
 impl std::error::Error for WorkerError {}
@@ -55,6 +62,8 @@ impl std::fmt::Display for WorkerError {
             WorkerError::ResultsChannelClosed => {
                 write!(f, "results channel was unexpectedly closed")
             }
+            WorkerError::Storage(error) => write!(f, "failed to persist retry: {error}"),
+            WorkerError::Time(error) => write!(f, "failed to calculate retry time: {error}"),
         }
     }
 }
@@ -72,6 +81,8 @@ pub(crate) struct DeliveryWorker {
     results_sender: mpsc::Sender<DeliveryOutcome>,
     limits: WorkerLimits,
     transport: Arc<dyn DeliveryTransport>,
+    storage: StorageHandle,
+    recovered_retries: Arc<HashMap<u64, RetrySchedule>>,
 }
 
 impl DeliveryWorker {
@@ -80,12 +91,16 @@ impl DeliveryWorker {
         results_sender: mpsc::Sender<DeliveryOutcome>,
         limits: WorkerLimits,
         transport: Arc<dyn DeliveryTransport>,
+        storage: StorageHandle,
+        recovered_retries: Arc<HashMap<u64, RetrySchedule>>,
     ) -> Self {
         Self {
             receiver,
             results_sender,
             limits,
             transport,
+            storage,
+            recovered_retries,
         }
     }
 
@@ -114,9 +129,24 @@ impl DeliveryWorker {
 
                             Err(error) => {
                                 if error.is_retryable() && let Some(delay) = policy.delay_after(delivery.attempt) {
+                                    let now_unix_ms = current_unix_ms().map_err(WorkerError::Time)?;
+                                    let due_at_unix_ms = deadline_unix_ms(now_unix_ms, delay)
+                                        .map_err(WorkerError::Time)?;
+                                    let next_attempt = delivery.attempt + 1;
+                                    self.storage.append(JournalRecord::RetryScheduled {
+                                        id: delivery.event.id(),
+                                        next_attempt,
+                                        due_at_unix_ms,
+                                    }).await.map_err(WorkerError::Storage)?;
+
+                                    // Journal I/O consumes part (or all) of the original backoff.
+                                    let delay = remaining_delay(
+                                        due_at_unix_ms,
+                                        current_unix_ms().map_err(WorkerError::Time)?,
+                                    );
                                     let next_delivery = ScheduledDelivery {
                                             event: delivery.event,
-                                            attempt: delivery.attempt + 1,
+                                            attempt: next_attempt,
                                         };
                                     retries.insert(next_delivery, delay);
                                     None
@@ -149,11 +179,22 @@ impl DeliveryWorker {
                         && tasks.len() + retries.len() < self.limits.max_tracked => {
                     match event {
                         Some(event) => {
-                            spawn_attempt(
-                                &mut tasks,
-                                ScheduledDelivery { event, attempt: 1 },
-                                Arc::clone(&self.transport)
-                            );
+                            if let Some(schedule) = self.recovered_retries.get(&event.id()) {
+                                let delay = remaining_delay(
+                                    schedule.due_at_unix_ms,
+                                    current_unix_ms().map_err(WorkerError::Time)?,
+                                );
+                                retries.insert(ScheduledDelivery {
+                                    event,
+                                    attempt: schedule.next_attempt,
+                                }, delay);
+                            } else {
+                                spawn_attempt(
+                                    &mut tasks,
+                                    ScheduledDelivery { event, attempt: 1 },
+                                    Arc::clone(&self.transport)
+                                );
+                            }
                         }
                         None => {
                             channel_closed = true;
@@ -182,6 +223,7 @@ fn spawn_attempt(
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::HashMap,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -201,6 +243,9 @@ mod tests {
     use crate::{
         delivery::{DeliveryError, DeliveryOutcome},
         event::{DeliveryReceipt, Event},
+        journal::{JournalRecord, recover},
+        retry::{RetrySchedule, current_unix_ms},
+        storage::{StorageError, StorageWriter},
         test_support::TestServer,
         transport::{ConsoleTransport, DeliveryTransport, HttpTransport},
         worker::{DeliveryWorker, ScheduledDelivery, WorkerLimits},
@@ -208,6 +253,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn worker_closes_results_when_input_is_empty_and_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
         let (sender, receiver) = mpsc::channel::<Event>(1);
         let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(1);
         drop(sender);
@@ -216,9 +264,12 @@ mod tests {
             results_sender,
             WorkerLimits::default(),
             Arc::new(ConsoleTransport),
+            storage,
+            Arc::new(HashMap::new()),
         );
 
         worker.run().await.unwrap();
+        writer_handle.await.unwrap();
 
         assert!(results_receiver.is_closed());
         assert!(results_receiver.recv().await.is_none());
@@ -226,6 +277,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn worker_reports_closed_results_channel() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
         let (sender, receiver) = mpsc::channel::<Event>(1);
         let (results_sender, results_receiver) = mpsc::channel::<DeliveryOutcome>(1);
         sender
@@ -239,9 +293,12 @@ mod tests {
             results_sender,
             WorkerLimits::default(),
             Arc::new(ConsoleTransport),
+            storage,
+            Arc::new(HashMap::new()),
         );
 
         let result = worker.run().await;
+        writer_handle.await.unwrap();
 
         assert!(matches!(
             result,
@@ -321,6 +378,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn concurrent_worker_delivers_all_events() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
         let (sender, receiver) = mpsc::channel::<Event>(4);
         let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
         let worker = DeliveryWorker::new(
@@ -328,6 +388,8 @@ mod tests {
             results_sender,
             WorkerLimits::default(),
             Arc::new(ConsoleTransport),
+            storage,
+            Arc::new(HashMap::new()),
         );
         let worker_handle = tokio::spawn(worker.run());
         let collector_handle = tokio::spawn(async move {
@@ -356,6 +418,7 @@ mod tests {
             .await
             .expect("worker task should complete successfully")
             .expect("delivery tasks should complete successfully");
+        writer_handle.await.unwrap();
         let outcomes = collector_handle.await.unwrap();
         let mut receipts: Vec<DeliveryReceipt> = outcomes
             .into_iter()
@@ -389,6 +452,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn delivery_worker_processes_all_events() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
         let (sender, receiver) = mpsc::channel::<Event>(3);
         let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
         let worker = DeliveryWorker::new(
@@ -396,6 +462,8 @@ mod tests {
             results_sender,
             WorkerLimits::default(),
             Arc::new(ConsoleTransport),
+            storage,
+            Arc::new(HashMap::new()),
         );
         let worker_handle = tokio::spawn(async move { worker.run().await });
         let collector_handle = tokio::spawn(async move {
@@ -421,6 +489,7 @@ mod tests {
             .await
             .expect("worker task should complete successfully")
             .expect("delivery tasks should complete successfully");
+        writer_handle.await.unwrap();
         let outcomes = collector_handle.await.unwrap();
         let mut receipts: Vec<DeliveryReceipt> = outcomes
             .into_iter()
@@ -446,6 +515,10 @@ mod tests {
 
     #[tokio::test]
     async fn worker_retries_temporary_http_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
+        let started_at = current_unix_ms().unwrap();
         let request_count = Arc::new(AtomicUsize::new(0));
         let router = Router::new()
             .route(
@@ -461,7 +534,14 @@ mod tests {
             Arc::new(HttpTransport::new(server.endpoint.clone()).unwrap());
         let (event_tx, event_rx) = mpsc::channel::<Event>(1);
         let (results_tx, mut results_rx) = mpsc::channel::<DeliveryOutcome>(4);
-        let worker = DeliveryWorker::new(event_rx, results_tx, WorkerLimits::new(1, 4), transport);
+        let worker = DeliveryWorker::new(
+            event_rx,
+            results_tx,
+            WorkerLimits::new(1, 4),
+            transport,
+            storage,
+            Arc::new(HashMap::new()),
+        );
         let worker_handle = tokio::spawn(worker.run());
 
         event_tx
@@ -478,11 +558,34 @@ mod tests {
             .expect("worker did not finish")
             .expect("worker task panicked")
             .expect("worker failed");
+        timeout(Duration::from_secs(5), writer_handle)
+            .await
+            .expect("storage writer did not finish")
+            .expect("storage writer panicked");
         timeout(Duration::from_secs(5), server.shutdown())
             .await
             .expect("test server did not shut down");
 
         assert_eq!(request_count.load(Ordering::Relaxed), 3);
+        let content = tokio::fs::read_to_string(&path).await.unwrap();
+        let records: Vec<JournalRecord> = content
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        for (record, (attempt, minimum_delay)) in records.iter().zip([(2, 200), (3, 400)]) {
+            let JournalRecord::RetryScheduled {
+                id,
+                next_attempt,
+                due_at_unix_ms,
+            } = record
+            else {
+                panic!("expected a persisted retry schedule");
+            };
+            assert_eq!(*id, 42);
+            assert_eq!(*next_attempt, attempt);
+            assert!(*due_at_unix_ms >= started_at + minimum_delay);
+        }
         assert_eq!(
             result,
             Err(DeliveryError::Unavailable {
@@ -497,7 +600,218 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_resumes_persisted_last_attempt() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
+        storage
+            .append(JournalRecord::Accepted {
+                id: 42,
+                topic: "invoice.created".to_owned(),
+            })
+            .await
+            .unwrap();
+        storage
+            .append(JournalRecord::RetryScheduled {
+                id: 42,
+                next_attempt: 3,
+                due_at_unix_ms: 0,
+            })
+            .await
+            .unwrap();
+        let recovered = recover(&path).await.unwrap();
+        let content_before = tokio::fs::read(&path).await.unwrap();
+
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .route(
+                "/deliver",
+                post(|State(count): State<Arc<AtomicUsize>>| async move {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    StatusCode::SERVICE_UNAVAILABLE
+                }),
+            )
+            .with_state(Arc::clone(&request_count));
+        let server = TestServer::start(router).await;
+        let transport = Arc::new(HttpTransport::new(server.endpoint.clone()).unwrap());
+        let (event_tx, event_rx) = mpsc::channel(1);
+        let (results_tx, mut results_rx) = mpsc::channel(1);
+        let worker = DeliveryWorker::new(
+            event_rx,
+            results_tx,
+            WorkerLimits::new(1, 1),
+            transport,
+            storage,
+            Arc::new(recovered.retry_schedules),
+        );
+        let worker_handle = tokio::spawn(worker.run());
+        for event in recovered.events {
+            event_tx.send(event).await.unwrap();
+        }
+        drop(event_tx);
+
+        let result = timeout(Duration::from_secs(5), results_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(5), worker_handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(5), writer_handle)
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(5), server.shutdown())
+            .await
+            .unwrap();
+
+        assert_eq!(request_count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            result,
+            Err(DeliveryError::Unavailable {
+                event_id: 42,
+                status: Some(503)
+            })
+        );
+        assert_eq!(
+            results_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        );
+        // The last attempt must not schedule another retry.
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), content_before);
+    }
+
+    #[tokio::test]
+    async fn worker_stops_when_retry_storage_is_unavailable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
+        writer_handle.abort();
+        assert!(writer_handle.await.unwrap_err().is_cancelled());
+
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .route(
+                "/deliver",
+                post(|State(count): State<Arc<AtomicUsize>>| async move {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    StatusCode::SERVICE_UNAVAILABLE
+                }),
+            )
+            .with_state(Arc::clone(&request_count));
+        let server = TestServer::start(router).await;
+        let transport = Arc::new(HttpTransport::new(server.endpoint.clone()).unwrap());
+        let (event_tx, event_rx) = mpsc::channel(1);
+        let (results_tx, mut results_rx) = mpsc::channel(1);
+        let worker = DeliveryWorker::new(
+            event_rx,
+            results_tx,
+            WorkerLimits::new(1, 1),
+            transport,
+            storage,
+            Arc::new(HashMap::new()),
+        );
+        event_tx
+            .send(Event::new(42, "invoice.created"))
+            .await
+            .unwrap();
+        drop(event_tx);
+
+        let result = timeout(Duration::from_secs(5), worker.run()).await.unwrap();
+        timeout(Duration::from_secs(5), server.shutdown())
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            result,
+            Err(super::WorkerError::Storage(StorageError::WriterStopped))
+        ));
+        assert_eq!(request_count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            results_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        );
+        assert!(tokio::fs::read(&path).await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_waits_for_recovered_retry_and_preserves_capacity() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
+        let recovered_retries = Arc::new(HashMap::from([(
+            42,
+            RetrySchedule {
+                next_attempt: 3,
+                due_at_unix_ms: current_unix_ms().unwrap() + 60_000,
+            },
+        )]));
+        let (event_tx, event_rx) = mpsc::channel(1);
+        let (results_tx, mut results_rx) = mpsc::channel(2);
+        let worker = DeliveryWorker::new(
+            event_rx,
+            results_tx,
+            WorkerLimits::new(1, 1),
+            Arc::new(ConsoleTransport),
+            storage,
+            recovered_retries,
+        );
+
+        // Poll the worker directly to synchronize with input consumption without sleeps.
+        tokio::time::pause();
+        event_tx
+            .try_send(Event::new(42, "invoice.created"))
+            .unwrap();
+        {
+            let running = worker.run();
+            tokio::pin!(running);
+            assert!(futures_util::poll!(&mut running).is_pending());
+            assert_eq!(event_tx.capacity(), 1);
+
+            event_tx
+                .try_send(Event::new(43, "invoice.created"))
+                .unwrap();
+            assert!(futures_util::poll!(&mut running).is_pending());
+            // The waiting recovered retry already fills max_tracked = 1.
+            assert_eq!(event_tx.capacity(), 0);
+
+            tokio::time::advance(Duration::from_secs(30)).await;
+            assert!(futures_util::poll!(&mut running).is_pending());
+            assert_eq!(event_tx.capacity(), 0);
+            assert_eq!(results_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+            drop(event_tx);
+            tokio::time::advance(Duration::from_secs(31)).await;
+            timeout(Duration::from_secs(5), &mut running)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        tokio::time::resume();
+        timeout(Duration::from_secs(5), writer_handle)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            results_rx.recv().await.unwrap(),
+            Ok(DeliveryReceipt::success(42))
+        );
+        assert_eq!(
+            results_rx.recv().await.unwrap(),
+            Ok(DeliveryReceipt::success(43))
+        );
+        assert!(results_rx.recv().await.is_none());
+        assert!(tokio::fs::read(&path).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn worker_does_not_retry_rejected_event() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
         let request_count = Arc::new(AtomicUsize::new(0));
         let router = Router::new()
             .route(
@@ -513,7 +827,14 @@ mod tests {
             Arc::new(HttpTransport::new(server.endpoint.clone()).unwrap());
         let (event_tx, event_rx) = mpsc::channel::<Event>(1);
         let (results_tx, mut results_rx) = mpsc::channel::<DeliveryOutcome>(4);
-        let worker = DeliveryWorker::new(event_rx, results_tx, WorkerLimits::new(1, 4), transport);
+        let worker = DeliveryWorker::new(
+            event_rx,
+            results_tx,
+            WorkerLimits::new(1, 4),
+            transport,
+            storage,
+            Arc::new(HashMap::new()),
+        );
         let worker_handle = tokio::spawn(worker.run());
 
         event_tx
@@ -530,6 +851,10 @@ mod tests {
             .expect("worker did not finish")
             .expect("worker task panicked")
             .expect("worker failed");
+        timeout(Duration::from_secs(5), writer_handle)
+            .await
+            .expect("storage writer did not finish")
+            .expect("storage writer panicked");
         timeout(Duration::from_secs(5), server.shutdown())
             .await
             .expect("test server did not shut down");

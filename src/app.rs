@@ -51,6 +51,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let path = std::path::Path::new("events.jsonl");
     let recovered = recover(path).await?;
+    let recovered_retries = Arc::new(recovered.retry_schedules);
 
     let (storage_handle, writer_handle) = StorageWriter::start_writer(path).await?;
     let results_handle = tokio::spawn(collect_results(results_receiver, storage_handle.clone()));
@@ -63,6 +64,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             results_sender.clone(),
             WorkerLimits::new(1, 4),
             Arc::clone(&transport),
+            storage_handle.clone(),
+            Arc::clone(&recovered_retries),
         );
         let worker_handle = tokio::spawn(async move { worker.run().await });
         worker_handles.push(worker_handle);

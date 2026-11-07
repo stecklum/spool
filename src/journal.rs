@@ -1,14 +1,18 @@
-use std::{collections::HashSet, fmt::Display};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Display,
+};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
-use crate::event::Event;
+use crate::{event::Event, retry::RetrySchedule};
 
 #[derive(Debug)]
 pub(crate) struct RecoveryState {
     pub(crate) events: Vec<Event>,
     pub(crate) next_id: u64,
+    pub(crate) retry_schedules: HashMap<u64, RetrySchedule>,
 }
 
 #[derive(Debug)]
@@ -55,9 +59,21 @@ impl Display for JournalError {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum JournalRecord {
-    Accepted { id: u64, topic: String },
-    Delivered { id: u64 },
-    Failed { id: u64 },
+    Accepted {
+        id: u64,
+        topic: String,
+    },
+    Delivered {
+        id: u64,
+    },
+    Failed {
+        id: u64,
+    },
+    RetryScheduled {
+        id: u64,
+        next_attempt: u32,
+        due_at_unix_ms: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -102,6 +118,7 @@ pub(crate) async fn recover(
             return Ok(RecoveryState {
                 events: Vec::new(),
                 next_id: 1,
+                retry_schedules: HashMap::new(),
             });
         }
         Err(error) => return Err(RecoveryError::Io(error)),
@@ -113,6 +130,7 @@ pub(crate) async fn recover(
 
     let mut accepted = Vec::<Event>::new();
     let mut completed = HashSet::<u64>::new();
+    let mut retry_schedules = HashMap::new();
 
     for (index, line) in content.lines().enumerate() {
         let record: JournalRecord =
@@ -132,6 +150,19 @@ pub(crate) async fn recover(
             JournalRecord::Failed { id } => {
                 completed.insert(id);
             }
+            JournalRecord::RetryScheduled {
+                id,
+                next_attempt,
+                due_at_unix_ms,
+            } => {
+                retry_schedules.insert(
+                    id,
+                    RetrySchedule {
+                        next_attempt,
+                        due_at_unix_ms,
+                    },
+                );
+            }
         };
     }
 
@@ -141,6 +172,7 @@ pub(crate) async fn recover(
             return Ok(RecoveryState {
                 events: Vec::new(),
                 next_id: 1,
+                retry_schedules: HashMap::new(),
             });
         }
     };
@@ -150,10 +182,15 @@ pub(crate) async fn recover(
         .filter(|event| !completed.contains(&event.id()))
         .collect();
 
+    // Only pending accepted events can have an active retry schedule.
+    let pending_ids: HashSet<_> = pending.iter().map(Event::id).collect();
+    retry_schedules.retain(|id, _| pending_ids.contains(id));
+
     match next_id {
         Some(next_id) => Ok(RecoveryState {
             events: pending,
             next_id,
+            retry_schedules,
         }),
         None => Err(RecoveryError::IdExhausted),
     }
@@ -172,6 +209,7 @@ mod tests {
 
         assert!(recovered.events.is_empty());
         assert_eq!(recovered.next_id, 1);
+        assert!(recovered.retry_schedules.is_empty());
 
         tokio::fs::write(&path, b"").await.unwrap();
 
@@ -179,6 +217,46 @@ mod tests {
 
         assert!(recovered.events.is_empty());
         assert_eq!(recovered.next_id, 1);
+        assert!(recovered.retry_schedules.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn recovery_restores_latest_retry_schedule() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let content = concat!(
+            "{\"type\":\"accepted\",\"id\":42,\"topic\":\"invoice.created\"}\n",
+            "{\"type\":\"accepted\",\"id\":7,\"topic\":\"payment.received\"}\n",
+            "{\"type\":\"accepted\",\"id\":8,\"topic\":\"shipment.sent\"}\n",
+            "{\"type\":\"accepted\",\"id\":2,\"topic\":\"user.created\"}\n",
+            "{\"type\":\"retry_scheduled\",\"id\":42,\"next_attempt\":2,\"due_at_unix_ms\":1800000000200}\n",
+            "{\"type\":\"retry_scheduled\",\"id\":7,\"next_attempt\":2,\"due_at_unix_ms\":1800000000200}\n",
+            "{\"type\":\"delivered\",\"id\":7}\n",
+            "{\"type\":\"failed\",\"id\":8}\n",
+            "{\"type\":\"retry_scheduled\",\"id\":42,\"next_attempt\":3,\"due_at_unix_ms\":1800000000800}\n",
+            "{\"type\":\"retry_scheduled\",\"id\":8,\"next_attempt\":3,\"due_at_unix_ms\":1800000000800}\n",
+            "{\"type\":\"retry_scheduled\",\"id\":99,\"next_attempt\":2,\"due_at_unix_ms\":1800000000200}\n",
+        );
+        tokio::fs::write(&path, content).await.unwrap();
+
+        let recovered = recover(&path).await.unwrap();
+
+        assert_eq!(
+            recovered.events.iter().map(Event::id).collect::<Vec<_>>(),
+            vec![42, 2]
+        );
+        assert_eq!(recovered.next_id, 43);
+        assert_eq!(
+            recovered.retry_schedules,
+            HashMap::from([(
+                42,
+                RetrySchedule {
+                    next_attempt: 3,
+                    due_at_unix_ms: 1_800_000_000_800
+                },
+            )])
+        );
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), content);
     }
 
     #[tokio::test(flavor = "current_thread")]
