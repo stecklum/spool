@@ -6,13 +6,14 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
-use crate::{event::Event, retry::RetrySchedule};
+use crate::{dead_letters::DeadLetterIndex, event::Event, retry::RetrySchedule};
 
 #[derive(Debug)]
 pub(crate) struct RecoveryState {
     pub(crate) events: Vec<Event>,
     pub(crate) next_id: u64,
     pub(crate) retry_schedules: HashMap<u64, RetrySchedule>,
+    pub(crate) dead_letters: DeadLetterIndex,
 }
 
 #[derive(Debug)]
@@ -119,6 +120,7 @@ pub(crate) async fn recover(
                 events: Vec::new(),
                 next_id: 1,
                 retry_schedules: HashMap::new(),
+                dead_letters: DeadLetterIndex::default(),
             });
         }
         Err(error) => return Err(RecoveryError::Io(error)),
@@ -131,6 +133,7 @@ pub(crate) async fn recover(
     let mut accepted = Vec::<Event>::new();
     let mut completed = HashSet::<u64>::new();
     let mut retry_schedules = HashMap::new();
+    let mut dead_letters = DeadLetterIndex::default();
 
     for (index, line) in content.lines().enumerate() {
         let record: JournalRecord =
@@ -143,12 +146,15 @@ pub(crate) async fn recover(
             JournalRecord::Accepted { id, topic } => {
                 let event = Event::new(id, &topic);
                 accepted.push(event);
+                dead_letters.record_accepted(id, topic);
             }
             JournalRecord::Delivered { id } => {
                 completed.insert(id);
+                dead_letters.record_delivered(id);
             }
             JournalRecord::Failed { id } => {
                 completed.insert(id);
+                dead_letters.record_failed(id);
             }
             JournalRecord::RetryScheduled {
                 id,
@@ -173,6 +179,7 @@ pub(crate) async fn recover(
                 events: Vec::new(),
                 next_id: 1,
                 retry_schedules: HashMap::new(),
+                dead_letters,
             });
         }
     };
@@ -191,6 +198,7 @@ pub(crate) async fn recover(
             events: pending,
             next_id,
             retry_schedules,
+            dead_letters,
         }),
         None => Err(RecoveryError::IdExhausted),
     }
@@ -198,6 +206,8 @@ pub(crate) async fn recover(
 
 #[cfg(test)]
 mod tests {
+    use crate::dead_letters::DeadLetter;
+
     use super::*;
 
     #[tokio::test(flavor = "current_thread")]
@@ -505,5 +515,31 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn recovery_restores_dead_letters() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+
+        let content = concat!(
+            "{\"type\":\"accepted\",\"id\":7,\"topic\":\"invoice.created\"}\n",
+            "{\"type\":\"accepted\",\"id\":2,\"topic\":\"payment.received\"}\n",
+            "{\"type\":\"accepted\",\"id\":12,\"topic\":\"shipment.sent\"}\n",
+            "{\"type\":\"delivered\",\"id\":7}\n",
+            "{\"type\":\"failed\",\"id\":2}\n",
+        );
+        tokio::fs::write(&path, content).await.unwrap();
+
+        let recovered = recover(&path).await.unwrap();
+        let dead_letters = recovered.dead_letters.list_failed();
+
+        assert_eq!(
+            dead_letters,
+            vec![DeadLetter {
+                id: 2,
+                topic: "payment.received".to_owned()
+            }]
+        )
     }
 }

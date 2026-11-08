@@ -1,10 +1,11 @@
-use std::sync::Arc;
+use std::sync::{self, Arc};
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     api,
+    dead_letters::SharedDeadLetterIndex,
     delivery::DeliveryOutcome,
     dispatcher::Dispatcher,
     event::Event,
@@ -53,8 +54,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let recovered = recover(path).await?;
     let recovered_retries = Arc::new(recovered.retry_schedules);
 
+    let dead_letters: SharedDeadLetterIndex = Arc::new(sync::Mutex::new(recovered.dead_letters));
+
     let (storage_handle, writer_handle) = StorageWriter::start_writer(path).await?;
-    let results_handle = tokio::spawn(collect_results(results_receiver, storage_handle.clone()));
+    let results_handle = tokio::spawn(collect_results(
+        results_receiver,
+        storage_handle.clone(),
+        Arc::clone(&dead_letters),
+    ));
 
     for _ in 0..WORKER_COUNT {
         let (sender, receiver) = mpsc::channel::<Event>(1);
@@ -103,7 +110,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|_| std::io::Error::other("dispatcher stopped during recovery replay"))?;
         }
 
-        api::run(sender, server_shutdown, storage_handle, next_id).await
+        api::run(
+            sender,
+            server_shutdown,
+            storage_handle,
+            next_id,
+            Arc::clone(&dead_letters),
+        )
+        .await
     }
     .await;
 

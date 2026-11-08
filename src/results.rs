@@ -1,10 +1,39 @@
 use tokio::sync::mpsc;
 
 use crate::{
+    dead_letters::SharedDeadLetterIndex,
     delivery::DeliveryOutcome,
     journal::JournalRecord,
     storage::{StorageError, StorageHandle},
 };
+
+#[derive(Debug)]
+pub(crate) enum CollectorError {
+    Storage(StorageError),
+    DeadLetterIndexPoisoned,
+}
+
+impl std::fmt::Display for CollectorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Storage(_) => {
+                write!(f, "failed to persist delivery result")
+            }
+            Self::DeadLetterIndexPoisoned => {
+                write!(f, "dead letter index mutex is poisoned")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CollectorError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Storage(error) => Some(error),
+            Self::DeadLetterIndexPoisoned => None,
+        }
+    }
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct DeliverySummary {
@@ -25,7 +54,8 @@ impl DeliverySummary {
 pub(crate) async fn collect_results(
     mut receiver: mpsc::Receiver<DeliveryOutcome>,
     storage: StorageHandle,
-) -> Result<DeliverySummary, StorageError> {
+    dead_letters: SharedDeadLetterIndex,
+) -> Result<DeliverySummary, CollectorError> {
     let mut summary = DeliverySummary::default();
 
     while let Some(outcome) = receiver.recv().await {
@@ -38,15 +68,36 @@ pub(crate) async fn collect_results(
             },
         };
 
-        storage.append(record).await?;
+        storage
+            .append(record)
+            .await
+            .map_err(CollectorError::Storage)?;
 
         match outcome {
             Ok(receipt) => {
                 summary.delivered += 1;
+
+                {
+                    let mut index = dead_letters
+                        .lock()
+                        .map_err(|_| CollectorError::DeadLetterIndexPoisoned)?;
+
+                    index.record_delivered(receipt.event_id());
+                }
+
                 println!("[DELIVERED] #{:02}", receipt.event_id())
             }
             Err(error) => {
                 summary.failed += 1;
+
+                {
+                    let mut index = dead_letters
+                        .lock()
+                        .map_err(|_| CollectorError::DeadLetterIndexPoisoned)?;
+
+                    index.record_failed(error.event_id());
+                }
+
                 eprintln!("[FAILED]    {}", error)
             }
         }
@@ -57,15 +108,19 @@ pub(crate) async fn collect_results(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     use tokio::{sync::mpsc, time::timeout};
 
     use crate::{
+        dead_letters::DeadLetterIndex,
         delivery::{DeliveryError, DeliveryOutcome},
         event::DeliveryReceipt,
         journal::{JournalRecord, recover},
-        results::{DeliverySummary, collect_results},
+        results::{CollectorError, DeliverySummary, collect_results},
         storage::{StorageError, StorageWriter},
     };
 
@@ -75,7 +130,8 @@ mod tests {
 
         timeout(Duration::from_secs(10), async {
             let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
-            let result = collect_results(receiver, storage).await;
+            let dead_letters = Arc::new(Mutex::new(DeadLetterIndex::default()));
+            let result = collect_results(receiver, storage, dead_letters).await;
             writer_handle.await.expect("storage writer panicked");
             result.expect("collector failed to persist results")
         })
@@ -152,7 +208,8 @@ mod tests {
             }
 
             let (sender, receiver) = mpsc::channel::<DeliveryOutcome>(2);
-            let collector_handle = tokio::spawn(collect_results(receiver, storage));
+            let dead_letters = Arc::new(Mutex::new(DeadLetterIndex::default()));
+            let collector_handle = tokio::spawn(collect_results(receiver, storage, dead_letters));
             sender.send(Ok(DeliveryReceipt::success(7))).await.unwrap();
             sender
                 .send(Err(DeliveryError::Rejected {
@@ -210,12 +267,20 @@ mod tests {
             .await
             .unwrap();
 
-        // Keep the sender open: a storage error must stop the collector immediately.
-        let result = timeout(Duration::from_secs(10), collect_results(receiver, storage))
-            .await
-            .expect("collector ignored the storage error");
+        let dead_letters = Arc::new(Mutex::new(DeadLetterIndex::default()));
 
-        assert!(matches!(result, Err(StorageError::WriterStopped)));
+        // Keep the sender open: a storage error must stop the collector immediately.
+        let result = timeout(
+            Duration::from_secs(10),
+            collect_results(receiver, storage, dead_letters),
+        )
+        .await
+        .expect("collector ignored the storage error");
+
+        assert!(matches!(
+            result,
+            Err(CollectorError::Storage(StorageError::WriterStopped))
+        ));
         assert!(sender.is_closed());
         assert!(tokio::fs::read(&path).await.unwrap().is_empty());
     }
