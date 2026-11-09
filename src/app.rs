@@ -9,7 +9,7 @@ use crate::{
     delivery::DeliveryOutcome,
     dispatcher::Dispatcher,
     event::Event,
-    journal::recover,
+    journal::{RepairOutcome, recover, repair_trailing_record},
     results::collect_results,
     storage::StorageWriter,
     transport::{ConsoleTransport, DeliveryTransport, HttpTransport},
@@ -51,6 +51,26 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let path = std::path::Path::new("events.jsonl");
+    let repair_tail = match std::env::var("SPOOL_REPAIR_TAIL") {
+        Ok(value) if value == "1" => true,
+        Ok(_) => return Err("SPOOL_REPAIR_TAIL must be unset or exactly '1'".into()),
+        Err(std::env::VarError::NotPresent) => false,
+        Err(error) => return Err(Box::new(error)),
+    };
+
+    if repair_tail {
+        let backup_path = path.with_extension("jsonl.bak");
+        if let RepairOutcome::Repaired { removed_bytes } =
+            repair_trailing_record(path, &backup_path).await?
+        {
+            println!("SPOOL | Journal repair\n--------------------------");
+            println!("Journal:       {}", path.display());
+            println!("Backup:        {}", backup_path.display());
+            println!("Removed bytes: {removed_bytes}");
+            println!("Status:        Repaired\n");
+        }
+    }
+
     let recovered = recover(path).await?;
     let recovered_retries = Arc::new(recovered.retry_schedules);
 

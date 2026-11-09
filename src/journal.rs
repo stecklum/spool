@@ -42,6 +42,60 @@ impl Display for RecoveryError {
 
 impl std::error::Error for RecoveryError {}
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RepairOutcome {
+    Unchanged,
+    Repaired { removed_bytes: usize },
+}
+
+#[derive(Debug)]
+pub(crate) enum RepairError {
+    Io(std::io::Error),
+    InvalidPrefixEncoding(std::str::Utf8Error),
+    InvalidPrefix(RecoveryError),
+    NoCompleteRecord,
+    CompleteTailWithoutNewline,
+    NonRecoverableTail(serde_json::Error),
+    OffsetOverflow,
+}
+
+impl Display for RepairError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "Journal repair I/O error: {error}"),
+            Self::InvalidPrefixEncoding(error) => {
+                write!(f, "Invalid journal prefix encoding: {error}")
+            }
+            Self::InvalidPrefix(error) => write!(f, "Invalid journal prefix: {error}"),
+            Self::NoCompleteRecord => write!(f, "Journal has no complete record to preserve"),
+            Self::CompleteTailWithoutNewline => {
+                write!(
+                    f,
+                    "Journal tail is a complete record without a line terminator"
+                )
+            }
+            Self::NonRecoverableTail(error) => {
+                write!(f, "Journal tail cannot be repaired: {error}")
+            }
+            Self::OffsetOverflow => {
+                write!(f, "Journal byte offset exceeds the supported file length")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RepairError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::InvalidPrefixEncoding(error) => Some(error),
+            Self::InvalidPrefix(error) => Some(error),
+            Self::NonRecoverableTail(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum JournalError {
     Serialization(serde_json::Error),
@@ -116,16 +170,15 @@ pub(crate) async fn recover(
     let content = match tokio::fs::read_to_string(path).await {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(RecoveryState {
-                events: Vec::new(),
-                next_id: 1,
-                retry_schedules: HashMap::new(),
-                dead_letters: DeadLetterIndex::default(),
-            });
+            return recover_content("");
         }
         Err(error) => return Err(RecoveryError::Io(error)),
     };
 
+    recover_content(&content)
+}
+
+fn recover_content(content: &str) -> Result<RecoveryState, RecoveryError> {
     if !content.is_empty() && !content.ends_with("\n") {
         return Err(RecoveryError::MissingLineTerminator);
     }
@@ -204,11 +257,187 @@ pub(crate) async fn recover(
     }
 }
 
+/// Requires exclusive access to the journal; call before starting the storage writer.
+pub(crate) async fn repair_trailing_record(
+    path: impl AsRef<std::path::Path>,
+    backup_path: impl AsRef<std::path::Path>,
+) -> Result<RepairOutcome, RepairError> {
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RepairOutcome::Unchanged);
+        }
+        Err(error) => return Err(RepairError::Io(error)),
+    };
+
+    if bytes.is_empty() || bytes.ends_with(b"\n") {
+        let content = std::str::from_utf8(&bytes).map_err(RepairError::InvalidPrefixEncoding)?;
+        recover_content(content).map_err(RepairError::InvalidPrefix)?;
+
+        return Ok(RepairOutcome::Unchanged);
+    }
+
+    let valid_end = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .ok_or(RepairError::NoCompleteRecord)?
+        + 1;
+
+    let prefix =
+        std::str::from_utf8(&bytes[..valid_end]).map_err(RepairError::InvalidPrefixEncoding)?;
+
+    recover_content(prefix).map_err(RepairError::InvalidPrefix)?;
+
+    match serde_json::from_slice::<JournalRecord>(&bytes[valid_end..]) {
+        Ok(_) => return Err(RepairError::CompleteTailWithoutNewline),
+        Err(error) if error.is_eof() => {}
+        Err(error) => return Err(RepairError::NonRecoverableTail(error)),
+    }
+
+    let new_length = u64::try_from(valid_end).map_err(|_| RepairError::OffsetOverflow)?;
+
+    // Finish the backup before any operation that can modify the original.
+    let mut backup = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(backup_path)
+        .await
+        .map_err(RepairError::Io)?;
+
+    backup.write_all(&bytes).await.map_err(RepairError::Io)?;
+    backup.flush().await.map_err(RepairError::Io)?;
+    backup.sync_all().await.map_err(RepairError::Io)?;
+
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .await
+        .map_err(RepairError::Io)?;
+
+    file.set_len(new_length).await.map_err(RepairError::Io)?;
+    file.sync_all().await.map_err(RepairError::Io)?;
+
+    Ok(RepairOutcome::Repaired {
+        removed_bytes: bytes.len() - valid_end,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::dead_letters::DeadLetter;
 
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn repair_removes_incomplete_trailing_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let backup_path = directory.path().join("events.jsonl.bak");
+        let mut journal = FileJournal::open(&path).await.unwrap();
+
+        for id in [1, 2] {
+            journal
+                .append(&JournalRecord::Accepted {
+                    id,
+                    topic: "überweisung.created".to_owned(),
+                })
+                .await
+                .unwrap();
+        }
+
+        drop(journal);
+
+        let prefix = tokio::fs::read(&path).await.unwrap();
+        let broken_tail = b"{\"type\":\"accepted\",\"id\":3,\"topic\":";
+
+        let mut file = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .await
+            .unwrap();
+
+        file.write_all(broken_tail).await.unwrap();
+        file.flush().await.unwrap();
+        drop(file);
+
+        let original = tokio::fs::read(&path).await.unwrap();
+
+        assert!(recover(&path).await.is_err());
+
+        assert_eq!(
+            repair_trailing_record(&path, &backup_path).await.unwrap(),
+            RepairOutcome::Repaired {
+                removed_bytes: broken_tail.len()
+            }
+        );
+        assert_eq!(tokio::fs::read(&backup_path).await.unwrap(), original);
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), prefix);
+
+        let recovered = recover(&path).await.unwrap();
+
+        assert_eq!(recovered.next_id, 3);
+        assert_eq!(
+            recovered.events.iter().map(Event::id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn repair_rejects_corrupted_prefix() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let backup_path = directory.path().join("events.jsonl.bak");
+
+        let original = concat!(
+            "{\"type\":\"accepted\",\"id\":1,\"topic\":\"invoice.created\"}\n",
+            "NOT_JSON\n",
+            "{\"type\":\"accepted\",\"id\":3,\"topic\":"
+        );
+
+        tokio::fs::write(&path, original).await.unwrap();
+
+        assert!(matches!(
+            repair_trailing_record(&path, &backup_path).await,
+            Err(RepairError::InvalidPrefix(RecoveryError::InvalidRecord {
+                line: 2,
+                ..
+            }))
+        ));
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), original.as_bytes());
+        assert!(!backup_path.exists());
+        assert!(recover(&path).await.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn repair_preserves_ambiguous_tail() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let backup_path = directory.path().join("events.jsonl.bak");
+        let prefix = "{\"type\":\"accepted\",\"id\":1,\"topic\":\"invoice.created\"}\n";
+        let tail = r#"{"type":"accepted","id":2,"topic":"payment.received"}"#;
+        let original = format!("{prefix}{tail}");
+
+        tokio::fs::write(&path, &original).await.unwrap();
+
+        assert!(serde_json::from_str::<JournalRecord>(tail).is_ok());
+        assert!(matches!(
+            repair_trailing_record(&path, &backup_path).await,
+            Err(RepairError::CompleteTailWithoutNewline)
+        ));
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), original.as_bytes());
+        assert!(!backup_path.exists());
+
+        let valid = format!("{original}\n");
+
+        tokio::fs::write(&path, &valid).await.unwrap();
+
+        assert_eq!(
+            repair_trailing_record(&path, &backup_path).await.unwrap(),
+            RepairOutcome::Unchanged
+        );
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), valid.as_bytes());
+        assert!(!backup_path.exists());
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn recover_missing_or_empty_journal() {
