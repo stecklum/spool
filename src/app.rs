@@ -5,6 +5,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     api,
+    config::{self, Config, RepairMode},
     delivery::DeliveryOutcome,
     dispatcher::Dispatcher,
     event::Event,
@@ -21,6 +22,8 @@ const WORKER_COUNT: usize = 3;
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("[SPOOL]     Started\n");
 
+    let config = Config::from_env()?;
+
     let shutdown = CancellationToken::new();
     let (sender, receiver) = mpsc::channel::<Event>(2);
     let (results_sender, results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
@@ -28,37 +31,16 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut worker_senders = Vec::new();
     let mut worker_handles = Vec::new();
 
-    let transport: Arc<dyn DeliveryTransport> = match std::env::var("SPOOL_DELIVERY_URL") {
-        Ok(delivery_url) => {
-            let url = reqwest::Url::parse(&delivery_url)?;
-
-            if !matches!(url.scheme(), "http" | "https")
-                || url.host_str().is_none()
-                || !url.username().is_empty()
-                || url.password().is_some()
-            {
-                return Err("invalid delivery URL".into());
-            }
-
-            let transport = HttpTransport::new(url)?;
-
-            Arc::new(transport)
+    let transport: Arc<dyn DeliveryTransport> = match &config.delivery {
+        config::DeliveryMode::Console => Arc::new(ConsoleTransport),
+        config::DeliveryMode::Http { delivery_url } => {
+            Arc::new(HttpTransport::new(delivery_url.clone())?)
         }
-        Err(error) => match error {
-            std::env::VarError::NotPresent => Arc::new(ConsoleTransport),
-            std::env::VarError::NotUnicode(..) => return Err(Box::new(error)),
-        },
     };
 
-    let path = std::path::Path::new("events.jsonl");
-    let repair_tail = match std::env::var("SPOOL_REPAIR_TAIL") {
-        Ok(value) if value == "1" => true,
-        Ok(_) => return Err("SPOOL_REPAIR_TAIL must be unset or exactly '1'".into()),
-        Err(std::env::VarError::NotPresent) => false,
-        Err(error) => return Err(Box::new(error)),
-    };
+    let path = std::path::Path::new(&config.journal_path);
 
-    if repair_tail {
+    if config.repair == RepairMode::Tail {
         let backup_path = path.with_extension("jsonl.bak");
         if let RepairOutcome::Repaired { removed_bytes } =
             repair_trailing_record(path, &backup_path).await?
@@ -133,6 +115,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             storage_handle,
             next_id,
             Arc::clone(&event_index),
+            &config,
         )
         .await
     }

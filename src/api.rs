@@ -5,19 +5,30 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Request, State},
     http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
+use reqwest::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::sync::CancellationToken;
 
+use crate::config::Config;
 use crate::{
+    config::ApiToken,
     event::Event,
     event_index::{DeadLetter, EventStatus, EventStatusView, SharedEventIndex},
     storage::{AcceptDecision, StorageHandle},
 };
+
+#[derive(Clone)]
+struct AuthState {
+    token: Arc<ApiToken>,
+}
 
 #[derive(Clone)]
 struct ApiState {
@@ -58,6 +69,46 @@ impl CreateEventResponse {
     fn new(id: u64, status: EventStatus) -> Self {
         Self { id, status }
     }
+}
+
+async fn authentication_middleware(
+    State(auth): State<AuthState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let unauthorized =
+        || (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, "Bearer")]).into_response();
+
+    let authorization_headers = request.headers().get_all(AUTHORIZATION);
+    let mut values = authorization_headers.iter();
+
+    let Some(value) = values.next() else {
+        return unauthorized();
+    };
+
+    if values.next().is_some() {
+        return unauthorized();
+    }
+
+    let Ok(value) = value.to_str() else {
+        return unauthorized();
+    };
+
+    let Some((scheme, token)) = value.split_once(' ') else {
+        return unauthorized();
+    };
+
+    let token = token.trim_start_matches(' ');
+
+    if !scheme.eq_ignore_ascii_case("Bearer") || token.is_empty() {
+        return unauthorized();
+    }
+
+    if !bool::from(token.as_bytes().ct_eq(auth.token.as_bytes())) {
+        return unauthorized();
+    }
+
+    next.run(request).await
 }
 
 async fn liveness() -> &'static str {
@@ -221,14 +272,21 @@ fn get_status_view(id: u64, state: &ApiState) -> Result<Option<EventStatusView>,
     Ok(index.get_status(id))
 }
 
-fn router(state: ApiState) -> Router {
-    Router::new()
-        .route("/livez", get(liveness))
+fn router(auth_state: AuthState, api_state: ApiState) -> Router {
+    let protected = Router::new()
         .route("/events", post(enqueue_event))
         .route("/events/{id}", get(get_event_status))
         .route("/dead-letters", get(list_dead_letters))
         .route("/dead-letters/{id}/redrive", post(redrive_dead_letter))
-        .with_state(state)
+        .route_layer(middleware::from_fn_with_state(
+            auth_state,
+            authentication_middleware,
+        ));
+
+    Router::new()
+        .route("/livez", get(liveness))
+        .merge(protected)
+        .with_state(api_state)
 }
 
 pub(crate) async fn run(
@@ -237,17 +295,25 @@ pub(crate) async fn run(
     storage: StorageHandle,
     next_id: u64,
     event_index: SharedEventIndex,
+    config: &Config,
 ) -> Result<(), io::Error> {
-    let state = ApiState::new(
+    let api_state = ApiState::new(
         sender,
         storage,
         Arc::new(AtomicU64::new(next_id)),
         event_index,
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
-    axum::serve(listener, router(state))
+
+    let auth_state = AuthState {
+        token: Arc::new(config.api_token.clone()),
+    };
+
+    let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
+
+    axum::serve(listener, router(auth_state, api_state))
         .with_graceful_shutdown(async move { shutdown.cancelled().await })
         .await?;
+
     Ok(())
 }
 
@@ -258,6 +324,7 @@ mod tests {
     use tokio::{sync::mpsc::error::TryRecvError, time::timeout};
 
     use crate::{
+        config::RawConfig,
         delivery::{DeliveryError, DeliveryOutcome},
         event_index::EventIndex,
         journal::{JournalRecord, recover},
@@ -268,10 +335,210 @@ mod tests {
 
     use super::*;
 
+    const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn test_auth_state() -> AuthState {
+        let config = Config::try_from(RawConfig {
+            bind_addr: Some("127.0.0.1:0".to_owned()),
+            journal_path: Some("test-events.jsonl".to_owned()),
+            api_token: Some(TEST_TOKEN.to_owned()),
+            ..RawConfig::default()
+        })
+        .expect("invalid test configuration");
+
+        AuthState {
+            token: Arc::new(config.api_token),
+        }
+    }
+
     #[derive(Deserialize)]
     struct AcceptedResponse {
         id: u64,
         status: String,
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn authentication_rejects_missing_or_invalid_token() {
+        let directory = tempfile::tempdir().expect("failed to create temp directory");
+        let path = directory.path().join("events.jsonl");
+
+        timeout(Duration::from_secs(10), async {
+            let event_index = Arc::new(Mutex::new(EventIndex::default()));
+            let (storage, writer_handle) =
+                StorageWriter::start_writer(&path, Arc::clone(&event_index))
+                    .await
+                    .expect("failed to start storage writer");
+            let (sender, _receiver) = mpsc::channel::<Event>(1);
+            let state = ApiState::new(
+                sender,
+                storage.clone(),
+                Arc::new(AtomicU64::new(1)),
+                event_index,
+            );
+            let mut server = TestServer::start(router(test_auth_state(), state)).await;
+            let client = reqwest::Client::new();
+
+            server.endpoint.set_path("/livez");
+            let liveness = client
+                .get(server.endpoint.clone())
+                .send()
+                .await
+                .expect("liveness request failed");
+
+            server.endpoint.set_path("/events/42");
+            let missing = client
+                .get(server.endpoint.clone())
+                .send()
+                .await
+                .expect("request without token failed");
+            let invalid = client
+                .get(server.endpoint.clone())
+                .bearer_auth("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+                .send()
+                .await
+                .expect("request with invalid token failed");
+            let authorized = client
+                .get(server.endpoint.clone())
+                .bearer_auth(TEST_TOKEN)
+                .send()
+                .await
+                .expect("authenticated status request failed");
+
+            server.endpoint.set_path("/events");
+            let missing_post = client
+                .post(server.endpoint.clone())
+                .json(&serde_json::json!({ "topic": "invoice.created" }))
+                .send()
+                .await
+                .expect("POST without token failed");
+
+            drop(client);
+            server.shutdown().await;
+            drop(storage);
+            writer_handle.await.expect("storage writer panicked");
+
+            assert_eq!(liveness.status(), StatusCode::OK);
+            assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(missing.headers().get(WWW_AUTHENTICATE).unwrap(), "Bearer");
+            assert_eq!(invalid.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(authorized.status(), StatusCode::NOT_FOUND);
+            assert_eq!(missing_post.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                missing_post.headers().get(WWW_AUTHENTICATE).unwrap(),
+                "Bearer"
+            );
+        })
+        .await
+        .expect("authentication test timed out");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn authorized_event_can_be_persisted() {
+        let directory = tempfile::tempdir().expect("failed to create temp directory");
+        let path = directory.path().join("events.jsonl");
+
+        timeout(Duration::from_secs(10), async {
+            let event_index = Arc::new(Mutex::new(EventIndex::default()));
+            let (storage, writer_handle) =
+                StorageWriter::start_writer(&path, Arc::clone(&event_index))
+                    .await
+                    .expect("failed to start storage writer");
+            let (sender, mut receiver) = mpsc::channel::<Event>(2);
+            let state = ApiState::new(
+                sender,
+                storage.clone(),
+                Arc::new(AtomicU64::new(42)),
+                event_index,
+            );
+            let mut server = TestServer::start(router(test_auth_state(), state)).await;
+            let client = reqwest::Client::new();
+            let payload = serde_json::json!({ "topic": "invoice.created" });
+
+            server.endpoint.set_path("/events");
+            let response = client
+                .post(server.endpoint.clone())
+                .bearer_auth(TEST_TOKEN)
+                .json(&payload)
+                .send()
+                .await
+                .expect("authenticated acceptance request failed");
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let accepted: AcceptedResponse =
+                response.json().await.expect("invalid acceptance JSON");
+            let journal_after_acceptance = tokio::fs::read(&path)
+                .await
+                .expect("failed to read journal after acceptance");
+            let queued_event = receiver.try_recv().expect("accepted event was not queued");
+            assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+
+            server
+                .endpoint
+                .set_path(&format!("/events/{}", accepted.id));
+            let status_response = client
+                .get(server.endpoint.clone())
+                .bearer_auth(TEST_TOKEN)
+                .send()
+                .await
+                .expect("authenticated status request failed");
+            assert_eq!(status_response.status(), StatusCode::OK);
+            let status_body: serde_json::Value =
+                status_response.json().await.expect("invalid status JSON");
+
+            server.endpoint.set_path("/events");
+            let unauthorized = client
+                .post(server.endpoint.clone())
+                .json(&payload)
+                .send()
+                .await
+                .expect("acceptance request without token failed");
+            let unauthorized_status = unauthorized.status();
+            drop(unauthorized);
+            let journal_after_rejection = tokio::fs::read(&path)
+                .await
+                .expect("failed to read journal after unauthorized request");
+            let remaining = receiver.try_recv();
+
+            drop(client);
+            server.shutdown().await;
+            drop(storage);
+            writer_handle.await.expect("storage writer panicked");
+
+            assert_eq!(accepted.status, "queued");
+            assert_eq!(queued_event.id(), accepted.id);
+            assert_eq!(queued_event.topic(), "invoice.created");
+            assert_eq!(
+                status_body,
+                serde_json::json!({
+                    "id": accepted.id,
+                    "topic": "invoice.created",
+                    "status": "queued"
+                })
+            );
+            let records: Vec<JournalRecord> = std::str::from_utf8(&journal_after_acceptance)
+                .expect("journal is not UTF-8")
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("invalid JSONL record"))
+                .collect();
+            assert_eq!(
+                records,
+                vec![JournalRecord::Accepted {
+                    id: accepted.id,
+                    topic: "invoice.created".to_owned(),
+                    idempotency_key: None,
+                }]
+            );
+            assert_eq!(unauthorized_status, StatusCode::UNAUTHORIZED);
+            assert_eq!(journal_after_rejection, journal_after_acceptance);
+            assert!(matches!(remaining, Err(TryRecvError::Empty)));
+            assert_eq!(
+                tokio::fs::read(&path)
+                    .await
+                    .expect("failed to read final journal"),
+                journal_after_acceptance
+            );
+        })
+        .await
+        .expect("authorized persistence test timed out");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -301,12 +568,13 @@ mod tests {
                 Arc::new(AtomicU64::new(44)),
                 event_index,
             );
-            let mut server = TestServer::start(router(state)).await;
+            let mut server = TestServer::start(router(test_auth_state(), state)).await;
             server.endpoint.set_path("/events/42");
             let client = reqwest::Client::new();
 
             let response = client
                 .get(server.endpoint.clone())
+                .bearer_auth(TEST_TOKEN)
                 .send()
                 .await
                 .expect("queued status request failed");
@@ -323,6 +591,7 @@ mod tests {
                 .expect("failed to persist delivered event");
             let response = client
                 .get(server.endpoint.clone())
+                .bearer_auth(TEST_TOKEN)
                 .send()
                 .await
                 .expect("delivered status request failed");
@@ -349,6 +618,7 @@ mod tests {
             server.endpoint.set_path("/events/43");
             let response = client
                 .get(server.endpoint.clone())
+                .bearer_auth(TEST_TOKEN)
                 .send()
                 .await
                 .expect("failed status request failed");
@@ -362,6 +632,7 @@ mod tests {
             server.endpoint.set_path("/events/999");
             let response = client
                 .get(server.endpoint.clone())
+                .bearer_auth(TEST_TOKEN)
                 .send()
                 .await
                 .expect("unknown event status request failed");
@@ -408,12 +679,13 @@ mod tests {
                 Arc::new(AtomicU64::new(42)),
                 event_index,
             );
-            let mut server = TestServer::start(router(state)).await;
+            let mut server = TestServer::start(router(test_auth_state(), state)).await;
             server.endpoint.set_path("/events");
             let client = reqwest::Client::new();
 
             let response = client
                 .post(server.endpoint.clone())
+                .bearer_auth(TEST_TOKEN)
                 .header("Idempotency-Key", "request-42")
                 .json(&serde_json::json!({ "topic": "invoice.created" }))
                 .send()
@@ -424,6 +696,7 @@ mod tests {
 
             let response = client
                 .post(server.endpoint.clone())
+                .bearer_auth(TEST_TOKEN)
                 .header("Idempotency-Key", "request-42")
                 .json(&serde_json::json!({ "topic": "invoice.created" }))
                 .send()
@@ -458,6 +731,7 @@ mod tests {
 
             let response = client
                 .post(server.endpoint.clone())
+                .bearer_auth(TEST_TOKEN)
                 .header("Idempotency-Key", "request-42")
                 .json(&serde_json::json!({ "topic": "payment.received" }))
                 .send()
@@ -507,16 +781,18 @@ mod tests {
                 Arc::new(AtomicU64::new(42)),
                 event_index,
             );
-            let mut server = TestServer::start(router(state)).await;
+            let mut server = TestServer::start(router(test_auth_state(), state)).await;
             server.endpoint.set_path("/events");
             let client = reqwest::Client::new();
 
             let first_request = client
                 .post(server.endpoint.clone())
+                .bearer_auth(TEST_TOKEN)
                 .header("Idempotency-Key", "request-42")
                 .json(&serde_json::json!({ "topic": "invoice.created" }));
             let second_request = client
                 .post(server.endpoint.clone())
+                .bearer_auth(TEST_TOKEN)
                 .header("Idempotency-Key", "request-42")
                 .json(&serde_json::json!({ "topic": "invoice.created" }));
             let (first, second) = tokio::join!(first_request.send(), second_request.send());
@@ -581,11 +857,12 @@ mod tests {
                 Arc::new(AtomicU64::new(recovered.next_id)),
                 event_index,
             );
-            let mut server = TestServer::start(router(state)).await;
+            let mut server = TestServer::start(router(test_auth_state(), state)).await;
             server.endpoint.set_path("/events");
             let client = reqwest::Client::new();
             let response = client
                 .post(server.endpoint.clone())
+                .bearer_auth(TEST_TOKEN)
                 .header("Idempotency-Key", "request-42")
                 .json(&serde_json::json!({ "topic": "invoice.created" }))
                 .send()
@@ -640,12 +917,13 @@ mod tests {
                 Arc::new(AtomicU64::new(1)),
                 Arc::clone(&event_index),
             );
-            let mut server = TestServer::start(router(state)).await;
+            let mut server = TestServer::start(router(test_auth_state(), state)).await;
             server.endpoint.set_path("/events");
             let client = reqwest::Client::new();
 
             let response = client
                 .post(server.endpoint.clone())
+                .bearer_auth(TEST_TOKEN)
                 .json(&serde_json::json!({ "topic": "invoice.created" }))
                 .send()
                 .await
@@ -715,12 +993,13 @@ mod tests {
                 Arc::new(AtomicU64::new(1)),
                 event_index,
             );
-            let mut server = TestServer::start(router(state)).await;
+            let mut server = TestServer::start(router(test_auth_state(), state)).await;
             server.endpoint.set_path("/events");
             let client = reqwest::Client::new();
 
             let response = client
                 .post(server.endpoint.clone())
+                .bearer_auth(TEST_TOKEN)
                 .json(&serde_json::json!({ "topic": "invoice.created" }))
                 .send()
                 .await
@@ -792,12 +1071,13 @@ mod tests {
                 Arc::new(AtomicU64::new(1)),
                 event_index,
             );
-            let mut server = TestServer::start(router(state)).await;
+            let mut server = TestServer::start(router(test_auth_state(), state)).await;
             server.endpoint.set_path("/events");
             let client = reqwest::Client::new();
 
             let response = client
                 .post(server.endpoint.clone())
+                .bearer_auth(TEST_TOKEN)
                 .json(&serde_json::json!({ "topic": "invoice.created" }))
                 .send()
                 .await
@@ -879,11 +1159,12 @@ mod tests {
                 Arc::new(AtomicU64::new(43)),
                 event_index,
             );
-            let mut server = TestServer::start(router(state)).await;
+            let mut server = TestServer::start(router(test_auth_state(), state)).await;
             server.endpoint.set_path("/dead-letters");
             let client = reqwest::Client::new();
             let response = client
                 .get(server.endpoint.clone())
+                .bearer_auth(TEST_TOKEN)
                 .send()
                 .await
                 .expect("dead letter listing request failed");
@@ -965,11 +1246,12 @@ mod tests {
                 Arc::new(AtomicU64::new(43)),
                 Arc::clone(&event_index),
             );
-            let mut server = TestServer::start(router(state)).await;
+            let mut server = TestServer::start(router(test_auth_state(), state)).await;
             server.endpoint.set_path("/dead-letters/42/redrive");
             let client = reqwest::Client::new();
             let response = client
                 .post(server.endpoint.clone())
+                .bearer_auth(TEST_TOKEN)
                 .send()
                 .await
                 .expect("redrive request failed");
@@ -994,6 +1276,7 @@ mod tests {
             server.endpoint.set_path("/dead-letters/999/redrive");
             let response = client
                 .post(server.endpoint.clone())
+                .bearer_auth(TEST_TOKEN)
                 .send()
                 .await
                 .expect("unknown dead letter request failed");
