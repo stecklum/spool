@@ -6,14 +6,14 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
-use crate::{dead_letters::DeadLetterIndex, event::Event, retry::RetrySchedule};
+use crate::{event::Event, event_index::EventIndex, retry::RetrySchedule};
 
 #[derive(Debug)]
 pub(crate) struct RecoveryState {
     pub(crate) events: Vec<Event>,
     pub(crate) next_id: u64,
     pub(crate) retry_schedules: HashMap<u64, RetrySchedule>,
-    pub(crate) dead_letters: DeadLetterIndex,
+    pub(crate) event_index: EventIndex,
 }
 
 #[derive(Debug)]
@@ -25,6 +25,10 @@ pub(crate) enum RecoveryError {
     },
     MissingLineTerminator,
     IdExhausted,
+    ConflictingIdempotencyKey {
+        line: usize,
+        key: String,
+    },
 }
 
 impl Display for RecoveryError {
@@ -36,6 +40,9 @@ impl Display for RecoveryError {
             }
             RecoveryError::MissingLineTerminator => write!(f, "Missing line terminator"),
             RecoveryError::IdExhausted => write!(f, "ID exhausted"),
+            RecoveryError::ConflictingIdempotencyKey { line, key } => {
+                write!(f, "conflicting idempotency key {} at line:{}", key, line)
+            }
         }
     }
 }
@@ -102,6 +109,15 @@ pub(crate) enum JournalError {
     Io(std::io::Error),
 }
 
+impl std::error::Error for JournalError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Serialization(error) => Some(error),
+            Self::Io(error) => Some(error),
+        }
+    }
+}
+
 impl Display for JournalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -117,6 +133,8 @@ pub(crate) enum JournalRecord {
     Accepted {
         id: u64,
         topic: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
     },
     Delivered {
         id: u64,
@@ -186,7 +204,7 @@ fn recover_content(content: &str) -> Result<RecoveryState, RecoveryError> {
     let mut accepted = Vec::<Event>::new();
     let mut completed = HashSet::<u64>::new();
     let mut retry_schedules = HashMap::new();
-    let mut dead_letters = DeadLetterIndex::default();
+    let mut event_index = EventIndex::default();
 
     for (index, line) in content.lines().enumerate() {
         let record: JournalRecord =
@@ -196,18 +214,32 @@ fn recover_content(content: &str) -> Result<RecoveryState, RecoveryError> {
             })?;
 
         match record {
-            JournalRecord::Accepted { id, topic } => {
+            JournalRecord::Accepted {
+                id,
+                topic,
+                idempotency_key,
+            } => {
+                if let Some(key) = &idempotency_key
+                    && let Some((existing_id, _)) = event_index.find_key(key)
+                    && existing_id != id
+                {
+                    return Err(RecoveryError::ConflictingIdempotencyKey {
+                        line: index + 1,
+                        key: key.clone(),
+                    });
+                }
+
                 let event = Event::new(id, &topic);
                 accepted.push(event);
-                dead_letters.record_accepted(id, topic);
+                event_index.record_accepted(id, topic, idempotency_key);
             }
             JournalRecord::Delivered { id } => {
                 completed.insert(id);
-                dead_letters.record_delivered(id);
+                event_index.record_delivered(id);
             }
             JournalRecord::Failed { id } => {
                 completed.insert(id);
-                dead_letters.record_failed(id);
+                event_index.record_failed(id);
             }
             JournalRecord::RetryScheduled {
                 id,
@@ -232,7 +264,7 @@ fn recover_content(content: &str) -> Result<RecoveryState, RecoveryError> {
                 events: Vec::new(),
                 next_id: 1,
                 retry_schedules: HashMap::new(),
-                dead_letters,
+                event_index,
             });
         }
     };
@@ -251,7 +283,7 @@ fn recover_content(content: &str) -> Result<RecoveryState, RecoveryError> {
             events: pending,
             next_id,
             retry_schedules,
-            dead_letters,
+            event_index,
         }),
         None => Err(RecoveryError::IdExhausted),
     }
@@ -324,7 +356,7 @@ pub(crate) async fn repair_trailing_record(
 
 #[cfg(test)]
 mod tests {
-    use crate::dead_letters::DeadLetter;
+    use crate::event_index::DeadLetter;
 
     use super::*;
 
@@ -340,6 +372,7 @@ mod tests {
                 .append(&JournalRecord::Accepted {
                     id,
                     topic: "überweisung.created".to_owned(),
+                    idempotency_key: None,
                 })
                 .await
                 .unwrap();
@@ -514,6 +547,7 @@ mod tests {
                 .append(&JournalRecord::Accepted {
                     id,
                     topic: topic.to_owned(),
+                    idempotency_key: None,
                 })
                 .await
                 .unwrap();
@@ -655,6 +689,7 @@ mod tests {
         let record = JournalRecord::Accepted {
             id: 42,
             topic: "invoice.created".to_owned(),
+            idempotency_key: None,
         };
 
         let mut journal = FileJournal::open(&path)
@@ -685,11 +720,13 @@ mod tests {
         let first_record = JournalRecord::Accepted {
             id: 42,
             topic: "invoice.created".to_owned(),
+            idempotency_key: None,
         };
 
         let second_record = JournalRecord::Accepted {
             id: 43,
             topic: "payment.received".to_owned(),
+            idempotency_key: None,
         };
 
         {
@@ -711,6 +748,7 @@ mod tests {
         let third_record = JournalRecord::Accepted {
             id: 44,
             topic: "shipment.sent".to_owned(),
+            idempotency_key: None,
         };
 
         let mut journal = FileJournal::open(&path)
@@ -761,7 +799,7 @@ mod tests {
         tokio::fs::write(&path, content).await.unwrap();
 
         let recovered = recover(&path).await.unwrap();
-        let dead_letters = recovered.dead_letters.list_failed();
+        let dead_letters = recovered.event_index.list_failed();
 
         assert_eq!(
             dead_letters,

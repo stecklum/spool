@@ -5,10 +5,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     api,
-    dead_letters::SharedDeadLetterIndex,
     delivery::DeliveryOutcome,
     dispatcher::Dispatcher,
     event::Event,
+    event_index::SharedEventIndex,
     journal::{RepairOutcome, recover, repair_trailing_record},
     results::collect_results,
     storage::StorageWriter,
@@ -74,14 +74,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let recovered = recover(path).await?;
     let recovered_retries = Arc::new(recovered.retry_schedules);
 
-    let dead_letters: SharedDeadLetterIndex = Arc::new(sync::Mutex::new(recovered.dead_letters));
+    let event_index: SharedEventIndex = Arc::new(sync::Mutex::new(recovered.event_index));
 
-    let (storage_handle, writer_handle) = StorageWriter::start_writer(path).await?;
-    let results_handle = tokio::spawn(collect_results(
-        results_receiver,
-        storage_handle.clone(),
-        Arc::clone(&dead_letters),
-    ));
+    let (storage_handle, writer_handle) =
+        StorageWriter::start_writer(path, Arc::clone(&event_index)).await?;
+    let results_handle = tokio::spawn(collect_results(results_receiver, storage_handle.clone()));
 
     for _ in 0..WORKER_COUNT {
         let (sender, receiver) = mpsc::channel::<Event>(1);
@@ -135,7 +132,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             server_shutdown,
             storage_handle,
             next_id,
-            Arc::clone(&dead_letters),
+            Arc::clone(&event_index),
         )
         .await
     }

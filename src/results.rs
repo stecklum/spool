@@ -1,7 +1,6 @@
 use tokio::sync::mpsc;
 
 use crate::{
-    dead_letters::SharedDeadLetterIndex,
     delivery::DeliveryOutcome,
     journal::JournalRecord,
     storage::{StorageError, StorageHandle},
@@ -10,7 +9,6 @@ use crate::{
 #[derive(Debug)]
 pub(crate) enum CollectorError {
     Storage(StorageError),
-    DeadLetterIndexPoisoned,
 }
 
 impl std::fmt::Display for CollectorError {
@@ -18,9 +16,6 @@ impl std::fmt::Display for CollectorError {
         match self {
             Self::Storage(_) => {
                 write!(f, "failed to persist delivery result")
-            }
-            Self::DeadLetterIndexPoisoned => {
-                write!(f, "dead letter index mutex is poisoned")
             }
         }
     }
@@ -30,7 +25,6 @@ impl std::error::Error for CollectorError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Storage(error) => Some(error),
-            Self::DeadLetterIndexPoisoned => None,
         }
     }
 }
@@ -54,7 +48,6 @@ impl DeliverySummary {
 pub(crate) async fn collect_results(
     mut receiver: mpsc::Receiver<DeliveryOutcome>,
     storage: StorageHandle,
-    dead_letters: SharedDeadLetterIndex,
 ) -> Result<DeliverySummary, CollectorError> {
     let mut summary = DeliverySummary::default();
 
@@ -76,28 +69,10 @@ pub(crate) async fn collect_results(
         match outcome {
             Ok(receipt) => {
                 summary.delivered += 1;
-
-                {
-                    let mut index = dead_letters
-                        .lock()
-                        .map_err(|_| CollectorError::DeadLetterIndexPoisoned)?;
-
-                    index.record_delivered(receipt.event_id());
-                }
-
                 println!("[DELIVERED] #{:02}", receipt.event_id())
             }
             Err(error) => {
                 summary.failed += 1;
-
-                {
-                    let mut index = dead_letters
-                        .lock()
-                        .map_err(|_| CollectorError::DeadLetterIndexPoisoned)?;
-
-                    index.record_failed(error.event_id());
-                }
-
                 eprintln!("[FAILED]    {}", error)
             }
         }
@@ -116,9 +91,9 @@ mod tests {
     use tokio::{sync::mpsc, time::timeout};
 
     use crate::{
-        dead_letters::DeadLetterIndex,
         delivery::{DeliveryError, DeliveryOutcome},
         event::DeliveryReceipt,
+        event_index::EventIndex,
         journal::{JournalRecord, recover},
         results::{CollectorError, DeliverySummary, collect_results},
         storage::{StorageError, StorageWriter},
@@ -128,10 +103,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("events.jsonl");
 
+        let event_index = Arc::new(Mutex::new(EventIndex::default()));
+
         timeout(Duration::from_secs(10), async {
-            let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
-            let dead_letters = Arc::new(Mutex::new(DeadLetterIndex::default()));
-            let result = collect_results(receiver, storage, dead_letters).await;
+            let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
+                .await
+                .unwrap();
+            let result = collect_results(receiver, storage).await;
             writer_handle.await.expect("storage writer panicked");
             result.expect("collector failed to persist results")
         })
@@ -193,8 +171,12 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("events.jsonl");
 
+        let event_index = Arc::new(Mutex::new(EventIndex::default()));
+
         timeout(Duration::from_secs(10), async {
-            let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
+            let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
+                .await
+                .unwrap();
             let accepted = [(7, "invoice.created"), (2, "payment.received")];
             for (id, topic) in accepted {
                 // Accepted records precede the final outcomes, just as in the API.
@@ -202,14 +184,14 @@ mod tests {
                     .append(JournalRecord::Accepted {
                         id,
                         topic: topic.to_owned(),
+                        idempotency_key: None,
                     })
                     .await
                     .unwrap();
             }
 
             let (sender, receiver) = mpsc::channel::<DeliveryOutcome>(2);
-            let dead_letters = Arc::new(Mutex::new(DeadLetterIndex::default()));
-            let collector_handle = tokio::spawn(collect_results(receiver, storage, dead_letters));
+            let collector_handle = tokio::spawn(collect_results(receiver, storage));
             sender.send(Ok(DeliveryReceipt::success(7))).await.unwrap();
             sender
                 .send(Err(DeliveryError::Rejected {
@@ -238,6 +220,7 @@ mod tests {
                 .map(|(id, topic)| JournalRecord::Accepted {
                     id,
                     topic: topic.to_owned(),
+                    idempotency_key: None,
                 })
                 .collect();
             expected.push(JournalRecord::Delivered { id: 7 });
@@ -256,7 +239,12 @@ mod tests {
     async fn collector_returns_storage_error_when_writer_stops() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("events.jsonl");
-        let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
+
+        let event_index = Arc::new(Mutex::new(EventIndex::default()));
+
+        let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
+            .await
+            .unwrap();
         writer_handle.abort();
         assert!(writer_handle.await.unwrap_err().is_cancelled());
 
@@ -267,15 +255,10 @@ mod tests {
             .await
             .unwrap();
 
-        let dead_letters = Arc::new(Mutex::new(DeadLetterIndex::default()));
-
         // Keep the sender open: a storage error must stop the collector immediately.
-        let result = timeout(
-            Duration::from_secs(10),
-            collect_results(receiver, storage, dead_letters),
-        )
-        .await
-        .expect("collector ignored the storage error");
+        let result = timeout(Duration::from_secs(10), collect_results(receiver, storage))
+            .await
+            .expect("collector ignored the storage error");
 
         assert!(matches!(
             result,

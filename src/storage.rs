@@ -2,31 +2,51 @@ use std::fmt::Display;
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::journal::{FileJournal, JournalError, JournalRecord};
+use crate::{
+    event_index::SharedEventIndex,
+    journal::{FileJournal, JournalError, JournalRecord},
+};
 
-pub(crate) struct AppendCommand {
-    record: JournalRecord,
-    response: oneshot::Sender<Result<(), JournalError>>,
+enum StorageCommand {
+    Append {
+        record: JournalRecord,
+        response: oneshot::Sender<Result<(), StorageError>>,
+    },
+    AcceptEvent {
+        id: u64,
+        topic: String,
+        key: Option<String>,
+        response: oneshot::Sender<Result<AcceptDecision, StorageError>>,
+    },
 }
 
-impl AppendCommand {
-    fn new(record: JournalRecord, response: oneshot::Sender<Result<(), JournalError>>) -> Self {
-        AppendCommand { record, response }
-    }
+pub(crate) enum AcceptDecision {
+    Created { id: u64 },
+    Existing { id: u64 },
+    Conflict,
 }
 
 #[derive(Debug)]
 pub(crate) enum StorageError {
     Journal(JournalError),
+    EventIndexPoisoned,
     WriterStopped,
 }
 
-impl std::error::Error for StorageError {}
+impl std::error::Error for StorageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Journal(error) => Some(error),
+            Self::EventIndexPoisoned | Self::WriterStopped => None,
+        }
+    }
+}
 
 impl Display for StorageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StorageError::Journal(err) => write!(f, "journal error: {}", err),
+            StorageError::EventIndexPoisoned => write!(f, "event index mutex is poisoned"),
             StorageError::WriterStopped => write!(f, "storage writer stopped unexpectedly"),
         }
     }
@@ -34,39 +54,68 @@ impl Display for StorageError {
 
 #[derive(Clone)]
 pub(crate) struct StorageHandle {
-    sender: mpsc::Sender<AppendCommand>,
+    sender: mpsc::Sender<StorageCommand>,
 }
 
 impl StorageHandle {
     pub(crate) async fn append(&self, record: JournalRecord) -> Result<(), StorageError> {
-        let (response_tx, response_rx) = oneshot::channel::<Result<(), JournalError>>();
+        let (response_tx, response_rx) = oneshot::channel::<Result<(), StorageError>>();
 
-        let command = AppendCommand::new(record, response_tx);
+        let command = StorageCommand::Append {
+            record,
+            response: response_tx,
+        };
 
         self.sender
             .send(command)
             .await
             .map_err(|_| StorageError::WriterStopped)?;
 
-        response_rx
+        response_rx.await.map_err(|_| StorageError::WriterStopped)?
+    }
+
+    pub(crate) async fn accept_event(
+        &self,
+        id: u64,
+        topic: String,
+        key: Option<String>,
+    ) -> Result<AcceptDecision, StorageError> {
+        let (response_tx, response_rx) = oneshot::channel::<Result<AcceptDecision, StorageError>>();
+
+        let command = StorageCommand::AcceptEvent {
+            id,
+            topic,
+            key,
+            response: response_tx,
+        };
+
+        self.sender
+            .send(command)
             .await
-            .map_err(|_| StorageError::WriterStopped)?
-            .map_err(StorageError::Journal)
+            .map_err(|_| StorageError::WriterStopped)?;
+
+        response_rx.await.map_err(|_| StorageError::WriterStopped)?
     }
 }
 
 pub(crate) struct StorageWriter {
     journal: FileJournal,
-    receiver: mpsc::Receiver<AppendCommand>,
+    index: SharedEventIndex,
+    receiver: mpsc::Receiver<StorageCommand>,
 }
 
 impl StorageWriter {
     pub(crate) async fn start_writer(
         path: impl AsRef<std::path::Path>,
+        index: SharedEventIndex,
     ) -> std::io::Result<(StorageHandle, tokio::task::JoinHandle<()>)> {
         let journal = FileJournal::open(path).await?;
-        let (sender, receiver) = mpsc::channel::<AppendCommand>(16);
-        let writer = Self { journal, receiver };
+        let (sender, receiver) = mpsc::channel::<StorageCommand>(16);
+        let writer = Self {
+            journal,
+            index,
+            receiver,
+        };
         let writer_handle = tokio::spawn(async move { writer.run().await });
         let storage_handle = StorageHandle { sender };
         Ok((storage_handle, writer_handle))
@@ -74,23 +123,114 @@ impl StorageWriter {
 
     async fn run(mut self) {
         while let Some(command) = self.receiver.recv().await {
-            let result = self.journal.append(&command.record).await;
-            let failed = result.is_err();
+            match command {
+                StorageCommand::Append { record, response } => {
+                    let result = self
+                        .journal
+                        .append(&record)
+                        .await
+                        .map_err(StorageError::Journal)
+                        .and_then(|()| self.update_index(record));
 
-            let _ = command.response.send(result);
+                    let failed = result.is_err();
 
-            if failed {
-                break;
+                    let _ = response.send(result);
+
+                    if failed {
+                        break;
+                    }
+                }
+                StorageCommand::AcceptEvent {
+                    id,
+                    topic,
+                    key,
+                    response,
+                } => {
+                    let result = self.process_accept(id, topic, key).await;
+
+                    let failed = result.is_err();
+
+                    let _ = response.send(result);
+
+                    if failed {
+                        break;
+                    }
+                }
             }
         }
+    }
+
+    async fn process_accept(
+        &mut self,
+        id: u64,
+        topic: String,
+        key: Option<String>,
+    ) -> Result<AcceptDecision, StorageError> {
+        let existing = {
+            let index = self
+                .index
+                .lock()
+                .map_err(|_| StorageError::EventIndexPoisoned)?;
+
+            key.as_deref().and_then(|key| index.find_key(key))
+        };
+
+        match existing {
+            Some((existing_id, existing_topic)) if existing_topic == topic => {
+                Ok(AcceptDecision::Existing { id: existing_id })
+            }
+            Some(_) => Ok(AcceptDecision::Conflict),
+            None => {
+                let record = JournalRecord::Accepted {
+                    id,
+                    topic,
+                    idempotency_key: key,
+                };
+
+                self.journal
+                    .append(&record)
+                    .await
+                    .map_err(StorageError::Journal)?;
+
+                self.update_index(record)?;
+
+                Ok(AcceptDecision::Created { id })
+            }
+        }
+    }
+
+    fn update_index(&self, record: JournalRecord) -> Result<(), StorageError> {
+        let mut index = self
+            .index
+            .lock()
+            .map_err(|_| StorageError::EventIndexPoisoned)?;
+
+        match record {
+            JournalRecord::Accepted {
+                id,
+                topic,
+                idempotency_key,
+            } => index.record_accepted(id, topic, idempotency_key),
+            JournalRecord::Delivered { id } => index.record_delivered(id),
+            JournalRecord::Failed { id } => index.record_failed(id),
+            JournalRecord::RetryScheduled { .. } => {}
+        }
+
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{io::ErrorKind, time::Duration};
+    use std::{
+        io::ErrorKind,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     use tokio::time::timeout;
+
+    use crate::event_index::EventIndex;
 
     use super::*;
 
@@ -99,8 +239,10 @@ mod tests {
         let directory = tempfile::tempdir().expect("failed to create temp directory");
         let path = directory.path().join("events.jsonl");
 
+        let event_index = Arc::new(Mutex::new(EventIndex::default()));
+
         timeout(Duration::from_secs(10), async {
-            let (storage, writer_handle) = StorageWriter::start_writer(&path)
+            let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
                 .await
                 .expect("failed to start storage writer");
 
@@ -108,6 +250,7 @@ mod tests {
                 .append(JournalRecord::Accepted {
                     id: 42,
                     topic: "invoice.created".to_owned(),
+                    idempotency_key: None,
                 })
                 .await
                 .expect("first record was not acknowledged");
@@ -123,6 +266,7 @@ mod tests {
                 JournalRecord::Accepted {
                     id: 42,
                     topic: "invoice.created".to_owned(),
+                    idempotency_key: None
                 }
             );
 
@@ -130,6 +274,7 @@ mod tests {
                 .append(JournalRecord::Accepted {
                     id: 43,
                     topic: "invoice.paid".to_owned(),
+                    idempotency_key: None,
                 })
                 .await
                 .expect("second record was not acknowledged");
@@ -152,10 +297,12 @@ mod tests {
                     JournalRecord::Accepted {
                         id: 42,
                         topic: "invoice.created".to_owned(),
+                        idempotency_key: None
                     },
                     JournalRecord::Accepted {
                         id: 43,
                         topic: "invoice.paid".to_owned(),
+                        idempotency_key: None
                     },
                 ]
             );
@@ -169,8 +316,10 @@ mod tests {
         let directory = tempfile::tempdir().expect("failed to create temp directory");
         let path = directory.path().join("events.jsonl");
 
+        let event_index = Arc::new(Mutex::new(EventIndex::default()));
+
         timeout(Duration::from_secs(10), async {
-            let (storage, writer_handle) = StorageWriter::start_writer(&path)
+            let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
                 .await
                 .expect("failed to start storage writer");
             let first = storage.clone();
@@ -182,6 +331,7 @@ mod tests {
                         .append(JournalRecord::Accepted {
                             id,
                             topic: "invoice.created".to_owned(),
+                            idempotency_key: None,
                         })
                         .await
                         .expect("first caller's record was not acknowledged");
@@ -193,6 +343,7 @@ mod tests {
                         .append(JournalRecord::Accepted {
                             id,
                             topic: "invoice.paid".to_owned(),
+                            idempotency_key: None,
                         })
                         .await
                         .expect("second caller's record was not acknowledged");
@@ -218,7 +369,12 @@ mod tests {
             let ids: Vec<u64> = records
                 .iter()
                 .map(|record| {
-                    let JournalRecord::Accepted { id, topic } = record else {
+                    let JournalRecord::Accepted {
+                        id,
+                        topic,
+                        idempotency_key: None,
+                    } = record
+                    else {
                         panic!("unexpected terminal record in accepted-event journal");
                     };
                     let expected_topic = if *id <= 10 {
@@ -249,9 +405,14 @@ mod tests {
         let directory = tempfile::tempdir().expect("failed to create temp directory");
         let path = directory.path().join("missing").join("events.jsonl");
 
-        let result = timeout(Duration::from_secs(10), StorageWriter::start_writer(&path))
-            .await
-            .expect("opening the journal did not finish");
+        let event_index = Arc::new(Mutex::new(EventIndex::default()));
+
+        let result = timeout(
+            Duration::from_secs(10),
+            StorageWriter::start_writer(&path, event_index),
+        )
+        .await
+        .expect("opening the journal did not finish");
 
         match result {
             Err(error) => assert_eq!(error.kind(), ErrorKind::NotFound),

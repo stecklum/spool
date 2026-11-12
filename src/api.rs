@@ -6,7 +6,7 @@ use std::{
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
@@ -14,10 +14,9 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    dead_letters::{DeadLetter, SharedDeadLetterIndex},
     event::Event,
-    journal::JournalRecord,
-    storage::StorageHandle,
+    event_index::{DeadLetter, EventStatus, EventStatusView, SharedEventIndex},
+    storage::{AcceptDecision, StorageHandle},
 };
 
 #[derive(Clone)]
@@ -25,7 +24,7 @@ struct ApiState {
     sender: mpsc::Sender<Event>,
     storage: StorageHandle,
     next_id: Arc<AtomicU64>,
-    dead_letters: SharedDeadLetterIndex,
+    event_index: SharedEventIndex,
 }
 
 impl ApiState {
@@ -33,13 +32,13 @@ impl ApiState {
         sender: mpsc::Sender<Event>,
         storage: StorageHandle,
         next_id: Arc<AtomicU64>,
-        dead_letters: SharedDeadLetterIndex,
+        event_index: SharedEventIndex,
     ) -> Self {
         Self {
             sender,
             storage,
             next_id,
-            dead_letters,
+            event_index,
         }
     }
 }
@@ -52,15 +51,12 @@ struct CreateEventRequest {
 #[derive(Serialize)]
 struct CreateEventResponse {
     id: u64,
-    status: &'static str,
+    status: EventStatus,
 }
 
 impl CreateEventResponse {
-    fn queued(id: u64) -> Self {
-        Self {
-            id,
-            status: "queued",
-        }
+    fn new(id: u64, status: EventStatus) -> Self {
+        Self { id, status }
     }
 }
 
@@ -70,15 +66,38 @@ async fn liveness() -> &'static str {
 
 async fn enqueue_event(
     State(state): State<ApiState>,
+    headers: HeaderMap,
     Json(request): Json<CreateEventRequest>,
 ) -> Result<(StatusCode, Json<CreateEventResponse>), StatusCode> {
-    accept_topic(&state, &request.topic).await
+    let idempotency_key_header_values = headers.get_all("idempotency-key");
+
+    if idempotency_key_header_values.iter().count() > 1 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let Some(value) = idempotency_key_header_values.iter().next() else {
+        return accept_topic(&state, &request.topic, None).await;
+    };
+
+    let key = value.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    let is_valid = !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+
+    if !is_valid {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    accept_topic(&state, &request.topic, Some(key)).await
 }
 
 async fn list_dead_letters(
     State(state): State<ApiState>,
 ) -> Result<(StatusCode, Json<Vec<DeadLetter>>), StatusCode> {
-    match state.dead_letters.lock() {
+    match state.event_index.lock() {
         Ok(dead_letters) => Ok((StatusCode::OK, Json(dead_letters.list_failed()))),
         Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
     }
@@ -90,19 +109,20 @@ async fn redrive_dead_letter(
 ) -> Result<(StatusCode, Json<CreateEventResponse>), StatusCode> {
     let failed_event = {
         let index = state
-            .dead_letters
+            .event_index
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
 
         index.get_failed(id).ok_or(StatusCode::NOT_FOUND)?
     };
 
-    accept_topic(&state, &failed_event.topic).await
+    accept_topic(&state, &failed_event.topic, None).await
 }
 
 async fn accept_topic(
     state: &ApiState,
     topic: &str,
+    idempotency_key: Option<&str>,
 ) -> Result<(StatusCode, Json<CreateEventResponse>), StatusCode> {
     println!("Received topic: {}", topic);
 
@@ -110,6 +130,35 @@ async fn accept_topic(
 
     if topic.is_empty() || topic.len() > 128 {
         return Err(StatusCode::BAD_REQUEST);
+    }
+
+    if let Some(key) = idempotency_key {
+        let existing = {
+            let index = state
+                .event_index
+                .lock()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+
+            index.find_key(key)
+        };
+
+        if let Some((id, existing_topic)) = existing {
+            if existing_topic == topic {
+                let status_view = get_status_view(id, state)?;
+
+                match status_view {
+                    Some(view) => {
+                        return Ok((
+                            StatusCode::OK,
+                            Json(CreateEventResponse::new(id, view.status)),
+                        ));
+                    }
+                    None => return Err(StatusCode::SERVICE_UNAVAILABLE),
+                };
+            } else {
+                return Err(StatusCode::CONFLICT);
+            }
+        }
     }
 
     let permit = state.sender.try_reserve().map_err(|error| match error {
@@ -123,35 +172,60 @@ async fn accept_topic(
 
     let event = Event::new(id, topic);
 
-    let record = JournalRecord::Accepted {
-        id,
-        topic: event.topic().to_owned(),
-    };
-
-    state
+    match state
         .storage
-        .append(record)
+        .accept_event(id, topic.to_owned(), idempotency_key.map(|s| s.to_owned()))
         .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    {
+        AcceptDecision::Created { id } => {
+            permit.send(event);
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(CreateEventResponse::new(id, EventStatus::Queued)),
+            ))
+        }
+        AcceptDecision::Existing { id } => {
+            drop(permit);
+            let status_view = get_status_view(id, state)?;
+            match status_view {
+                Some(view) => Ok((
+                    StatusCode::OK,
+                    Json(CreateEventResponse::new(id, view.status)),
+                )),
+                None => Err(StatusCode::SERVICE_UNAVAILABLE),
+            }
+        }
+        AcceptDecision::Conflict => Err(StatusCode::CONFLICT),
+    }
+}
+
+async fn get_event_status(
+    State(state): State<ApiState>,
+    Path(id): Path<u64>,
+) -> Result<(StatusCode, Json<EventStatusView>), StatusCode> {
+    let status = get_status_view(id, &state)?;
+
+    match status {
+        Some(status) => Ok((StatusCode::OK, Json(status))),
+        None => Err(StatusCode::NOT_FOUND),
+    }
+}
+
+fn get_status_view(id: u64, state: &ApiState) -> Result<Option<EventStatusView>, StatusCode> {
+    let index = state
+        .event_index
+        .lock()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
 
-    {
-        let mut dead_letters = state
-            .dead_letters
-            .lock()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-
-        dead_letters.record_accepted(id, topic.to_owned());
-    }
-
-    permit.send(event);
-
-    Ok((StatusCode::ACCEPTED, Json(CreateEventResponse::queued(id))))
+    Ok(index.get_status(id))
 }
 
 fn router(state: ApiState) -> Router {
     Router::new()
         .route("/livez", get(liveness))
         .route("/events", post(enqueue_event))
+        .route("/events/{id}", get(get_event_status))
         .route("/dead-letters", get(list_dead_letters))
         .route("/dead-letters/{id}/redrive", post(redrive_dead_letter))
         .with_state(state)
@@ -162,13 +236,13 @@ pub(crate) async fn run(
     shutdown: CancellationToken,
     storage: StorageHandle,
     next_id: u64,
-    dead_letters: SharedDeadLetterIndex,
+    event_index: SharedEventIndex,
 ) -> Result<(), io::Error> {
     let state = ApiState::new(
         sender,
         storage,
         Arc::new(AtomicU64::new(next_id)),
-        dead_letters,
+        event_index,
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
     axum::serve(listener, router(state))
@@ -184,8 +258,9 @@ mod tests {
     use tokio::{sync::mpsc::error::TryRecvError, time::timeout};
 
     use crate::{
-        dead_letters::DeadLetterIndex,
         delivery::{DeliveryError, DeliveryOutcome},
+        event_index::EventIndex,
+        journal::{JournalRecord, recover},
         results::collect_results,
         storage::{StorageError, StorageWriter},
         test_support::TestServer,
@@ -200,23 +275,370 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn event_status_reflects_terminal_state() {
+        let directory = tempfile::tempdir().expect("failed to create temp directory");
+        let path = directory.path().join("events.jsonl");
+
+        timeout(Duration::from_secs(10), async {
+            let event_index = Arc::new(Mutex::new(EventIndex::default()));
+            let (storage, writer_handle) =
+                StorageWriter::start_writer(&path, Arc::clone(&event_index))
+                    .await
+                    .expect("failed to start storage writer");
+            storage
+                .append(JournalRecord::Accepted {
+                    id: 42,
+                    topic: "invoice.created".to_owned(),
+                    idempotency_key: None,
+                })
+                .await
+                .expect("failed to persist accepted event");
+
+            let (sender, _receiver) = mpsc::channel::<Event>(8);
+            let state = ApiState::new(
+                sender,
+                storage.clone(),
+                Arc::new(AtomicU64::new(44)),
+                event_index,
+            );
+            let mut server = TestServer::start(router(state)).await;
+            server.endpoint.set_path("/events/42");
+            let client = reqwest::Client::new();
+
+            let response = client
+                .get(server.endpoint.clone())
+                .send()
+                .await
+                .expect("queued status request failed");
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: serde_json::Value = response.json().await.expect("invalid status JSON");
+            assert_eq!(
+                body,
+                serde_json::json!({ "id": 42, "topic": "invoice.created", "status": "queued" })
+            );
+
+            storage
+                .append(JournalRecord::Delivered { id: 42 })
+                .await
+                .expect("failed to persist delivered event");
+            let response = client
+                .get(server.endpoint.clone())
+                .send()
+                .await
+                .expect("delivered status request failed");
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: serde_json::Value = response.json().await.expect("invalid status JSON");
+            assert_eq!(
+                body,
+                serde_json::json!({ "id": 42, "topic": "invoice.created", "status": "delivered" })
+            );
+
+            for record in [
+                JournalRecord::Accepted {
+                    id: 43,
+                    topic: "payment.received".to_owned(),
+                    idempotency_key: None,
+                },
+                JournalRecord::Failed { id: 43 },
+            ] {
+                storage
+                    .append(record)
+                    .await
+                    .expect("failed to persist failed event state");
+            }
+            server.endpoint.set_path("/events/43");
+            let response = client
+                .get(server.endpoint.clone())
+                .send()
+                .await
+                .expect("failed status request failed");
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: serde_json::Value = response.json().await.expect("invalid status JSON");
+            assert_eq!(
+                body,
+                serde_json::json!({ "id": 43, "topic": "payment.received", "status": "failed" })
+            );
+
+            server.endpoint.set_path("/events/999");
+            let response = client
+                .get(server.endpoint.clone())
+                .send()
+                .await
+                .expect("unknown event status request failed");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            drop(response);
+
+            drop(client);
+            server.shutdown().await;
+            drop(storage);
+            writer_handle.await.expect("storage writer panicked");
+        })
+        .await
+        .expect("event status test timed out");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn idempotency_key_prevents_duplicate_acceptance() {
+        let directory = tempfile::tempdir().expect("failed to create temp directory");
+        let path = directory.path().join("events.jsonl");
+
+        // Old journals have no idempotency_key field.
+        let old_record: JournalRecord =
+            serde_json::from_str(r#"{"type":"accepted","id":7,"topic":"payment.received"}"#)
+                .expect("accepted record without idempotency key should deserialize");
+        assert_eq!(
+            old_record,
+            JournalRecord::Accepted {
+                id: 7,
+                topic: "payment.received".to_owned(),
+                idempotency_key: None,
+            }
+        );
+
+        timeout(Duration::from_secs(10), async {
+            let event_index = Arc::new(Mutex::new(EventIndex::default()));
+            let (storage, writer_handle) =
+                StorageWriter::start_writer(&path, Arc::clone(&event_index))
+                    .await
+                    .expect("failed to start storage writer");
+            let (sender, mut receiver) = mpsc::channel::<Event>(8);
+            let state = ApiState::new(
+                sender,
+                storage.clone(),
+                Arc::new(AtomicU64::new(42)),
+                event_index,
+            );
+            let mut server = TestServer::start(router(state)).await;
+            server.endpoint.set_path("/events");
+            let client = reqwest::Client::new();
+
+            let response = client
+                .post(server.endpoint.clone())
+                .header("Idempotency-Key", "request-42")
+                .json(&serde_json::json!({ "topic": "invoice.created" }))
+                .send()
+                .await
+                .expect("first acceptance request failed");
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let first: AcceptedResponse = response.json().await.expect("invalid first response");
+
+            let response = client
+                .post(server.endpoint.clone())
+                .header("Idempotency-Key", "request-42")
+                .json(&serde_json::json!({ "topic": "invoice.created" }))
+                .send()
+                .await
+                .expect("repeated acceptance request failed");
+            assert_eq!(response.status(), StatusCode::OK);
+            let second: AcceptedResponse = response.json().await.expect("invalid second response");
+            assert_eq!(first.id, second.id);
+            assert_eq!(first.status, "queued");
+            assert_eq!(second.status, "queued");
+
+            let event = receiver.try_recv().expect("accepted event was not queued");
+            assert_eq!(event.id(), first.id);
+            assert_eq!(event.topic(), "invoice.created");
+            assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+
+            let content = tokio::fs::read_to_string(&path)
+                .await
+                .expect("failed to read journal after repeated request");
+            let records: Vec<JournalRecord> = content
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("invalid JSONL record"))
+                .collect();
+            assert_eq!(
+                records,
+                vec![JournalRecord::Accepted {
+                    id: first.id,
+                    topic: "invoice.created".to_owned(),
+                    idempotency_key: Some("request-42".to_owned()),
+                }]
+            );
+
+            let response = client
+                .post(server.endpoint.clone())
+                .header("Idempotency-Key", "request-42")
+                .json(&serde_json::json!({ "topic": "payment.received" }))
+                .send()
+                .await
+                .expect("conflicting acceptance request failed");
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            drop(response);
+            assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+            assert_eq!(
+                tokio::fs::read_to_string(&path)
+                    .await
+                    .expect("failed to read journal after conflict"),
+                content
+            );
+
+            drop(client);
+            server.shutdown().await;
+            drop(storage);
+            writer_handle.await.expect("storage writer panicked");
+            assert_eq!(
+                tokio::fs::read_to_string(&path)
+                    .await
+                    .expect("failed to read final journal"),
+                content
+            );
+        })
+        .await
+        .expect("idempotency key test timed out");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn idempotency_survives_concurrent_requests_and_restart() {
+        let directory = tempfile::tempdir().expect("failed to create temp directory");
+        let path = directory.path().join("events.jsonl");
+
+        timeout(Duration::from_secs(10), async {
+            let event_index = Arc::new(Mutex::new(EventIndex::default()));
+            let (storage, writer_handle) =
+                StorageWriter::start_writer(&path, Arc::clone(&event_index))
+                    .await
+                    .expect("failed to start storage writer");
+            // Both requests must be able to reserve a queue slot.
+            let (sender, mut receiver) = mpsc::channel::<Event>(8);
+            let state = ApiState::new(
+                sender,
+                storage.clone(),
+                Arc::new(AtomicU64::new(42)),
+                event_index,
+            );
+            let mut server = TestServer::start(router(state)).await;
+            server.endpoint.set_path("/events");
+            let client = reqwest::Client::new();
+
+            let first_request = client
+                .post(server.endpoint.clone())
+                .header("Idempotency-Key", "request-42")
+                .json(&serde_json::json!({ "topic": "invoice.created" }));
+            let second_request = client
+                .post(server.endpoint.clone())
+                .header("Idempotency-Key", "request-42")
+                .json(&serde_json::json!({ "topic": "invoice.created" }));
+            let (first, second) = tokio::join!(first_request.send(), second_request.send());
+            let first = first.expect("first concurrent request failed");
+            let second = second.expect("second concurrent request failed");
+            assert!(
+                (first.status() == StatusCode::ACCEPTED && second.status() == StatusCode::OK)
+                    || (first.status() == StatusCode::OK
+                        && second.status() == StatusCode::ACCEPTED)
+            );
+            let first: AcceptedResponse = first.json().await.expect("invalid first response");
+            let second: AcceptedResponse = second.json().await.expect("invalid second response");
+            assert_eq!(first.id, second.id);
+            assert_eq!(first.status, "queued");
+            assert_eq!(second.status, "queued");
+            let original_id = first.id;
+
+            let event = receiver.try_recv().expect("accepted event was not queued");
+            assert_eq!(event.id(), original_id);
+            assert_eq!(event.topic(), "invoice.created");
+            assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+
+            // Stop HTTP first so that it releases its StorageHandle clone.
+            drop(client);
+            server.shutdown().await;
+            drop(storage);
+            writer_handle.await.expect("storage writer panicked");
+            drop(receiver);
+
+            let content = tokio::fs::read_to_string(&path)
+                .await
+                .expect("failed to read journal before restart");
+            let records: Vec<JournalRecord> = content
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("invalid JSONL record"))
+                .collect();
+            assert_eq!(
+                records,
+                vec![JournalRecord::Accepted {
+                    id: original_id,
+                    topic: "invoice.created".to_owned(),
+                    idempotency_key: Some("request-42".to_owned()),
+                }]
+            );
+
+            // Build the second server entirely from the recovered journal state.
+            let recovered = recover(&path).await.expect("failed to recover journal");
+            let event_index = Arc::new(Mutex::new(recovered.event_index));
+            let (storage, writer_handle) =
+                StorageWriter::start_writer(&path, Arc::clone(&event_index))
+                    .await
+                    .expect("failed to restart storage writer");
+            let (sender, mut receiver) = mpsc::channel::<Event>(8);
+            for event in recovered.events {
+                sender
+                    .try_send(event)
+                    .expect("failed to queue recovered event");
+            }
+            let state = ApiState::new(
+                sender,
+                storage.clone(),
+                Arc::new(AtomicU64::new(recovered.next_id)),
+                event_index,
+            );
+            let mut server = TestServer::start(router(state)).await;
+            server.endpoint.set_path("/events");
+            let client = reqwest::Client::new();
+            let response = client
+                .post(server.endpoint.clone())
+                .header("Idempotency-Key", "request-42")
+                .json(&serde_json::json!({ "topic": "invoice.created" }))
+                .send()
+                .await
+                .expect("acceptance request after restart failed");
+            assert_eq!(response.status(), StatusCode::OK);
+            let accepted: AcceptedResponse =
+                response.json().await.expect("invalid replay response");
+            assert_eq!(accepted.id, original_id);
+            assert_eq!(accepted.status, "queued");
+
+            // Recovery queues the original event once; the HTTP replay adds nothing.
+            let event = receiver.try_recv().expect("recovered event was not queued");
+            assert_eq!(event.id(), original_id);
+            assert_eq!(event.topic(), "invoice.created");
+            assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+
+            drop(client);
+            server.shutdown().await;
+            drop(storage);
+            writer_handle
+                .await
+                .expect("restarted storage writer panicked");
+            assert_eq!(
+                tokio::fs::read_to_string(&path)
+                    .await
+                    .expect("failed to read journal after restart"),
+                content
+            );
+        })
+        .await
+        .expect("concurrent acceptance and restart test timed out");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn accepted_event_is_persisted() {
         let directory = tempfile::tempdir().expect("failed to create temp directory");
         let path = directory.path().join("events.jsonl");
 
         timeout(Duration::from_secs(10), async {
-            let (storage, writer_handle) = StorageWriter::start_writer(&path)
-                .await
-                .expect("failed to start storage writer");
-            let (sender, mut receiver) = mpsc::channel::<Event>(1);
+            let event_index = Arc::new(Mutex::new(EventIndex::default()));
 
-            let dead_letters = Arc::new(Mutex::new(DeadLetterIndex::default()));
+            let (storage, writer_handle) =
+                StorageWriter::start_writer(&path, Arc::clone(&event_index))
+                    .await
+                    .expect("failed to start storage writer");
+            let (sender, mut receiver) = mpsc::channel::<Event>(1);
 
             let state = ApiState::new(
                 sender,
                 storage.clone(),
                 Arc::new(AtomicU64::new(1)),
-                dead_letters,
+                Arc::clone(&event_index),
             );
             let mut server = TestServer::start(router(state)).await;
             server.endpoint.set_path("/events");
@@ -259,6 +681,7 @@ mod tests {
                 vec![JournalRecord::Accepted {
                     id: accepted.id,
                     topic: "invoice.created".to_owned(),
+                    idempotency_key: None
                 }]
             );
             assert_eq!(event.id(), accepted.id);
@@ -273,8 +696,10 @@ mod tests {
         let directory = tempfile::tempdir().expect("failed to create temp directory");
         let path = directory.path().join("events.jsonl");
 
+        let event_index = Arc::new(Mutex::new(EventIndex::default()));
+
         timeout(Duration::from_secs(10), async {
-            let (storage, writer_handle) = StorageWriter::start_writer(&path)
+            let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
                 .await
                 .expect("failed to start storage writer");
             let (sender, mut receiver) = mpsc::channel::<Event>(1);
@@ -282,13 +707,13 @@ mod tests {
                 .try_send(Event::new(42, "existing.event"))
                 .expect("failed to fill event queue");
 
-            let dead_letters = Arc::new(Mutex::new(DeadLetterIndex::default()));
+            let event_index = Arc::new(Mutex::new(EventIndex::default()));
 
             let state = ApiState::new(
                 sender.clone(),
                 storage.clone(),
                 Arc::new(AtomicU64::new(1)),
-                dead_letters,
+                event_index,
             );
             let mut server = TestServer::start(router(state)).await;
             server.endpoint.set_path("/events");
@@ -336,8 +761,10 @@ mod tests {
         let directory = tempfile::tempdir().expect("failed to create temp directory");
         let path = directory.path().join("events.jsonl");
 
+        let event_index = Arc::new(Mutex::new(EventIndex::default()));
+
         timeout(Duration::from_secs(10), async {
-            let (storage, writer_handle) = StorageWriter::start_writer(&path)
+            let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
                 .await
                 .expect("failed to start storage writer");
             writer_handle.abort();
@@ -349,6 +776,7 @@ mod tests {
                 .append(JournalRecord::Accepted {
                     id: 99,
                     topic: "storage.probe".to_owned(),
+                    idempotency_key: None,
                 })
                 .await;
             assert!(matches!(storage_result, Err(StorageError::WriterStopped)));
@@ -356,13 +784,13 @@ mod tests {
             let (sender, mut receiver) = mpsc::channel::<Event>(1);
             assert_eq!(sender.capacity(), 1);
 
-            let dead_letters = Arc::new(Mutex::new(DeadLetterIndex::default()));
+            let event_index = Arc::new(Mutex::new(EventIndex::default()));
 
             let state = ApiState::new(
                 sender.clone(),
                 storage.clone(),
                 Arc::new(AtomicU64::new(1)),
-                dead_letters,
+                event_index,
             );
             let mut server = TestServer::start(router(state)).await;
             server.endpoint.set_path("/events");
@@ -404,31 +832,32 @@ mod tests {
         let path = directory.path().join("events.jsonl");
         let topic = "invoice.created";
 
+        let event_index = Arc::new(Mutex::new(EventIndex::default()));
+
         timeout(Duration::from_secs(10), async {
-            let (storage, writer_handle) = StorageWriter::start_writer(&path)
-                .await
-                .expect("failed to start storage writer");
+            let (storage, writer_handle) =
+                StorageWriter::start_writer(&path, Arc::clone(&event_index))
+                    .await
+                    .expect("failed to start storage writer");
             storage
                 .append(JournalRecord::Accepted {
                     id: 42,
                     topic: topic.to_owned(),
+                    idempotency_key: None,
                 })
                 .await
                 .expect("failed to persist accepted event");
 
-            let dead_letters = Arc::new(Mutex::new(DeadLetterIndex::default()));
-            {
-                let mut index = dead_letters.lock().expect("dead letter index is poisoned");
-                index.record_accepted(42, topic.to_owned());
-                assert!(index.list_failed().is_empty());
-            }
+            assert!(
+                event_index
+                    .lock()
+                    .expect("event index is poisoned")
+                    .list_failed()
+                    .is_empty()
+            );
 
             let (results_sender, results_receiver) = mpsc::channel::<DeliveryOutcome>(1);
-            let collector_handle = tokio::spawn(collect_results(
-                results_receiver,
-                storage.clone(),
-                Arc::clone(&dead_letters),
-            ));
+            let collector_handle = tokio::spawn(collect_results(results_receiver, storage.clone()));
             results_sender
                 .send(Err(DeliveryError::Unavailable {
                     event_id: 42,
@@ -448,7 +877,7 @@ mod tests {
                 sender,
                 storage.clone(),
                 Arc::new(AtomicU64::new(43)),
-                dead_letters,
+                event_index,
             );
             let mut server = TestServer::start(router(state)).await;
             server.endpoint.set_path("/dead-letters");
@@ -486,6 +915,7 @@ mod tests {
                     JournalRecord::Accepted {
                         id: 42,
                         topic: topic.to_owned(),
+                        idempotency_key: None
                     },
                     JournalRecord::Failed { id: 42 },
                 ]
@@ -501,14 +931,18 @@ mod tests {
         let path = directory.path().join("events.jsonl");
         let topic = "invoice.created";
 
+        let event_index = Arc::new(Mutex::new(EventIndex::default()));
+
         timeout(Duration::from_secs(10), async {
-            let (storage, writer_handle) = StorageWriter::start_writer(&path)
-                .await
-                .expect("failed to start storage writer");
+            let (storage, writer_handle) =
+                StorageWriter::start_writer(&path, Arc::clone(&event_index))
+                    .await
+                    .expect("failed to start storage writer");
             for record in [
                 JournalRecord::Accepted {
                     id: 42,
                     topic: topic.to_owned(),
+                    idempotency_key: None,
                 },
                 JournalRecord::Failed { id: 42 },
             ] {
@@ -517,10 +951,10 @@ mod tests {
                     .await
                     .expect("failed to persist original event state");
             }
-            let dead_letters = Arc::new(Mutex::new(DeadLetterIndex::default()));
+
             {
-                let mut index = dead_letters.lock().expect("dead letter index is poisoned");
-                index.record_accepted(42, topic.to_owned());
+                let mut index = event_index.lock().expect("dead letter index is poisoned");
+                index.record_accepted(42, topic.to_owned(), None);
                 index.record_failed(42);
             }
 
@@ -529,7 +963,7 @@ mod tests {
                 sender,
                 storage.clone(),
                 Arc::new(AtomicU64::new(43)),
-                Arc::clone(&dead_letters),
+                Arc::clone(&event_index),
             );
             let mut server = TestServer::start(router(state)).await;
             server.endpoint.set_path("/dead-letters/42/redrive");
@@ -552,7 +986,7 @@ mod tests {
                 .try_recv()
                 .expect("redriven event was not queued before the response");
             let remaining_after_redrive = receiver.try_recv();
-            let original_after_redrive = dead_letters
+            let original_after_redrive = event_index
                 .lock()
                 .expect("dead letter index is poisoned")
                 .get_failed(42);
@@ -596,11 +1030,13 @@ mod tests {
                     JournalRecord::Accepted {
                         id: 42,
                         topic: topic.to_owned(),
+                        idempotency_key: None
                     },
                     JournalRecord::Failed { id: 42 },
                     JournalRecord::Accepted {
                         id: accepted.id,
                         topic: topic.to_owned(),
+                        idempotency_key: None
                     },
                 ]
             );
@@ -609,7 +1045,7 @@ mod tests {
                 topic: topic.to_owned(),
             };
             assert_eq!(original_after_redrive, Some(expected_original.clone()));
-            let index = dead_letters.lock().expect("dead letter index is poisoned");
+            let index = event_index.lock().expect("dead letter index is poisoned");
             assert_eq!(index.get_failed(42), Some(expected_original.clone()));
             assert_eq!(index.list_failed(), vec![expected_original]);
             assert_eq!(unknown_status, StatusCode::NOT_FOUND);

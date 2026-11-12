@@ -225,7 +225,7 @@ mod tests {
     use std::{
         collections::HashMap,
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
         },
         time::Duration,
@@ -243,6 +243,7 @@ mod tests {
     use crate::{
         delivery::{DeliveryError, DeliveryOutcome},
         event::{DeliveryReceipt, Event},
+        event_index::EventIndex,
         journal::{JournalRecord, recover},
         retry::{RetrySchedule, current_unix_ms},
         storage::{StorageError, StorageWriter},
@@ -255,7 +256,12 @@ mod tests {
     async fn worker_closes_results_when_input_is_empty_and_closed() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("events.jsonl");
-        let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
+
+        let event_index = Arc::new(Mutex::new(EventIndex::default()));
+
+        let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
+            .await
+            .unwrap();
         let (sender, receiver) = mpsc::channel::<Event>(1);
         let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(1);
         drop(sender);
@@ -279,7 +285,12 @@ mod tests {
     async fn worker_reports_closed_results_channel() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("events.jsonl");
-        let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
+
+        let event_index = Arc::new(Mutex::new(EventIndex::default()));
+
+        let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
+            .await
+            .unwrap();
         let (sender, receiver) = mpsc::channel::<Event>(1);
         let (results_sender, results_receiver) = mpsc::channel::<DeliveryOutcome>(1);
         sender
@@ -380,7 +391,10 @@ mod tests {
     async fn concurrent_worker_delivers_all_events() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("events.jsonl");
-        let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
+        let event_index = Arc::new(Mutex::new(EventIndex::default()));
+        let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
+            .await
+            .unwrap();
         let (sender, receiver) = mpsc::channel::<Event>(4);
         let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
         let worker = DeliveryWorker::new(
@@ -454,7 +468,10 @@ mod tests {
     async fn delivery_worker_processes_all_events() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("events.jsonl");
-        let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
+        let event_index = Arc::new(Mutex::new(EventIndex::default()));
+        let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
+            .await
+            .unwrap();
         let (sender, receiver) = mpsc::channel::<Event>(3);
         let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
         let worker = DeliveryWorker::new(
@@ -517,7 +534,10 @@ mod tests {
     async fn worker_retries_temporary_http_failure() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("events.jsonl");
-        let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
+        let event_index = Arc::new(Mutex::new(EventIndex::default()));
+        let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
+            .await
+            .unwrap();
         let started_at = current_unix_ms().unwrap();
         let request_count = Arc::new(AtomicUsize::new(0));
         let router = Router::new()
@@ -603,11 +623,15 @@ mod tests {
     async fn worker_resumes_persisted_last_attempt() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("events.jsonl");
-        let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
+        let event_index = Arc::new(Mutex::new(EventIndex::default()));
+        let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
+            .await
+            .unwrap();
         storage
             .append(JournalRecord::Accepted {
                 id: 42,
                 topic: "invoice.created".to_owned(),
+                idempotency_key: None,
             })
             .await
             .unwrap();
@@ -687,7 +711,10 @@ mod tests {
     async fn worker_stops_when_retry_storage_is_unavailable() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("events.jsonl");
-        let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
+        let event_index = Arc::new(Mutex::new(EventIndex::default()));
+        let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
+            .await
+            .unwrap();
         writer_handle.abort();
         assert!(writer_handle.await.unwrap_err().is_cancelled());
 
@@ -740,7 +767,10 @@ mod tests {
     async fn worker_waits_for_recovered_retry_and_preserves_capacity() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("events.jsonl");
-        let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
+        let event_index = Arc::new(Mutex::new(EventIndex::default()));
+        let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
+            .await
+            .unwrap();
         let recovered_retries = Arc::new(HashMap::from([(
             42,
             RetrySchedule {
@@ -811,7 +841,10 @@ mod tests {
     async fn worker_does_not_retry_rejected_event() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("events.jsonl");
-        let (storage, writer_handle) = StorageWriter::start_writer(&path).await.unwrap();
+        let event_index = Arc::new(Mutex::new(EventIndex::default()));
+        let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
+            .await
+            .unwrap();
         let request_count = Arc::new(AtomicUsize::new(0));
         let router = Router::new()
             .route(

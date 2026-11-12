@@ -1,9 +1,9 @@
 mod api;
 mod app;
-mod dead_letters;
 mod delivery;
 mod dispatcher;
 mod event;
+mod event_index;
 mod journal;
 mod results;
 mod retry;
