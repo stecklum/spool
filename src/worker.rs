@@ -6,6 +6,7 @@ use tokio::{
     task::{JoinError, JoinSet},
 };
 use tokio_util::time::DelayQueue;
+use tracing::Instrument;
 
 use crate::{
     delivery::{DeliveryError, DeliveryOutcome, attempt_with_timeout},
@@ -129,6 +130,8 @@ impl DeliveryWorker {
 
                             Err(error) => {
                                 if error.is_retryable() && let Some(delay) = policy.delay_after(delivery.attempt) {
+                                    let event_id = delivery.event.id();
+                                    let backoff_ms = delay.as_secs_f64() * 1000.0;
                                     let now_unix_ms = current_unix_ms().map_err(WorkerError::Time)?;
                                     let due_at_unix_ms = deadline_unix_ms(now_unix_ms, delay)
                                         .map_err(WorkerError::Time)?;
@@ -149,6 +152,14 @@ impl DeliveryWorker {
                                             attempt: next_attempt,
                                         };
                                     retries.insert(next_delivery, delay);
+                                    tracing::debug!(
+                                        event_id,
+                                        next_attempt,
+                                        backoff_ms,
+                                        remaining_delay_ms = delay.as_secs_f64() * 1000.0,
+                                        due_at_unix_ms,
+                                        "retry scheduled"
+                                    );
                                     None
                                 } else {
                                     Some(Err(error))
@@ -213,11 +224,38 @@ fn spawn_attempt(
     delivery: ScheduledDelivery,
     transport: Arc<dyn DeliveryTransport>,
 ) {
-    tasks.spawn(async move {
-        let result = attempt_with_timeout(transport.as_ref(), &delivery.event).await;
+    let span = tracing::info_span!(
+        "delivery_attempt",
+        event_id = delivery.event.id(),
+        attempt = delivery.attempt
+    );
 
-        (delivery, result)
-    });
+    tasks.spawn(
+        async move {
+            tracing::debug!("delivery attempt started");
+
+            let started = std::time::Instant::now();
+            let result = attempt_with_timeout(transport.as_ref(), &delivery.event).await;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+            match &result {
+                Ok(_) => tracing::debug!(
+                    elapsed_ms,
+                    outcome = "delivered",
+                    "delivery attempt completed"
+                ),
+                Err(error) if error.is_retryable() => {
+                    tracing::warn!(elapsed_ms, error = %error, "delivery attempt failed");
+                }
+                Err(error) => {
+                    tracing::debug!(elapsed_ms, error = %error, "delivery attempt rejected")
+                }
+            }
+
+            (delivery, result)
+        }
+        .instrument(span),
+    );
 }
 
 #[cfg(test)]

@@ -26,7 +26,9 @@ impl Dispatcher {
 
         while let Some(event) = self.receiver.recv().await {
             let target_index = forwarded_count % worker_count;
+            let event_id = event.id();
             self.worker_senders[target_index].send(event).await?;
+            tracing::debug!(event_id, worker_index = target_index, "event forwarded");
             forwarded_count += 1;
         }
 

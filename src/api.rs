@@ -170,51 +170,67 @@ async fn redrive_dead_letter(
     accept_topic(&state, &failed_event.topic, None).await
 }
 
+#[tracing::instrument(
+    name = "spool.accept_event",
+    skip_all,
+    fields(event_id = tracing::field::Empty)
+)]
 async fn accept_topic(
     state: &ApiState,
     topic: &str,
     idempotency_key: Option<&str>,
 ) -> Result<(StatusCode, Json<CreateEventResponse>), StatusCode> {
-    println!("Received topic: {}", topic);
-
     let topic = topic.trim();
 
     if topic.is_empty() || topic.len() > 128 {
+        tracing::warn!("event rejected: invalid topic");
         return Err(StatusCode::BAD_REQUEST);
     }
 
     if let Some(key) = idempotency_key {
         let existing = {
-            let index = state
-                .event_index
-                .lock()
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let index = state.event_index.lock().map_err(|_| {
+                tracing::error!(operation = "idempotency_lookup", "event index unavailable");
+                StatusCode::SERVICE_UNAVAILABLE
+            })?;
 
             index.find_key(key)
         };
 
         if let Some((id, existing_topic)) = existing {
+            tracing::Span::current().record("event_id", id);
             if existing_topic == topic {
                 let status_view = get_status_view(id, state)?;
 
                 match status_view {
                     Some(view) => {
+                        tracing::debug!(event_id = id, "existing event reused");
                         return Ok((
                             StatusCode::OK,
                             Json(CreateEventResponse::new(id, view.status)),
                         ));
                     }
-                    None => return Err(StatusCode::SERVICE_UNAVAILABLE),
+                    None => {
+                        tracing::error!(event_id = id, "existing event status unavailable");
+                        return Err(StatusCode::SERVICE_UNAVAILABLE);
+                    }
                 };
             } else {
+                tracing::warn!(event_id = id, "event rejected: idempotency conflict");
                 return Err(StatusCode::CONFLICT);
             }
         }
     }
 
     let permit = state.sender.try_reserve().map_err(|error| match error {
-        TrySendError::Full(_) => StatusCode::TOO_MANY_REQUESTS,
-        TrySendError::Closed(_) => StatusCode::SERVICE_UNAVAILABLE,
+        TrySendError::Full(_) => {
+            tracing::warn!("event rejected: input channel full");
+            StatusCode::TOO_MANY_REQUESTS
+        }
+        TrySendError::Closed(_) => {
+            tracing::error!("event rejected: input channel closed");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
     })?;
 
     let id = state
@@ -227,10 +243,15 @@ async fn accept_topic(
         .storage
         .accept_event(id, topic.to_owned(), idempotency_key.map(|s| s.to_owned()))
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-    {
+        .map_err(|error| {
+            tracing::error!(event_id = id, error = %error, "event acceptance failed: storage unavailable");
+            StatusCode::SERVICE_UNAVAILABLE
+        })? {
         AcceptDecision::Created { id } => {
+            tracing::Span::current().record("event_id", id);
             permit.send(event);
+            tracing::info!(event_id = id, "event accepted");
+
             Ok((
                 StatusCode::ACCEPTED,
                 Json(CreateEventResponse::new(id, EventStatus::Queued)),
@@ -238,16 +259,27 @@ async fn accept_topic(
         }
         AcceptDecision::Existing { id } => {
             drop(permit);
+            tracing::Span::current().record("event_id", id);
             let status_view = get_status_view(id, state)?;
             match status_view {
-                Some(view) => Ok((
-                    StatusCode::OK,
-                    Json(CreateEventResponse::new(id, view.status)),
-                )),
-                None => Err(StatusCode::SERVICE_UNAVAILABLE),
+                Some(view) => {
+                    tracing::debug!(event_id = id, "existing event reused");
+
+                    Ok((
+                        StatusCode::OK,
+                        Json(CreateEventResponse::new(id, view.status)),
+                    ))
+                }
+                None => {
+                    tracing::error!(event_id = id, "existing event status unavailable");
+                    Err(StatusCode::SERVICE_UNAVAILABLE)
+                }
             }
         }
-        AcceptDecision::Conflict => Err(StatusCode::CONFLICT),
+        AcceptDecision::Conflict => {
+            tracing::warn!("event rejected: idempotency conflict");
+            Err(StatusCode::CONFLICT)
+        }
     }
 }
 

@@ -20,7 +20,7 @@ use crate::{
 const WORKER_COUNT: usize = 3;
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    println!("[SPOOL]     Started\n");
+    tracing::info!("spool starting");
 
     let config = Config::from_env()?;
 
@@ -45,11 +45,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let RepairOutcome::Repaired { removed_bytes } =
             repair_trailing_record(path, &backup_path).await?
         {
-            println!("SPOOL | Journal repair\n--------------------------");
-            println!("Journal:       {}", path.display());
-            println!("Backup:        {}", backup_path.display());
-            println!("Removed bytes: {removed_bytes}");
-            println!("Status:        Repaired\n");
+            tracing::info!(
+                journal_path = %path.display(),
+                backup_path = %backup_path.display(),
+                removed_bytes,
+                "journal repaired"
+            );
         }
     }
 
@@ -90,11 +91,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let signal_handle = tokio::spawn(async move {
         match tokio::signal::ctrl_c().await {
             Ok(()) => {
-                println!("[SPOOL]     Shutdown requested; draining accepted events");
+                tracing::info!("shutdown requested; draining accepted events");
                 signal_shutdown.cancel();
             }
-            Err(error) => {
-                eprintln!("[ERROR]     Failed to listen for Ctrl+C: {error}");
+            Err(err) => {
+                tracing::error!(error = %err, "failed to listen for Ctrl+C");
             }
         }
     });
@@ -147,13 +148,15 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err(error.into());
     }
 
-    println!("\nSPOOL | Summary\n------------------------");
-    println!("  Forwarded:  {:>6}", forwarded_count);
-    println!("  Delivered:  {:>6}", summary.delivered());
-    println!("  Failed:     {:>6}", summary.failed());
+    tracing::info!(
+        forwarded = forwarded_count,
+        delivered = summary.delivered(),
+        failed = summary.failed(),
+        "spool processing summary"
+    );
 
     if shutdown.is_cancelled() {
-        println!("\n[SPOOL]     Stopped gracefully");
+        tracing::info!("spool stopped gracefully");
     }
 
     serving_result?;

@@ -32,11 +32,7 @@ pub(crate) struct ConsoleTransport;
 #[async_trait]
 impl DeliveryTransport for ConsoleTransport {
     async fn deliver(&self, event: &Event) -> DeliveryOutcome {
-        println!(
-            "[Console] Event #{} delivered: {}",
-            event.id(),
-            event.topic()
-        );
+        tracing::debug!(event_id = event.id(), "console delivery completed");
         DeliveryOutcome::Ok(DeliveryReceipt::success(event.id()))
     }
 }

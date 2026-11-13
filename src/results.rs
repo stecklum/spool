@@ -69,11 +69,20 @@ pub(crate) async fn collect_results(
         match outcome {
             Ok(receipt) => {
                 summary.delivered += 1;
-                println!("[DELIVERED] #{:02}", receipt.event_id())
+                tracing::info!(
+                    event_id = receipt.event_id(),
+                    outcome = "delivered",
+                    "delivery finalized"
+                );
             }
             Err(error) => {
                 summary.failed += 1;
-                eprintln!("[FAILED]    {}", error)
+                tracing::error!(
+                    event_id = error.event_id(),
+                    outcome = "failed",
+                    error = %error,
+                    "delivery finalized"
+                );
             }
         }
     }

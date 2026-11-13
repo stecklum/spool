@@ -109,7 +109,9 @@ impl StorageWriter {
         path: impl AsRef<std::path::Path>,
         index: SharedEventIndex,
     ) -> std::io::Result<(StorageHandle, tokio::task::JoinHandle<()>)> {
-        let journal = FileJournal::open(path).await?;
+        let journal = FileJournal::open(path).await.inspect_err(|error| {
+            tracing::error!(operation = "journal_open", error = %error, "failed to open journal");
+        })?;
         let (sender, receiver) = mpsc::channel::<StorageCommand>(16);
         let writer = Self {
             journal,
@@ -125,6 +127,12 @@ impl StorageWriter {
         while let Some(command) = self.receiver.recv().await {
             match command {
                 StorageCommand::Append { record, response } => {
+                    let (event_id, record_type) = match &record {
+                        JournalRecord::Accepted { id, .. } => (*id, "accepted"),
+                        JournalRecord::Delivered { id } => (*id, "delivered"),
+                        JournalRecord::Failed { id } => (*id, "failed"),
+                        JournalRecord::RetryScheduled { id, .. } => (*id, "retry_scheduled"),
+                    };
                     let result = self
                         .journal
                         .append(&record)
@@ -133,6 +141,22 @@ impl StorageWriter {
                         .and_then(|()| self.update_index(record));
 
                     let failed = result.is_err();
+
+                    match &result {
+                        Ok(()) => tracing::debug!(
+                            event_id,
+                            record_type,
+                            operation = "journal_append",
+                            "journal command committed"
+                        ),
+                        Err(error) => tracing::error!(
+                            event_id,
+                            record_type,
+                            operation = "journal_append",
+                            error = %error,
+                            "journal command failed; storage actor stopping"
+                        ),
+                    }
 
                     let _ = response.send(result);
 
@@ -149,6 +173,32 @@ impl StorageWriter {
                     let result = self.process_accept(id, topic, key).await;
 
                     let failed = result.is_err();
+
+                    match &result {
+                        Ok(AcceptDecision::Created { id }) => tracing::debug!(
+                            event_id = id,
+                            record_type = "accepted",
+                            operation = "accept_event",
+                            "journal command committed"
+                        ),
+                        Ok(AcceptDecision::Existing { id }) => tracing::debug!(
+                            event_id = id,
+                            operation = "accept_event",
+                            "existing event reused without journal append"
+                        ),
+                        Ok(AcceptDecision::Conflict) => tracing::debug!(
+                            event_id = id,
+                            operation = "accept_event",
+                            "event acceptance conflict"
+                        ),
+                        Err(error) => tracing::error!(
+                            event_id = id,
+                            record_type = "accepted",
+                            operation = "accept_event",
+                            error = %error,
+                            "journal command failed; storage actor stopping"
+                        ),
+                    }
 
                     let _ = response.send(result);
 
