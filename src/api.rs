@@ -11,19 +11,23 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use opentelemetry::global;
+use opentelemetry_http::HeaderExtractor;
 use reqwest::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-use crate::config::Config;
 use crate::{
     config::ApiToken,
     event::Event,
     event_index::{DeadLetter, EventStatus, EventStatusView, SharedEventIndex},
     storage::{AcceptDecision, StorageHandle},
 };
+use crate::{config::Config, event::TracedEvent};
 
 #[derive(Clone)]
 struct AuthState {
@@ -32,7 +36,7 @@ struct AuthState {
 
 #[derive(Clone)]
 struct ApiState {
-    sender: mpsc::Sender<Event>,
+    sender: mpsc::Sender<TracedEvent>,
     storage: StorageHandle,
     next_id: Arc<AtomicU64>,
     event_index: SharedEventIndex,
@@ -40,7 +44,7 @@ struct ApiState {
 
 impl ApiState {
     fn new(
-        sender: mpsc::Sender<Event>,
+        sender: mpsc::Sender<TracedEvent>,
         storage: StorageHandle,
         next_id: Arc<AtomicU64>,
         event_index: SharedEventIndex,
@@ -120,29 +124,37 @@ async fn enqueue_event(
     headers: HeaderMap,
     Json(request): Json<CreateEventRequest>,
 ) -> Result<(StatusCode, Json<CreateEventResponse>), StatusCode> {
-    let idempotency_key_header_values = headers.get_all("idempotency-key");
+    let parent_context = global::get_text_map_propagator(|propagator| {
+        propagator.extract(&HeaderExtractor(&headers))
+    });
 
-    if idempotency_key_header_values.iter().count() > 1 {
-        return Err(StatusCode::BAD_REQUEST);
+    let span = tracing::info_span!(
+        "spool.http_request",
+        otel.kind = "server",
+        http.route = "/events"
+    );
+
+    let _ = span.set_parent(parent_context);
+
+    async move {
+        let Some(key) = extract_header_value(&headers, "idempotency-key")? else {
+            return accept_topic(&state, &request.topic, None).await;
+        };
+
+        let is_valid = !key.is_empty()
+            && key.len() <= 128
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+
+        if !is_valid {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+
+        accept_topic(&state, &request.topic, Some(key)).await
     }
-
-    let Some(value) = idempotency_key_header_values.iter().next() else {
-        return accept_topic(&state, &request.topic, None).await;
-    };
-
-    let key = value.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
-
-    let is_valid = !key.is_empty()
-        && key.len() <= 128
-        && key
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
-
-    if !is_valid {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-
-    accept_topic(&state, &request.topic, Some(key)).await
+    .instrument(span)
+    .await
 }
 
 async fn list_dead_letters(
@@ -168,6 +180,22 @@ async fn redrive_dead_letter(
     };
 
     accept_topic(&state, &failed_event.topic, None).await
+}
+
+fn extract_header_value<'a>(
+    headers: &'a HeaderMap,
+    key: &str,
+) -> Result<Option<&'a str>, StatusCode> {
+    let mut values = headers.get_all(key).iter();
+    let value = values.next();
+
+    if values.next().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    value
+        .map(|value| value.to_str().map_err(|_| StatusCode::BAD_REQUEST))
+        .transpose()
 }
 
 #[tracing::instrument(
@@ -238,6 +266,7 @@ async fn accept_topic(
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     let event = Event::new(id, topic);
+    let traced_event = TracedEvent::new(tracing::Span::current().context(), event);
 
     match state
         .storage
@@ -249,7 +278,7 @@ async fn accept_topic(
         })? {
         AcceptDecision::Created { id } => {
             tracing::Span::current().record("event_id", id);
-            permit.send(event);
+            permit.send(traced_event);
             tracing::info!(event_id = id, "event accepted");
 
             Ok((
@@ -322,7 +351,7 @@ fn router(auth_state: AuthState, api_state: ApiState) -> Router {
 }
 
 pub(crate) async fn run(
-    sender: mpsc::Sender<Event>,
+    sender: mpsc::Sender<TracedEvent>,
     shutdown: CancellationToken,
     storage: StorageHandle,
     next_id: u64,
@@ -400,7 +429,7 @@ mod tests {
                 StorageWriter::start_writer(&path, Arc::clone(&event_index))
                     .await
                     .expect("failed to start storage writer");
-            let (sender, _receiver) = mpsc::channel::<Event>(1);
+            let (sender, _receiver) = mpsc::channel::<TracedEvent>(1);
             let state = ApiState::new(
                 sender,
                 storage.clone(),
@@ -475,7 +504,7 @@ mod tests {
                 StorageWriter::start_writer(&path, Arc::clone(&event_index))
                     .await
                     .expect("failed to start storage writer");
-            let (sender, mut receiver) = mpsc::channel::<Event>(2);
+            let (sender, mut receiver) = mpsc::channel::<TracedEvent>(2);
             let state = ApiState::new(
                 sender,
                 storage.clone(),
@@ -536,8 +565,8 @@ mod tests {
             writer_handle.await.expect("storage writer panicked");
 
             assert_eq!(accepted.status, "queued");
-            assert_eq!(queued_event.id(), accepted.id);
-            assert_eq!(queued_event.topic(), "invoice.created");
+            assert_eq!(queued_event.event.id(), accepted.id);
+            assert_eq!(queued_event.event.topic(), "invoice.created");
             assert_eq!(
                 status_body,
                 serde_json::json!({
@@ -593,7 +622,7 @@ mod tests {
                 .await
                 .expect("failed to persist accepted event");
 
-            let (sender, _receiver) = mpsc::channel::<Event>(8);
+            let (sender, _receiver) = mpsc::channel::<TracedEvent>(8);
             let state = ApiState::new(
                 sender,
                 storage.clone(),
@@ -704,7 +733,7 @@ mod tests {
                 StorageWriter::start_writer(&path, Arc::clone(&event_index))
                     .await
                     .expect("failed to start storage writer");
-            let (sender, mut receiver) = mpsc::channel::<Event>(8);
+            let (sender, mut receiver) = mpsc::channel::<TracedEvent>(8);
             let state = ApiState::new(
                 sender,
                 storage.clone(),
@@ -740,9 +769,9 @@ mod tests {
             assert_eq!(first.status, "queued");
             assert_eq!(second.status, "queued");
 
-            let event = receiver.try_recv().expect("accepted event was not queued");
-            assert_eq!(event.id(), first.id);
-            assert_eq!(event.topic(), "invoice.created");
+            let traced_evemt = receiver.try_recv().expect("accepted event was not queued");
+            assert_eq!(traced_evemt.event.id(), first.id);
+            assert_eq!(traced_evemt.event.topic(), "invoice.created");
             assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
 
             let content = tokio::fs::read_to_string(&path)
@@ -806,7 +835,7 @@ mod tests {
                     .await
                     .expect("failed to start storage writer");
             // Both requests must be able to reserve a queue slot.
-            let (sender, mut receiver) = mpsc::channel::<Event>(8);
+            let (sender, mut receiver) = mpsc::channel::<TracedEvent>(8);
             let state = ApiState::new(
                 sender,
                 storage.clone(),
@@ -842,9 +871,9 @@ mod tests {
             assert_eq!(second.status, "queued");
             let original_id = first.id;
 
-            let event = receiver.try_recv().expect("accepted event was not queued");
-            assert_eq!(event.id(), original_id);
-            assert_eq!(event.topic(), "invoice.created");
+            let traced_event = receiver.try_recv().expect("accepted event was not queued");
+            assert_eq!(traced_event.event.id(), original_id);
+            assert_eq!(traced_event.event.topic(), "invoice.created");
             assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
 
             // Stop HTTP first so that it releases its StorageHandle clone.
@@ -877,10 +906,12 @@ mod tests {
                 StorageWriter::start_writer(&path, Arc::clone(&event_index))
                     .await
                     .expect("failed to restart storage writer");
-            let (sender, mut receiver) = mpsc::channel::<Event>(8);
+            let (sender, mut receiver) = mpsc::channel::<TracedEvent>(8);
             for event in recovered.events {
+                let context = tracing::Span::current().context();
+                let traced_event = TracedEvent::new(context, event);
                 sender
-                    .try_send(event)
+                    .try_send(traced_event)
                     .expect("failed to queue recovered event");
             }
             let state = ApiState::new(
@@ -907,9 +938,9 @@ mod tests {
             assert_eq!(accepted.status, "queued");
 
             // Recovery queues the original event once; the HTTP replay adds nothing.
-            let event = receiver.try_recv().expect("recovered event was not queued");
-            assert_eq!(event.id(), original_id);
-            assert_eq!(event.topic(), "invoice.created");
+            let traced_event = receiver.try_recv().expect("recovered event was not queued");
+            assert_eq!(traced_event.event.id(), original_id);
+            assert_eq!(traced_event.event.topic(), "invoice.created");
             assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
 
             drop(client);
@@ -941,7 +972,7 @@ mod tests {
                 StorageWriter::start_writer(&path, Arc::clone(&event_index))
                     .await
                     .expect("failed to start storage writer");
-            let (sender, mut receiver) = mpsc::channel::<Event>(1);
+            let (sender, mut receiver) = mpsc::channel::<TracedEvent>(1);
 
             let state = ApiState::new(
                 sender,
@@ -970,7 +1001,7 @@ mod tests {
                 .json::<AcceptedResponse>()
                 .await
                 .expect("API response did not contain a valid event ID");
-            let event = receiver
+            let traced_event = receiver
                 .recv()
                 .await
                 .expect("accepted event was not queued");
@@ -994,8 +1025,8 @@ mod tests {
                     idempotency_key: None
                 }]
             );
-            assert_eq!(event.id(), accepted.id);
-            assert_eq!(event.topic(), "invoice.created");
+            assert_eq!(traced_event.event.id(), accepted.id);
+            assert_eq!(traced_event.event.topic(), "invoice.created");
         })
         .await
         .expect("persisted acceptance test timed out");
@@ -1012,9 +1043,12 @@ mod tests {
             let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
                 .await
                 .expect("failed to start storage writer");
-            let (sender, mut receiver) = mpsc::channel::<Event>(1);
+            let (sender, mut receiver) = mpsc::channel::<TracedEvent>(1);
             sender
-                .try_send(Event::new(42, "existing.event"))
+                .try_send(TracedEvent::new(
+                    tracing::Span::current().context(),
+                    Event::new(42, "existing.event"),
+                ))
                 .expect("failed to fill event queue");
 
             let event_index = Arc::new(Mutex::new(EventIndex::default()));
@@ -1041,7 +1075,7 @@ mod tests {
             let content = tokio::fs::read_to_string(&path)
                 .await
                 .expect("failed to read journal after rejected request");
-            let existing_event = receiver.try_recv().expect("existing queue entry was lost");
+            let existing_traced_event = receiver.try_recv().expect("existing queue entry was lost");
             let remaining = receiver.try_recv();
 
             drop(client);
@@ -1058,8 +1092,8 @@ mod tests {
                 final_content.is_empty(),
                 "rejected event was persisted later"
             );
-            assert_eq!(existing_event.id(), 42);
-            assert_eq!(existing_event.topic(), "existing.event");
+            assert_eq!(existing_traced_event.event.id(), 42);
+            assert_eq!(existing_traced_event.event.topic(), "existing.event");
             assert!(matches!(remaining, Err(TryRecvError::Empty)));
             drop(sender);
         })
@@ -1092,7 +1126,7 @@ mod tests {
                 .await;
             assert!(matches!(storage_result, Err(StorageError::WriterStopped)));
 
-            let (sender, mut receiver) = mpsc::channel::<Event>(1);
+            let (sender, mut receiver) = mpsc::channel::<TracedEvent>(1);
             assert_eq!(sender.capacity(), 1);
 
             let event_index = Arc::new(Mutex::new(EventIndex::default()));
@@ -1184,7 +1218,7 @@ mod tests {
                 .expect("collector task panicked")
                 .expect("collector failed");
 
-            let (sender, _receiver) = mpsc::channel::<Event>(1);
+            let (sender, _receiver) = mpsc::channel::<TracedEvent>(1);
             let state = ApiState::new(
                 sender,
                 storage.clone(),
@@ -1271,7 +1305,7 @@ mod tests {
                 index.record_failed(42);
             }
 
-            let (sender, mut receiver) = mpsc::channel::<Event>(1);
+            let (sender, mut receiver) = mpsc::channel::<TracedEvent>(1);
             let state = ApiState::new(
                 sender,
                 storage.clone(),
@@ -1296,7 +1330,7 @@ mod tests {
                 .json()
                 .await
                 .expect("redrive response did not contain an event ID");
-            let event = receiver
+            let traced_event = receiver
                 .try_recv()
                 .expect("redriven event was not queued before the response");
             let remaining_after_redrive = receiver.try_recv();
@@ -1331,8 +1365,8 @@ mod tests {
             assert_eq!(accepted.status, "queued");
             assert_eq!(accepted.id, 43);
             assert_ne!(accepted.id, 42);
-            assert_eq!(event.id(), accepted.id);
-            assert_eq!(event.topic(), topic);
+            assert_eq!(traced_event.event.id(), accepted.id);
+            assert_eq!(traced_event.event.topic(), topic);
             assert!(matches!(remaining_after_redrive, Err(TryRecvError::Empty)));
             let records: Vec<JournalRecord> =
                 serde_json::Deserializer::from_slice(&journal_after_redrive)

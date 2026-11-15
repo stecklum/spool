@@ -8,7 +8,7 @@ use crate::{
     config::{self, Config, RepairMode},
     delivery::DeliveryOutcome,
     dispatcher::Dispatcher,
-    event::Event,
+    event::TracedEvent,
     event_index::SharedEventIndex,
     journal::{RepairOutcome, recover, repair_trailing_record},
     results::collect_results,
@@ -25,7 +25,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env()?;
 
     let shutdown = CancellationToken::new();
-    let (sender, receiver) = mpsc::channel::<Event>(2);
+    let (sender, receiver) = mpsc::channel::<TracedEvent>(2);
     let (results_sender, results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
 
     let mut worker_senders = Vec::new();
@@ -64,7 +64,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let results_handle = tokio::spawn(collect_results(results_receiver, storage_handle.clone()));
 
     for _ in 0..WORKER_COUNT {
-        let (sender, receiver) = mpsc::channel::<Event>(1);
+        let (sender, receiver) = mpsc::channel::<TracedEvent>(1);
         worker_senders.push(sender);
         let worker = DeliveryWorker::new(
             receiver,
@@ -104,8 +104,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let serving_result = async move {
         for event in replay_events {
+            let context = opentelemetry::Context::new();
+            let traced_event = TracedEvent::new(context, event);
+
             sender
-                .send(event)
+                .send(traced_event)
                 .await
                 .map_err(|_| std::io::Error::other("dispatcher stopped during recovery replay"))?;
         }

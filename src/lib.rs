@@ -9,9 +9,11 @@ mod journal;
 mod results;
 mod retry;
 mod storage;
+mod telemetry;
 #[cfg(test)]
 mod test_support;
 mod transport;
 mod worker;
 
 pub use app::run;
+pub use telemetry::init_tracing;

@@ -7,10 +7,11 @@ use tokio::{
 };
 use tokio_util::time::DelayQueue;
 use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::{
     delivery::{DeliveryError, DeliveryOutcome, attempt_with_timeout},
-    event::{DeliveryReceipt, Event},
+    event::{DeliveryReceipt, TracedEvent},
     journal::JournalRecord,
     retry::{
         RetryPolicy, RetrySchedule, RetryTimeError, current_unix_ms, deadline_unix_ms,
@@ -71,14 +72,14 @@ impl std::fmt::Display for WorkerError {
 
 #[derive(Debug)]
 struct ScheduledDelivery {
-    event: Event,
+    traced_event: TracedEvent,
     attempt: u32,
 }
 
 type AttemptOutcome = (ScheduledDelivery, Result<DeliveryReceipt, DeliveryError>);
 
 pub(crate) struct DeliveryWorker {
-    receiver: mpsc::Receiver<Event>,
+    receiver: mpsc::Receiver<TracedEvent>,
     results_sender: mpsc::Sender<DeliveryOutcome>,
     limits: WorkerLimits,
     transport: Arc<dyn DeliveryTransport>,
@@ -88,7 +89,7 @@ pub(crate) struct DeliveryWorker {
 
 impl DeliveryWorker {
     pub(crate) fn new(
-        receiver: mpsc::Receiver<Event>,
+        receiver: mpsc::Receiver<TracedEvent>,
         results_sender: mpsc::Sender<DeliveryOutcome>,
         limits: WorkerLimits,
         transport: Arc<dyn DeliveryTransport>,
@@ -130,14 +131,14 @@ impl DeliveryWorker {
 
                             Err(error) => {
                                 if error.is_retryable() && let Some(delay) = policy.delay_after(delivery.attempt) {
-                                    let event_id = delivery.event.id();
+                                    let event_id = delivery.traced_event.event.id();
                                     let backoff_ms = delay.as_secs_f64() * 1000.0;
                                     let now_unix_ms = current_unix_ms().map_err(WorkerError::Time)?;
                                     let due_at_unix_ms = deadline_unix_ms(now_unix_ms, delay)
                                         .map_err(WorkerError::Time)?;
                                     let next_attempt = delivery.attempt + 1;
                                     self.storage.append(JournalRecord::RetryScheduled {
-                                        id: delivery.event.id(),
+                                        id: delivery.traced_event.event.id(),
                                         next_attempt,
                                         due_at_unix_ms,
                                     }).await.map_err(WorkerError::Storage)?;
@@ -148,7 +149,7 @@ impl DeliveryWorker {
                                         current_unix_ms().map_err(WorkerError::Time)?,
                                     );
                                     let next_delivery = ScheduledDelivery {
-                                            event: delivery.event,
+                                            traced_event: delivery.traced_event,
                                             attempt: next_attempt,
                                         };
                                     retries.insert(next_delivery, delay);
@@ -189,20 +190,20 @@ impl DeliveryWorker {
                         && tasks.len() < self.limits.max_concurrent
                         && tasks.len() + retries.len() < self.limits.max_tracked => {
                     match event {
-                        Some(event) => {
-                            if let Some(schedule) = self.recovered_retries.get(&event.id()) {
+                        Some(traced_event) => {
+                            if let Some(schedule) = self.recovered_retries.get(&traced_event.event.id()) {
                                 let delay = remaining_delay(
                                     schedule.due_at_unix_ms,
                                     current_unix_ms().map_err(WorkerError::Time)?,
                                 );
                                 retries.insert(ScheduledDelivery {
-                                    event,
+                                    traced_event,
                                     attempt: schedule.next_attempt,
                                 }, delay);
                             } else {
                                 spawn_attempt(
                                     &mut tasks,
-                                    ScheduledDelivery { event, attempt: 1 },
+                                    ScheduledDelivery { traced_event, attempt: 1 },
                                     Arc::clone(&self.transport)
                                 );
                             }
@@ -226,16 +227,19 @@ fn spawn_attempt(
 ) {
     let span = tracing::info_span!(
         "delivery_attempt",
-        event_id = delivery.event.id(),
+        event_id = delivery.traced_event.event.id(),
         attempt = delivery.attempt
     );
+
+    let _ = span.set_parent(delivery.traced_event.context.clone());
 
     tasks.spawn(
         async move {
             tracing::debug!("delivery attempt started");
 
             let started = std::time::Instant::now();
-            let result = attempt_with_timeout(transport.as_ref(), &delivery.event).await;
+            let result =
+                attempt_with_timeout(transport.as_ref(), &delivery.traced_event.event).await;
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
             match &result {
@@ -277,10 +281,11 @@ mod tests {
         time::timeout,
     };
     use tokio_util::time::DelayQueue;
+    use tracing_opentelemetry::OpenTelemetrySpanExt;
 
     use crate::{
         delivery::{DeliveryError, DeliveryOutcome},
-        event::{DeliveryReceipt, Event},
+        event::{DeliveryReceipt, Event, TracedEvent},
         event_index::EventIndex,
         journal::{JournalRecord, recover},
         retry::{RetrySchedule, current_unix_ms},
@@ -300,7 +305,7 @@ mod tests {
         let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
             .await
             .unwrap();
-        let (sender, receiver) = mpsc::channel::<Event>(1);
+        let (sender, receiver) = mpsc::channel::<TracedEvent>(1);
         let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(1);
         drop(sender);
         let worker = DeliveryWorker::new(
@@ -329,10 +334,13 @@ mod tests {
         let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
             .await
             .unwrap();
-        let (sender, receiver) = mpsc::channel::<Event>(1);
+        let (sender, receiver) = mpsc::channel::<TracedEvent>(1);
         let (results_sender, results_receiver) = mpsc::channel::<DeliveryOutcome>(1);
         sender
-            .send(Event::new(42, "invoice.created"))
+            .send(TracedEvent {
+                context: tracing::Span::current().context(),
+                event: Event::new(42, "invoice.created"),
+            })
             .await
             .unwrap();
         drop(sender);
@@ -360,7 +368,10 @@ mod tests {
         let mut retries = DelayQueue::<ScheduledDelivery>::new();
         retries.insert(
             ScheduledDelivery {
-                event: Event::new(42, "invoice.created"),
+                traced_event: TracedEvent::new(
+                    tracing::Span::current().context(),
+                    Event::new(42, "invoice.created"),
+                ),
                 attempt: 2,
             },
             Duration::from_millis(200),
@@ -369,8 +380,8 @@ mod tests {
         let expired = retries.next().await.expect("retry should expire");
         let delivery = expired.into_inner();
 
-        assert_eq!(delivery.event.id(), 42);
-        assert_eq!(delivery.event.topic(), "invoice.created");
+        assert_eq!(delivery.traced_event.event.id(), 42);
+        assert_eq!(delivery.traced_event.event.topic(), "invoice.created");
         assert_eq!(delivery.attempt, 2);
         assert!(retries.is_empty());
     }
@@ -433,7 +444,7 @@ mod tests {
         let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
             .await
             .unwrap();
-        let (sender, receiver) = mpsc::channel::<Event>(4);
+        let (sender, receiver) = mpsc::channel::<TracedEvent>(4);
         let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
         let worker = DeliveryWorker::new(
             receiver,
@@ -456,7 +467,10 @@ mod tests {
         let input_handle = tokio::spawn(async move {
             for id in 1..=6 {
                 sender
-                    .send(Event::new(id, "test.event"))
+                    .send(TracedEvent::new(
+                        tracing::Span::current().context(),
+                        Event::new(id, "test.event"),
+                    ))
                     .await
                     .expect("worker should receive all events");
             }
@@ -510,7 +524,7 @@ mod tests {
         let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
             .await
             .unwrap();
-        let (sender, receiver) = mpsc::channel::<Event>(3);
+        let (sender, receiver) = mpsc::channel::<TracedEvent>(3);
         let (results_sender, mut results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
         let worker = DeliveryWorker::new(
             receiver,
@@ -535,8 +549,13 @@ mod tests {
 
         let producer = tokio::spawn(async move {
             for index in 0..event_count as u64 {
+                let context = tracing::Span::current().context();
                 let event = Event::new(index, "test.event");
-                sender.send(event).await.expect("receiver should be open");
+                let traced_event = TracedEvent::new(context, event);
+                sender
+                    .send(traced_event)
+                    .await
+                    .expect("receiver should be open");
             }
         });
 
@@ -590,7 +609,7 @@ mod tests {
         let server = TestServer::start(router).await;
         let transport: Arc<dyn DeliveryTransport> =
             Arc::new(HttpTransport::new(server.endpoint.clone()).unwrap());
-        let (event_tx, event_rx) = mpsc::channel::<Event>(1);
+        let (event_tx, event_rx) = mpsc::channel::<TracedEvent>(1);
         let (results_tx, mut results_rx) = mpsc::channel::<DeliveryOutcome>(4);
         let worker = DeliveryWorker::new(
             event_rx,
@@ -603,7 +622,10 @@ mod tests {
         let worker_handle = tokio::spawn(worker.run());
 
         event_tx
-            .send(Event::new(42, "invoice.created"))
+            .send(TracedEvent {
+                context: tracing::Span::current().context(),
+                event: Event::new(42, "invoice.created"),
+            })
             .await
             .unwrap();
         drop(event_tx);
@@ -708,7 +730,9 @@ mod tests {
         );
         let worker_handle = tokio::spawn(worker.run());
         for event in recovered.events {
-            event_tx.send(event).await.unwrap();
+            let context = tracing::Span::current().context();
+            let traced_event = TracedEvent::new(context, event);
+            event_tx.send(traced_event).await.unwrap();
         }
         drop(event_tx);
 
@@ -779,7 +803,10 @@ mod tests {
             Arc::new(HashMap::new()),
         );
         event_tx
-            .send(Event::new(42, "invoice.created"))
+            .send(TracedEvent::new(
+                tracing::Span::current().context(),
+                Event::new(42, "invoice.created"),
+            ))
             .await
             .unwrap();
         drop(event_tx);
@@ -830,7 +857,10 @@ mod tests {
         // Poll the worker directly to synchronize with input consumption without sleeps.
         tokio::time::pause();
         event_tx
-            .try_send(Event::new(42, "invoice.created"))
+            .try_send(TracedEvent::new(
+                tracing::Span::current().context(),
+                Event::new(42, "invoice.created"),
+            ))
             .unwrap();
         {
             let running = worker.run();
@@ -839,7 +869,10 @@ mod tests {
             assert_eq!(event_tx.capacity(), 1);
 
             event_tx
-                .try_send(Event::new(43, "invoice.created"))
+                .try_send(TracedEvent::new(
+                    tracing::Span::current().context(),
+                    Event::new(43, "invoice.created"),
+                ))
                 .unwrap();
             assert!(futures_util::poll!(&mut running).is_pending());
             // The waiting recovered retry already fills max_tracked = 1.
@@ -896,7 +929,7 @@ mod tests {
         let server = TestServer::start(router).await;
         let transport: Arc<dyn DeliveryTransport> =
             Arc::new(HttpTransport::new(server.endpoint.clone()).unwrap());
-        let (event_tx, event_rx) = mpsc::channel::<Event>(1);
+        let (event_tx, event_rx) = mpsc::channel::<TracedEvent>(1);
         let (results_tx, mut results_rx) = mpsc::channel::<DeliveryOutcome>(4);
         let worker = DeliveryWorker::new(
             event_rx,
@@ -909,7 +942,10 @@ mod tests {
         let worker_handle = tokio::spawn(worker.run());
 
         event_tx
-            .send(Event::new(42, "invoice.created"))
+            .send(TracedEvent::new(
+                tracing::Span::current().context(),
+                Event::new(42, "invoice.created"),
+            ))
             .await
             .unwrap();
         drop(event_tx);

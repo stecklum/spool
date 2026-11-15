@@ -1,13 +1,14 @@
-use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("spool=info"));
+    let provider = spool::init_tracing()
+        .await
+        .map_err(|error| -> Box<dyn std::error::Error> { error })?;
 
-    tracing_subscriber::registry()
-        .with(filter)
-        .with(tracing_subscriber::fmt::layer())
-        .try_init()?;
+    let result = spool::run().await;
+    let shutdown_result = tokio::task::spawn_blocking(move || provider.shutdown()).await;
 
-    spool::run().await
+    result?;
+    shutdown_result??;
+
+    Ok(())
 }

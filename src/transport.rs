@@ -1,5 +1,9 @@
 use async_trait::async_trait;
+use opentelemetry::global;
+use opentelemetry_http::HeaderInjector;
 use serde::Serialize;
+use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::{
     delivery::{DeliveryError, DeliveryOutcome},
@@ -56,37 +60,59 @@ impl HttpTransport {
 #[async_trait]
 impl DeliveryTransport for HttpTransport {
     async fn deliver(&self, event: &Event) -> DeliveryOutcome {
-        let payload = DeliveryPayload::new(event);
-        let url = self.endpoint.as_str();
+        let context = tracing::Span::current().context();
+        let span = tracing::info_span!("spool.http_delivery", otel.kind = "client");
+        let _ = span.set_parent(context.clone());
 
-        let response = self.client.post(url).json(&payload).send().await;
+        async move {
+            let payload = DeliveryPayload::new(event);
+            let url = self.endpoint.as_str();
 
-        match response {
-            Ok(response) => {
-                let status = response.status();
-
-                if status.is_success() {
-                    DeliveryOutcome::Ok(DeliveryReceipt::success(event.id()))
-                } else if status == reqwest::StatusCode::REQUEST_TIMEOUT
-                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                    || status.is_server_error()
-                {
-                    DeliveryOutcome::Err(DeliveryError::Unavailable {
-                        event_id: event.id(),
-                        status: Some(status.as_u16()),
-                    })
-                } else {
-                    DeliveryOutcome::Err(DeliveryError::Rejected {
-                        event_id: event.id(),
-                        status: status.as_u16(),
-                    })
+            let mut request = self.client.post(url).json(&payload).build().map_err(|_| {
+                DeliveryError::Unavailable {
+                    event_id: event.id(),
+                    status: None,
                 }
+            })?;
+
+            let client_context = tracing::Span::current().context();
+
+            global::get_text_map_propagator(|propagator| {
+                propagator
+                    .inject_context(&client_context, &mut HeaderInjector(request.headers_mut()));
+            });
+
+            let response = self.client.execute(request).await;
+
+            match response {
+                Ok(response) => {
+                    let status = response.status();
+
+                    if status.is_success() {
+                        DeliveryOutcome::Ok(DeliveryReceipt::success(event.id()))
+                    } else if status == reqwest::StatusCode::REQUEST_TIMEOUT
+                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        || status.is_server_error()
+                    {
+                        DeliveryOutcome::Err(DeliveryError::Unavailable {
+                            event_id: event.id(),
+                            status: Some(status.as_u16()),
+                        })
+                    } else {
+                        DeliveryOutcome::Err(DeliveryError::Rejected {
+                            event_id: event.id(),
+                            status: status.as_u16(),
+                        })
+                    }
+                }
+                Err(_) => DeliveryOutcome::Err(DeliveryError::Unavailable {
+                    event_id: event.id(),
+                    status: None,
+                }),
             }
-            Err(_) => DeliveryOutcome::Err(DeliveryError::Unavailable {
-                event_id: event.id(),
-                status: None,
-            }),
         }
+        .instrument(span)
+        .await
     }
 }
 
