@@ -6,6 +6,7 @@ mod dispatcher;
 mod event;
 mod event_index;
 mod journal;
+mod metrics;
 mod results;
 mod retry;
 mod storage;
@@ -16,4 +17,4 @@ mod transport;
 mod worker;
 
 pub use app::run;
-pub use telemetry::init_tracing;
+pub use telemetry::init_telemetry;

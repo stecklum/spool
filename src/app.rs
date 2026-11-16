@@ -1,5 +1,6 @@
 use std::sync::{self, Arc};
 
+use opentelemetry::{KeyValue, global};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -11,6 +12,7 @@ use crate::{
     event::TracedEvent,
     event_index::SharedEventIndex,
     journal::{RepairOutcome, recover, repair_trailing_record},
+    metrics::{SpoolMetrics, observe_queue},
     results::collect_results,
     storage::StorageWriter,
     transport::{ConsoleTransport, DeliveryTransport, HttpTransport},
@@ -22,10 +24,35 @@ const WORKER_COUNT: usize = 3;
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("spool starting");
 
+    let meter = global::meter("spool");
+
+    let metrics = Arc::new(SpoolMetrics::new(&meter));
+
     let config = Config::from_env()?;
 
     let shutdown = CancellationToken::new();
     let (sender, receiver) = mpsc::channel::<TracedEvent>(2);
+
+    // Queue gauges count buffered or reserved slots, not active HTTP deliveries.
+    let mut queue_gauges = vec![
+        observe_queue(
+            &meter,
+            &sender,
+            "spool.queue.used_capacity".to_owned(),
+            "Used or reserved queue capacity".to_owned(),
+            vec![KeyValue::new("queue", "ingress")],
+            |sender| sender.max_capacity().saturating_sub(sender.capacity()),
+        ),
+        observe_queue(
+            &meter,
+            &sender,
+            "spool.queue.capacity".to_owned(),
+            "Maximum queue capacity".to_owned(),
+            vec![KeyValue::new("queue", "ingress")],
+            |sender| sender.max_capacity(),
+        ),
+    ];
+
     let (results_sender, results_receiver) = mpsc::channel::<DeliveryOutcome>(4);
 
     let mut worker_senders = Vec::new();
@@ -61,10 +88,34 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let (storage_handle, writer_handle) =
         StorageWriter::start_writer(path, Arc::clone(&event_index)).await?;
-    let results_handle = tokio::spawn(collect_results(results_receiver, storage_handle.clone()));
+    let results_handle = tokio::spawn(collect_results(
+        results_receiver,
+        storage_handle.clone(),
+        Arc::clone(&metrics),
+    ));
 
-    for _ in 0..WORKER_COUNT {
+    for worker_index in 0..WORKER_COUNT {
         let (sender, receiver) = mpsc::channel::<TracedEvent>(1);
+        let attributes = vec![
+            KeyValue::new("queue", "worker"),
+            KeyValue::new("worker_index", worker_index as i64),
+        ];
+        queue_gauges.push(observe_queue(
+            &meter,
+            &sender,
+            "spool.queue.used_capacity".to_owned(),
+            "Used or reserved queue capacity".to_owned(),
+            attributes.clone(),
+            |sender| sender.max_capacity().saturating_sub(sender.capacity()),
+        ));
+        queue_gauges.push(observe_queue(
+            &meter,
+            &sender,
+            "spool.queue.capacity".to_owned(),
+            "Maximum queue capacity".to_owned(),
+            attributes,
+            |sender| sender.max_capacity(),
+        ));
         worker_senders.push(sender);
         let worker = DeliveryWorker::new(
             receiver,
@@ -73,6 +124,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Arc::clone(&transport),
             storage_handle.clone(),
             Arc::clone(&recovered_retries),
+            Arc::clone(&metrics),
         );
         let worker_handle = tokio::spawn(async move { worker.run().await });
         worker_handles.push(worker_handle);
@@ -120,6 +172,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             next_id,
             Arc::clone(&event_index),
             &config,
+            Arc::clone(&metrics),
         )
         .await
     }
@@ -163,6 +216,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     serving_result?;
+
+    drop(queue_gauges);
 
     Ok(())
 }

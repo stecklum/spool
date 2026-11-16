@@ -13,6 +13,7 @@ use crate::{
     delivery::{DeliveryError, DeliveryOutcome, attempt_with_timeout},
     event::{DeliveryReceipt, TracedEvent},
     journal::JournalRecord,
+    metrics::{ErrorClass, SpoolMetrics},
     retry::{
         RetryPolicy, RetrySchedule, RetryTimeError, current_unix_ms, deadline_unix_ms,
         remaining_delay,
@@ -85,6 +86,7 @@ pub(crate) struct DeliveryWorker {
     transport: Arc<dyn DeliveryTransport>,
     storage: StorageHandle,
     recovered_retries: Arc<HashMap<u64, RetrySchedule>>,
+    metrics: Arc<SpoolMetrics>,
 }
 
 impl DeliveryWorker {
@@ -95,6 +97,7 @@ impl DeliveryWorker {
         transport: Arc<dyn DeliveryTransport>,
         storage: StorageHandle,
         recovered_retries: Arc<HashMap<u64, RetrySchedule>>,
+        metrics: Arc<SpoolMetrics>,
     ) -> Self {
         Self {
             receiver,
@@ -103,6 +106,7 @@ impl DeliveryWorker {
             transport,
             storage,
             recovered_retries,
+            metrics,
         }
     }
 
@@ -161,6 +165,7 @@ impl DeliveryWorker {
                                         due_at_unix_ms,
                                         "retry scheduled"
                                     );
+                                    self.metrics.record_retry();
                                     None
                                 } else {
                                     Some(Err(error))
@@ -180,7 +185,7 @@ impl DeliveryWorker {
                         && tasks.len() < self.limits.max_concurrent => {
                     if let Some(expired) = expired {
                         let delivery = expired.into_inner();
-                        spawn_attempt(&mut tasks, delivery, Arc::clone(&self.transport));
+                        spawn_attempt(&mut tasks, delivery, Arc::clone(&self.transport), Arc::clone(&self.metrics));
                     }
                 }
 
@@ -204,7 +209,8 @@ impl DeliveryWorker {
                                 spawn_attempt(
                                     &mut tasks,
                                     ScheduledDelivery { traced_event, attempt: 1 },
-                                    Arc::clone(&self.transport)
+                                    Arc::clone(&self.transport),
+                                    Arc::clone(&self.metrics)
                                 );
                             }
                         }
@@ -224,6 +230,7 @@ fn spawn_attempt(
     tasks: &mut JoinSet<AttemptOutcome>,
     delivery: ScheduledDelivery,
     transport: Arc<dyn DeliveryTransport>,
+    metrics: Arc<SpoolMetrics>,
 ) {
     let span = tracing::info_span!(
         "delivery_attempt",
@@ -235,19 +242,36 @@ fn spawn_attempt(
 
     tasks.spawn(
         async move {
+            metrics.record_attempt();
             tracing::debug!("delivery attempt started");
 
             let started = std::time::Instant::now();
             let result =
                 attempt_with_timeout(transport.as_ref(), &delivery.traced_event.event).await;
-            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let elapsed = started.elapsed().as_secs_f64();
+            let elapsed_ms = elapsed * 1000.0;
 
             match &result {
-                Ok(_) => tracing::debug!(
-                    elapsed_ms,
-                    outcome = "delivered",
-                    "delivery attempt completed"
+                Ok(_) => metrics.record_attempt_duration(
+                    elapsed,
+                    crate::metrics::Outcome::Delivered,
+                    None,
                 ),
+                Err(error) => metrics.record_attempt_duration(
+                    elapsed,
+                    crate::metrics::Outcome::Failed,
+                    Some(ErrorClass::from_error(error)),
+                ),
+            };
+
+            match &result {
+                Ok(_) => {
+                    tracing::debug!(
+                        elapsed_ms,
+                        outcome = "delivered",
+                        "delivery attempt completed"
+                    );
+                }
                 Err(error) if error.is_retryable() => {
                     tracing::warn!(elapsed_ms, error = %error, "delivery attempt failed");
                 }
@@ -275,6 +299,7 @@ mod tests {
 
     use axum::{Router, extract::State, http::StatusCode, routing::post};
     use futures_util::StreamExt;
+    use opentelemetry::global;
     use tokio::{
         sync::{Semaphore, TryAcquireError, mpsc},
         task::JoinSet,
@@ -288,6 +313,7 @@ mod tests {
         event::{DeliveryReceipt, Event, TracedEvent},
         event_index::EventIndex,
         journal::{JournalRecord, recover},
+        metrics::SpoolMetrics,
         retry::{RetrySchedule, current_unix_ms},
         storage::{StorageError, StorageWriter},
         test_support::TestServer,
@@ -315,6 +341,7 @@ mod tests {
             Arc::new(ConsoleTransport),
             storage,
             Arc::new(HashMap::new()),
+            Arc::new(SpoolMetrics::new(&global::meter("spool"))),
         );
 
         worker.run().await.unwrap();
@@ -352,6 +379,7 @@ mod tests {
             Arc::new(ConsoleTransport),
             storage,
             Arc::new(HashMap::new()),
+            Arc::new(SpoolMetrics::new(&global::meter("spool"))),
         );
 
         let result = worker.run().await;
@@ -453,6 +481,7 @@ mod tests {
             Arc::new(ConsoleTransport),
             storage,
             Arc::new(HashMap::new()),
+            Arc::new(SpoolMetrics::new(&global::meter("spool"))),
         );
         let worker_handle = tokio::spawn(worker.run());
         let collector_handle = tokio::spawn(async move {
@@ -533,6 +562,7 @@ mod tests {
             Arc::new(ConsoleTransport),
             storage,
             Arc::new(HashMap::new()),
+            Arc::new(SpoolMetrics::new(&global::meter("spool"))),
         );
         let worker_handle = tokio::spawn(async move { worker.run().await });
         let collector_handle = tokio::spawn(async move {
@@ -618,6 +648,7 @@ mod tests {
             transport,
             storage,
             Arc::new(HashMap::new()),
+            Arc::new(SpoolMetrics::new(&global::meter("spool"))),
         );
         let worker_handle = tokio::spawn(worker.run());
 
@@ -727,6 +758,7 @@ mod tests {
             transport,
             storage,
             Arc::new(recovered.retry_schedules),
+            Arc::new(SpoolMetrics::new(&global::meter("spool"))),
         );
         let worker_handle = tokio::spawn(worker.run());
         for event in recovered.events {
@@ -801,6 +833,7 @@ mod tests {
             transport,
             storage,
             Arc::new(HashMap::new()),
+            Arc::new(SpoolMetrics::new(&global::meter("spool"))),
         );
         event_tx
             .send(TracedEvent::new(
@@ -852,6 +885,7 @@ mod tests {
             Arc::new(ConsoleTransport),
             storage,
             recovered_retries,
+            Arc::new(SpoolMetrics::new(&global::meter("spool"))),
         );
 
         // Poll the worker directly to synchronize with input consumption without sleeps.
@@ -938,6 +972,7 @@ mod tests {
             transport,
             storage,
             Arc::new(HashMap::new()),
+            Arc::new(SpoolMetrics::new(&global::meter("spool"))),
         );
         let worker_handle = tokio::spawn(worker.run());
 

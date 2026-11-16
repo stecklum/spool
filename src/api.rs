@@ -25,6 +25,7 @@ use crate::{
     config::ApiToken,
     event::Event,
     event_index::{DeadLetter, EventStatus, EventStatusView, SharedEventIndex},
+    metrics::SpoolMetrics,
     storage::{AcceptDecision, StorageHandle},
 };
 use crate::{config::Config, event::TracedEvent};
@@ -40,6 +41,7 @@ struct ApiState {
     storage: StorageHandle,
     next_id: Arc<AtomicU64>,
     event_index: SharedEventIndex,
+    metrics: Arc<SpoolMetrics>,
 }
 
 impl ApiState {
@@ -48,12 +50,14 @@ impl ApiState {
         storage: StorageHandle,
         next_id: Arc<AtomicU64>,
         event_index: SharedEventIndex,
+        metrics: Arc<SpoolMetrics>,
     ) -> Self {
         Self {
             sender,
             storage,
             next_id,
             event_index,
+            metrics,
         }
     }
 }
@@ -281,6 +285,8 @@ async fn accept_topic(
             permit.send(traced_event);
             tracing::info!(event_id = id, "event accepted");
 
+            state.metrics.record_accepted();
+
             Ok((
                 StatusCode::ACCEPTED,
                 Json(CreateEventResponse::new(id, EventStatus::Queued)),
@@ -357,12 +363,14 @@ pub(crate) async fn run(
     next_id: u64,
     event_index: SharedEventIndex,
     config: &Config,
+    metrics: Arc<SpoolMetrics>,
 ) -> Result<(), io::Error> {
     let api_state = ApiState::new(
         sender,
         storage,
         Arc::new(AtomicU64::new(next_id)),
         event_index,
+        metrics,
     );
 
     let auth_state = AuthState {
@@ -435,6 +443,7 @@ mod tests {
                 storage.clone(),
                 Arc::new(AtomicU64::new(1)),
                 event_index,
+                Arc::new(SpoolMetrics::new(&global::meter("spool"))),
             );
             let mut server = TestServer::start(router(test_auth_state(), state)).await;
             let client = reqwest::Client::new();
@@ -510,6 +519,7 @@ mod tests {
                 storage.clone(),
                 Arc::new(AtomicU64::new(42)),
                 event_index,
+                Arc::new(SpoolMetrics::new(&global::meter("spool"))),
             );
             let mut server = TestServer::start(router(test_auth_state(), state)).await;
             let client = reqwest::Client::new();
@@ -628,6 +638,7 @@ mod tests {
                 storage.clone(),
                 Arc::new(AtomicU64::new(44)),
                 event_index,
+                Arc::new(SpoolMetrics::new(&global::meter("spool"))),
             );
             let mut server = TestServer::start(router(test_auth_state(), state)).await;
             server.endpoint.set_path("/events/42");
@@ -739,6 +750,7 @@ mod tests {
                 storage.clone(),
                 Arc::new(AtomicU64::new(42)),
                 event_index,
+                Arc::new(SpoolMetrics::new(&global::meter("spool"))),
             );
             let mut server = TestServer::start(router(test_auth_state(), state)).await;
             server.endpoint.set_path("/events");
@@ -841,6 +853,7 @@ mod tests {
                 storage.clone(),
                 Arc::new(AtomicU64::new(42)),
                 event_index,
+                Arc::new(SpoolMetrics::new(&global::meter("spool"))),
             );
             let mut server = TestServer::start(router(test_auth_state(), state)).await;
             server.endpoint.set_path("/events");
@@ -919,6 +932,7 @@ mod tests {
                 storage.clone(),
                 Arc::new(AtomicU64::new(recovered.next_id)),
                 event_index,
+                Arc::new(SpoolMetrics::new(&global::meter("spool"))),
             );
             let mut server = TestServer::start(router(test_auth_state(), state)).await;
             server.endpoint.set_path("/events");
@@ -979,6 +993,7 @@ mod tests {
                 storage.clone(),
                 Arc::new(AtomicU64::new(1)),
                 Arc::clone(&event_index),
+                Arc::new(SpoolMetrics::new(&global::meter("spool"))),
             );
             let mut server = TestServer::start(router(test_auth_state(), state)).await;
             server.endpoint.set_path("/events");
@@ -1058,6 +1073,7 @@ mod tests {
                 storage.clone(),
                 Arc::new(AtomicU64::new(1)),
                 event_index,
+                Arc::new(SpoolMetrics::new(&global::meter("spool"))),
             );
             let mut server = TestServer::start(router(test_auth_state(), state)).await;
             server.endpoint.set_path("/events");
@@ -1136,6 +1152,7 @@ mod tests {
                 storage.clone(),
                 Arc::new(AtomicU64::new(1)),
                 event_index,
+                Arc::new(SpoolMetrics::new(&global::meter("spool"))),
             );
             let mut server = TestServer::start(router(test_auth_state(), state)).await;
             server.endpoint.set_path("/events");
@@ -1201,9 +1218,13 @@ mod tests {
                     .list_failed()
                     .is_empty()
             );
-
+            let metrics = Arc::new(SpoolMetrics::new(&global::meter("spool")));
             let (results_sender, results_receiver) = mpsc::channel::<DeliveryOutcome>(1);
-            let collector_handle = tokio::spawn(collect_results(results_receiver, storage.clone()));
+            let collector_handle = tokio::spawn(collect_results(
+                results_receiver,
+                storage.clone(),
+                Arc::clone(&metrics),
+            ));
             results_sender
                 .send(Err(DeliveryError::Unavailable {
                     event_id: 42,
@@ -1224,6 +1245,7 @@ mod tests {
                 storage.clone(),
                 Arc::new(AtomicU64::new(43)),
                 event_index,
+                Arc::clone(&metrics),
             );
             let mut server = TestServer::start(router(test_auth_state(), state)).await;
             server.endpoint.set_path("/dead-letters");
@@ -1311,6 +1333,7 @@ mod tests {
                 storage.clone(),
                 Arc::new(AtomicU64::new(43)),
                 Arc::clone(&event_index),
+                Arc::new(SpoolMetrics::new(&global::meter("spool"))),
             );
             let mut server = TestServer::start(router(test_auth_state(), state)).await;
             server.endpoint.set_path("/dead-letters/42/redrive");

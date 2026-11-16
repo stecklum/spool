@@ -1,8 +1,11 @@
+use std::sync::Arc;
+
 use tokio::sync::mpsc;
 
 use crate::{
     delivery::DeliveryOutcome,
     journal::JournalRecord,
+    metrics::{ErrorClass, SpoolMetrics},
     storage::{StorageError, StorageHandle},
 };
 
@@ -48,6 +51,7 @@ impl DeliverySummary {
 pub(crate) async fn collect_results(
     mut receiver: mpsc::Receiver<DeliveryOutcome>,
     storage: StorageHandle,
+    metrics: Arc<SpoolMetrics>,
 ) -> Result<DeliverySummary, CollectorError> {
     let mut summary = DeliverySummary::default();
 
@@ -74,6 +78,7 @@ pub(crate) async fn collect_results(
                     outcome = "delivered",
                     "delivery finalized"
                 );
+                metrics.record_finalized(crate::metrics::Outcome::Delivered, None);
             }
             Err(error) => {
                 summary.failed += 1;
@@ -82,6 +87,10 @@ pub(crate) async fn collect_results(
                     outcome = "failed",
                     error = %error,
                     "delivery finalized"
+                );
+                metrics.record_finalized(
+                    crate::metrics::Outcome::Failed,
+                    Some(ErrorClass::from_error(&error)),
                 );
             }
         }
@@ -97,6 +106,7 @@ mod tests {
         time::Duration,
     };
 
+    use opentelemetry::global;
     use tokio::{sync::mpsc, time::timeout};
 
     use crate::{
@@ -104,6 +114,7 @@ mod tests {
         event::DeliveryReceipt,
         event_index::EventIndex,
         journal::{JournalRecord, recover},
+        metrics::SpoolMetrics,
         results::{CollectorError, DeliverySummary, collect_results},
         storage::{StorageError, StorageWriter},
     };
@@ -118,7 +129,12 @@ mod tests {
             let (storage, writer_handle) = StorageWriter::start_writer(&path, event_index)
                 .await
                 .unwrap();
-            let result = collect_results(receiver, storage).await;
+            let result = collect_results(
+                receiver,
+                storage,
+                Arc::new(SpoolMetrics::new(&global::meter("spool"))),
+            )
+            .await;
             writer_handle.await.expect("storage writer panicked");
             result.expect("collector failed to persist results")
         })
@@ -200,7 +216,11 @@ mod tests {
             }
 
             let (sender, receiver) = mpsc::channel::<DeliveryOutcome>(2);
-            let collector_handle = tokio::spawn(collect_results(receiver, storage));
+            let collector_handle = tokio::spawn(collect_results(
+                receiver,
+                storage,
+                Arc::new(SpoolMetrics::new(&global::meter("spool"))),
+            ));
             sender.send(Ok(DeliveryReceipt::success(7))).await.unwrap();
             sender
                 .send(Err(DeliveryError::Rejected {
@@ -265,9 +285,16 @@ mod tests {
             .unwrap();
 
         // Keep the sender open: a storage error must stop the collector immediately.
-        let result = timeout(Duration::from_secs(10), collect_results(receiver, storage))
-            .await
-            .expect("collector ignored the storage error");
+        let result = timeout(
+            Duration::from_secs(10),
+            collect_results(
+                receiver,
+                storage,
+                Arc::new(SpoolMetrics::new(&global::meter("spool"))),
+            ),
+        )
+        .await
+        .expect("collector ignored the storage error");
 
         assert!(matches!(
             result,
