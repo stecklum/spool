@@ -13,7 +13,7 @@ use crate::{
     event_index::SharedEventIndex,
     journal::{RepairOutcome, recover, repair_trailing_record},
     metrics::{SpoolMetrics, observe_queue},
-    results::collect_results,
+    results::ResultsCollector,
     storage::StorageWriter,
     transport::{ConsoleTransport, DeliveryTransport, HttpTransport},
     worker::{DeliveryWorker, WorkerLimits},
@@ -88,11 +88,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let (storage_handle, writer_handle) =
         StorageWriter::start_writer(path, Arc::clone(&event_index)).await?;
-    let results_handle = tokio::spawn(collect_results(
+
+    let results_collector = ResultsCollector::new(
         results_receiver,
         storage_handle.clone(),
         Arc::clone(&metrics),
-    ));
+    );
+
+    let results_handle = tokio::spawn(results_collector.collect_results());
 
     for worker_index in 0..WORKER_COUNT {
         let (sender, receiver) = mpsc::channel::<TracedEvent>(1);

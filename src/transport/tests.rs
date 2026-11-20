@@ -1,0 +1,159 @@
+use std::time::Duration;
+
+use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+use serde::Deserialize;
+use tokio::{net::TcpListener, sync::mpsc, time::timeout};
+
+use crate::test_support::TestServer;
+
+use super::*;
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+struct CapturedEvent {
+    id: u64,
+    topic: String,
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn console_transport_delivers_event() {
+    let event = Event::new(42, "user.created");
+    let transport: &dyn DeliveryTransport = &ConsoleTransport;
+
+    let result = transport.deliver(&event).await;
+
+    assert_eq!(result, Ok(DeliveryReceipt::success(42)));
+}
+
+#[tokio::test]
+async fn http_transport_delivers_event() {
+    let (observed_tx, mut observed_rx) = mpsc::channel::<CapturedEvent>(4);
+    let router = Router::new()
+        .route(
+            "/deliver",
+            post(
+                |State(sender): State<mpsc::Sender<CapturedEvent>>,
+                 Json(event): Json<CapturedEvent>| async move {
+                    sender
+                        .send(event)
+                        .await
+                        .expect("observation channel closed");
+                    StatusCode::NO_CONTENT
+                },
+            ),
+        )
+        .with_state(observed_tx);
+    let server = TestServer::start(router).await;
+    let transport = HttpTransport::new(server.endpoint.clone()).unwrap();
+    let event = Event::new(42, "invoice.created");
+
+    let result = timeout(Duration::from_secs(5), transport.deliver(&event))
+        .await
+        .expect("HTTP delivery did not finish");
+    let captured = timeout(Duration::from_secs(5), observed_rx.recv())
+        .await
+        .expect("test server did not report the request")
+        .expect("observation channel closed without a request");
+
+    drop(transport);
+    timeout(Duration::from_secs(5), server.shutdown())
+        .await
+        .expect("test server did not shut down");
+
+    assert_eq!(result, Ok(DeliveryReceipt::success(42)));
+    assert_eq!(
+        captured,
+        CapturedEvent {
+            id: 42,
+            topic: "invoice.created".to_owned(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn http_transport_rejects_bad_request() {
+    let router = Router::new().route("/deliver", post(async || StatusCode::BAD_REQUEST));
+    let server = TestServer::start(router).await;
+    let transport = HttpTransport::new(server.endpoint.clone()).unwrap();
+    let event = Event::new(42, "invoice.created");
+
+    let result = timeout(Duration::from_secs(5), transport.deliver(&event))
+        .await
+        .expect("HTTP delivery did not finish");
+
+    drop(transport);
+    timeout(Duration::from_secs(5), server.shutdown())
+        .await
+        .expect("test server did not shut down");
+
+    assert_eq!(
+        result,
+        Err(DeliveryError::Rejected {
+            event_id: 42,
+            status: 400,
+        })
+    );
+    assert!(
+        !result
+            .expect_err("delivery should be rejected")
+            .is_retryable()
+    );
+}
+
+#[tokio::test]
+async fn http_transport_classifies_server_error() {
+    let router = Router::new().route("/deliver", post(async || StatusCode::INTERNAL_SERVER_ERROR));
+    let server = TestServer::start(router).await;
+    let transport = HttpTransport::new(server.endpoint.clone()).unwrap();
+    let event = Event::new(42, "invoice.created");
+
+    let result = timeout(Duration::from_secs(5), transport.deliver(&event))
+        .await
+        .expect("HTTP delivery did not finish");
+
+    drop(transport);
+    timeout(Duration::from_secs(5), server.shutdown())
+        .await
+        .expect("test server did not shut down");
+
+    assert_eq!(
+        result,
+        Err(DeliveryError::Unavailable {
+            event_id: 42,
+            status: Some(500),
+        })
+    );
+    assert!(result.expect_err("delivery should fail").is_retryable());
+}
+
+#[tokio::test]
+async fn http_transport_handles_connection_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("failed to bind TCP test server");
+    let address = listener.local_addr().unwrap();
+    let endpoint = reqwest::Url::parse(&format!("http://{address}/deliver")).unwrap();
+    let handle = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.expect("TCP accept failed");
+        drop(socket);
+    });
+    let transport = HttpTransport::new(endpoint).unwrap();
+    let event = Event::new(42, "invoice.created");
+
+    let result = timeout(Duration::from_secs(5), transport.deliver(&event))
+        .await
+        .expect("HTTP delivery did not finish");
+    drop(transport);
+    timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("TCP test server did not finish")
+        .expect("TCP test server panicked");
+
+    assert_eq!(
+        result,
+        Err(DeliveryError::Unavailable {
+            event_id: 42,
+            status: None,
+        })
+    );
+    assert!(result.expect_err("delivery should fail").is_retryable());
+}
