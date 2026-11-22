@@ -1,9 +1,11 @@
 #[cfg(test)]
 mod tests;
 
-use std::{error::Error, fmt::Display, net::SocketAddr, path::PathBuf, str::FromStr};
+use std::{error::Error, fmt::Display, fs, io, net::SocketAddr, path::PathBuf, str::FromStr};
 
 use reqwest::Url;
+
+use crate::routing::{RoutingError, RoutingTable};
 
 #[derive(Debug)]
 pub(crate) enum ConfigError {
@@ -16,6 +18,14 @@ pub(crate) enum ConfigError {
     },
     NonUnicode {
         name: &'static str,
+    },
+    ReadRoutes {
+        path: PathBuf,
+        source: io::Error,
+    },
+    InvalidRoutes {
+        path: PathBuf,
+        source: RoutingError,
     },
 }
 
@@ -33,11 +43,29 @@ impl Display for ConfigError {
             ConfigError::NonUnicode { name } => {
                 writeln!(f, "non-unicode configuration value: {}", name)
             }
+            ConfigError::ReadRoutes { path, source } => {
+                write!(
+                    f,
+                    "could not read SPOOL_ROUTES_FILE {}: {source}",
+                    path.display()
+                )
+            }
+            ConfigError::InvalidRoutes { path, source } => {
+                write!(f, "invalid SPOOL_ROUTES_FILE {}: {source}", path.display())
+            }
         }
     }
 }
 
-impl Error for ConfigError {}
+impl Error for ConfigError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::ReadRoutes { source, .. } => Some(source),
+            Self::InvalidRoutes { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct RawConfig {
@@ -54,6 +82,7 @@ pub(crate) struct Config {
     pub(crate) delivery: DeliveryMode,
     pub(crate) repair: RepairMode,
     pub(crate) api_token: ApiToken,
+    pub(crate) routing: Option<RoutingTable>,
 }
 
 impl TryFrom<RawConfig> for Config {
@@ -103,25 +132,12 @@ impl TryFrom<RawConfig> for Config {
 
         let delivery = match value.delivery {
             Some(url) => {
-                let parsed = Url::parse(&url).map_err(|_| ConfigError::Invalid {
-                    name: "SPOOL_DELIVERY_URL",
-                    reason: "delivery url could not be parsed",
-                })?;
-
-                if !matches!(parsed.scheme(), "http" | "https")
-                    || parsed.host_str().is_none()
-                    || !parsed.username().is_empty()
-                    || parsed.password().is_some()
-                {
-                    return Err(ConfigError::Invalid {
+                let delivery_url =
+                    parse_delivery_url(&url).map_err(|reason| ConfigError::Invalid {
                         name: "SPOOL_DELIVERY_URL",
-                        reason: "delivery URL must use HTTP(S), include a host and contain no credentials",
-                    });
-                }
-
-                DeliveryMode::Http {
-                    delivery_url: parsed,
-                }
+                        reason,
+                    })?;
+                DeliveryMode::Http { delivery_url }
             }
             None => DeliveryMode::Console,
         };
@@ -165,6 +181,7 @@ impl TryFrom<RawConfig> for Config {
             delivery,
             repair,
             api_token,
+            routing: None,
         })
     }
 }
@@ -233,10 +250,32 @@ impl Config {
             },
         }
 
-        let config = Config::try_from(raw_config)?;
-
+        let mut config = Self::try_from(raw_config)?;
+        if let Some(path) = std::env::var_os("SPOOL_ROUTES_FILE") {
+            let path = PathBuf::from(path);
+            let content = fs::read_to_string(&path).map_err(|source| ConfigError::ReadRoutes {
+                path: path.clone(),
+                source,
+            })?;
+            config.routing = Some(
+                RoutingTable::from_toml(&content)
+                    .map_err(|source| ConfigError::InvalidRoutes { path, source })?,
+            );
+        }
         Ok(config)
     }
+}
+
+pub(crate) fn parse_delivery_url(value: &str) -> Result<Url, &'static str> {
+    let parsed = Url::parse(value).map_err(|_| "delivery url could not be parsed")?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("delivery URL must use HTTP(S), include a host and contain no credentials");
+    }
+    Ok(parsed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

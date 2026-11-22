@@ -29,6 +29,13 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let metrics = Arc::new(SpoolMetrics::new(&meter));
 
     let config = Config::from_env()?;
+    if let Some(routing) = &config.routing {
+        tracing::info!(
+            destination_count = routing.len(),
+            routing_active = false,
+            "routing configuration loaded for validation only"
+        );
+    }
 
     let shutdown = CancellationToken::new();
     let (sender, receiver) = mpsc::channel::<TracedEvent>(2);

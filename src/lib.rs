@@ -9,6 +9,7 @@ mod journal;
 mod metrics;
 mod results;
 mod retry;
+mod routing;
 mod storage;
 mod telemetry;
 #[cfg(test)]

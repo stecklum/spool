@@ -1,0 +1,14 @@
+[[destinations]]
+id = "billing"
+url = "https://billing.example.com/events"
+topics = ["invoice.*", "invoice.created"]
+
+[[destinations]]
+id = "notifications"
+url = "https://notify.example.com/events"
+topics = ["user.*"]
+
+[[destinations]]
+id = "audit"
+url = "https://audit.example.com/events"
+topics = ["*"]
