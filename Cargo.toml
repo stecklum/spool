@@ -31,6 +31,8 @@ opentelemetry-http = "0.33"
 tracing-opentelemetry = "0.34"
 opentelemetry-appender-tracing = "0.33"
 toml = "0.9"
+mime = "0.3"
+bytes = "1"
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }

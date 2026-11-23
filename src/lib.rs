@@ -1,5 +1,6 @@
 mod api;
 mod app;
+pub mod broker;
 mod config;
 mod delivery;
 mod dispatcher;
