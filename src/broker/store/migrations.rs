@@ -1,0 +1,36 @@
+use rusqlite::{Connection, TransactionBehavior};
+
+use super::StoreError;
+
+// user_version counts the scripts already applied, so new migrations go at the end.
+const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/001_initial.sql"),
+    include_str!("migrations/002_resources.sql"),
+    include_str!("migrations/003_publishing.sql"),
+    include_str!("migrations/004_consumption.sql"),
+];
+
+pub(super) fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(StoreError::Migration)?;
+
+    let version: i64 = tx
+        .pragma_query_one(None, "user_version")
+        .map_err(StoreError::Migration)?;
+
+    let pending = usize::try_from(version)
+        .ok()
+        .and_then(|applied| MIGRATIONS.get(applied..))
+        .ok_or(StoreError::UnsupportedSchemaVersion { version })?;
+
+    if !pending.is_empty() {
+        for sql in pending {
+            tx.execute_batch(sql).map_err(StoreError::Migration)?;
+        }
+        tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)
+            .map_err(StoreError::Migration)?;
+    }
+
+    tx.commit().map_err(StoreError::Migration)
+}

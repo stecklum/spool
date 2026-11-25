@@ -14,16 +14,11 @@ use crate::broker::resource::ResourceError;
 
 pub(crate) mod actor;
 mod consume;
+mod migrations;
 mod publish;
 mod resources;
 #[cfg(test)]
 mod tests;
-
-const INITIAL_SCHEMA: &str = include_str!("store/migrations/001_initial.sql");
-const RESOURCE_SCHEMA: &str = include_str!("store/migrations/002_resources.sql");
-const PUBLISHING_SCHEMA: &str = include_str!("store/migrations/003_publishing.sql");
-const CONSUMPTION_SCHEMA: &str = include_str!("store/migrations/004_consumption.sql");
-const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 const INSERT_MESSAGE: &str = include_str!("store/scripts/insert_message.sql");
 const GET_MESSAGE: &str = include_str!("store/scripts/get_message.sql");
@@ -306,38 +301,7 @@ impl SqliteMessageStore {
                 source,
             })?;
 
-        let tx = connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(StoreError::Migration)?;
-
-        let user_version: i64 = tx
-            .pragma_query_one(None, "user_version")
-            .map_err(StoreError::Migration)?;
-
-        match user_version {
-            0..=3 => {
-                if user_version == 0 {
-                    tx.execute_batch(INITIAL_SCHEMA)
-                        .map_err(StoreError::Migration)?;
-                }
-                if user_version <= 1 {
-                    tx.execute_batch(RESOURCE_SCHEMA)
-                        .map_err(StoreError::Migration)?;
-                }
-                if user_version <= 2 {
-                    tx.execute_batch(PUBLISHING_SCHEMA)
-                        .map_err(StoreError::Migration)?;
-                }
-                tx.execute_batch(CONSUMPTION_SCHEMA)
-                    .map_err(StoreError::Migration)?;
-                tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
-                    .map_err(StoreError::Migration)?;
-            }
-            CURRENT_SCHEMA_VERSION => {}
-            version => return Err(StoreError::UnsupportedSchemaVersion { version }),
-        }
-
-        tx.commit().map_err(StoreError::Migration)?;
+        migrations::migrate(&mut connection)?;
 
         Ok(Self { connection })
     }

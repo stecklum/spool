@@ -10,10 +10,12 @@ use crate::broker::{
 };
 
 use super::super::{
-    INITIAL_SCHEMA, INSERT_MESSAGE, PUBLISHING_SCHEMA, RESOURCE_SCHEMA,
+    INSERT_MESSAGE,
     actor::start_message_store,
     message_id_to_sql,
-    tests::{message, message_with_key, subscription},
+    tests::{
+        INITIAL_SCHEMA, PUBLISHING_SCHEMA, RESOURCE_SCHEMA, message, message_with_key, subscription,
+    },
 };
 use super::*;
 

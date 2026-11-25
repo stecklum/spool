@@ -8,6 +8,10 @@ use crate::broker::resource::{EntityKey, SubscriptionDefinition, SubscriptionKey
 use super::actor::start_message_store;
 use super::*;
 
+pub(super) const INITIAL_SCHEMA: &str = include_str!("migrations/001_initial.sql");
+pub(super) const RESOURCE_SCHEMA: &str = include_str!("migrations/002_resources.sql");
+pub(super) const PUBLISHING_SCHEMA: &str = include_str!("migrations/003_publishing.sql");
+
 pub(super) fn message(target: PublishTarget, payload: Bytes) -> NewMessage {
     message_with_key(target, payload, Some("work-check-123"))
 }
@@ -67,23 +71,66 @@ fn store_initializes_wal_and_schema_version() {
         .pragma_query_one(None, "user_version")
         .unwrap();
     assert_eq!(version, 4);
-    store
-        .connection
-        .pragma_update(None, "user_version", 99)
-        .unwrap();
     drop(store);
 
-    assert!(matches!(
-        SqliteMessageStore::open(&path),
-        Err(StoreError::UnsupportedSchemaVersion { version: 99 })
-    ));
     let connection = Connection::open(&path).unwrap();
-    let version: i64 = connection.pragma_query_one(None, "user_version").unwrap();
-    assert_eq!(version, 99);
+    for unsupported in [-1, 99] {
+        connection
+            .pragma_update(None, "user_version", unsupported)
+            .unwrap();
+        assert!(matches!(
+            SqliteMessageStore::open(&path),
+            Err(StoreError::UnsupportedSchemaVersion { version }) if version == unsupported
+        ));
+        let version: i64 = connection.pragma_query_one(None, "user_version").unwrap();
+        assert_eq!(version, unsupported);
+    }
     let messages: i64 = connection
         .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
         .unwrap();
     assert_eq!(messages, 0);
+}
+
+#[test]
+fn failed_migration_rolls_back_schema_changes_and_keeps_version() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.db");
+    let mut connection = Connection::open(&path).unwrap();
+    let tx = connection.transaction().unwrap();
+    tx.execute_batch(INITIAL_SCHEMA).unwrap();
+    // Migration 003 conflicts with this table after migration 002 has created its tables.
+    tx.execute_batch(
+        "CREATE TABLE deliveries (marker TEXT NOT NULL);
+         INSERT INTO deliveries VALUES ('keep');",
+    )
+    .unwrap();
+    tx.pragma_update(None, "user_version", 1).unwrap();
+    tx.commit().unwrap();
+    drop(connection);
+
+    let Err(error) = SqliteMessageStore::open(&path) else {
+        panic!("migration 003 must fail on the existing deliveries table");
+    };
+    assert!(matches!(&error, StoreError::Migration(_)), "{error}");
+    assert!(
+        error.to_string().contains("deliveries already exists"),
+        "{error}"
+    );
+
+    let connection = Connection::open(&path).unwrap();
+    let version: i64 = connection.pragma_query_one(None, "user_version").unwrap();
+    assert_eq!(version, 1);
+    let new_objects: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE name IN
+         ('queues', 'topics', 'subscriptions', 'subscription_filters', 'messages_publish_identity')",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(new_objects, 0);
+    let marker: String = connection
+        .query_row("SELECT marker FROM deliveries", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(marker, "keep");
 }
 
 #[test]
