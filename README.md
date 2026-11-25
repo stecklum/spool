@@ -36,3 +36,21 @@ Messung am 25. November 2026 auf einem MacBook Pro (Mac16,7, Apple M4 Pro, 24 GB
 | Topic-Publish mit 3 Subscriptions | 3 | 432,104 | 11.571,29 | 78,875 | 105,625 | 171,459 | 2.995,542 |
 | Topic-Publish mit 10 Subscriptions | 10 | 530,825 | 9.419,29 | 99,416 | 125,375 | 158,792 | 979,917 |
 | Queue-Publish mit eindeutigem Dedup-Key | 1 | 410,467 | 12.181,25 | 75,625 | 98,416 | 150,625 | 861,041 |
+
+## SQLite-Abfragepläne für Receive aus Kapitel 42
+
+`EXPLAIN QUERY PLAN` lief mit der gebündelten SQLite-Version 3.54.1 auf einer In-Memory-Datenbank mit den Migrationen 001 bis 004. Die Testdatenbank enthielt 4.000 Deliveries, davon 500 im Zustand `available`. Vor der Analyse der Abfragepläne lief `ANALYZE`.
+
+Für die Queue `veyra / exports` und den Entscheidungszeitpunkt `100000` nutzte SQLite den partiellen Queue-Index. [Queue-Abfrage](src/broker/store/scripts/select_available_queue_delivery.sql)
+
+```text
+SEARCH deliveries USING INDEX deliveries_receive_queue (namespace=? AND target_name=? AND available_at_unix_ms<?)
+```
+
+Für die Subscription `veyra / work / audit` zum selben Zeitpunkt nutzte SQLite den partiellen Subscription-Index. [Subscription-Abfrage](src/broker/store/scripts/select_available_subscription_delivery.sql)
+
+```text
+SEARCH deliveries USING INDEX deliveries_receive_subscription (namespace=? AND target_name=? AND subscription_name=? AND available_at_unix_ms<?)
+```
+
+Die beiden Indizes liefern die Reihenfolge für `ORDER BY available_at_unix_ms, id`. Die Ausgabe gilt für diese SQLite-Version und die beschriebenen Testdaten.

@@ -1,4 +1,8 @@
-use crate::broker::message::{EntityName, MessageId};
+use std::{fmt, num::NonZeroU64, time::SystemTime};
+
+use uuid::Uuid;
+
+use crate::broker::message::{EntityName, MessageId, StoredMessage};
 
 #[cfg(test)]
 mod tests;
@@ -29,5 +33,128 @@ impl DeliveryKey {
 
     pub(crate) fn target(&self) -> &DeliveryTarget {
         &self.target
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct DeliveryId(NonZeroU64);
+
+impl DeliveryId {
+    pub(crate) fn as_u64(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl TryFrom<u64> for DeliveryId {
+    type Error = InvalidDeliveryId;
+
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        NonZeroU64::new(value)
+            .filter(|id| id.get() <= i64::MAX as u64)
+            .map(Self)
+            .ok_or(InvalidDeliveryId)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InvalidDeliveryId;
+
+impl fmt::Display for InvalidDeliveryId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("delivery ID must be in 1..=i64::MAX")
+    }
+}
+
+impl std::error::Error for InvalidDeliveryId {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LeaseToken(Uuid);
+
+impl LeaseToken {
+    pub(crate) fn generate() -> Self {
+        Self(Uuid::new_v4())
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8; 16] {
+        self.0.as_bytes()
+    }
+}
+
+impl fmt::Debug for LeaseToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LeaseToken([REDACTED])")
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Lease {
+    token: LeaseToken,
+    expires_at: SystemTime,
+}
+
+impl Lease {
+    pub(super) fn new(token: LeaseToken, expires_at: SystemTime) -> Self {
+        Self { token, expires_at }
+    }
+
+    pub(crate) fn token(&self) -> LeaseToken {
+        self.token
+    }
+
+    pub(crate) fn expires_at(&self) -> SystemTime {
+        self.expires_at
+    }
+}
+
+pub(crate) struct LeasedDelivery {
+    id: DeliveryId,
+    namespace: EntityName,
+    target: DeliveryTarget,
+    message: StoredMessage,
+    lease: Lease,
+    attempt_count: NonZeroU64,
+}
+
+impl LeasedDelivery {
+    pub(super) fn new(
+        id: DeliveryId,
+        namespace: EntityName,
+        target: DeliveryTarget,
+        message: StoredMessage,
+        lease: Lease,
+        attempt_count: NonZeroU64,
+    ) -> Self {
+        Self {
+            id,
+            namespace,
+            target,
+            message,
+            lease,
+            attempt_count,
+        }
+    }
+
+    pub(crate) fn id(&self) -> DeliveryId {
+        self.id
+    }
+
+    pub(crate) fn namespace(&self) -> &EntityName {
+        &self.namespace
+    }
+
+    pub(crate) fn target(&self) -> &DeliveryTarget {
+        &self.target
+    }
+
+    pub(crate) fn message(&self) -> &StoredMessage {
+        &self.message
+    }
+
+    pub(crate) fn lease(&self) -> Lease {
+        self.lease
+    }
+
+    pub(crate) fn attempt_count(&self) -> NonZeroU64 {
+        self.attempt_count
     }
 }

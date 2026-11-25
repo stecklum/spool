@@ -9,14 +9,19 @@ use super::actor::start_message_store;
 use super::*;
 
 pub(super) fn message(target: PublishTarget, payload: Bytes) -> NewMessage {
+    message_with_key(target, payload, Some("work-check-123"))
+}
+
+pub(super) fn message_with_key(
+    target: PublishTarget,
+    payload: Bytes,
+    key: Option<&str>,
+) -> NewMessage {
     let headers =
         MessageHeaders::try_from_entries(vec![("source".into(), "veyra-api".into())]).unwrap();
-    let metadata = MessageMetadata::try_new(
-        headers,
-        Some("request-42".into()),
-        Some("work-check-123".into()),
-    )
-    .unwrap();
+    let metadata =
+        MessageMetadata::try_new(headers, Some("request-42".into()), key.map(str::to_owned))
+            .unwrap();
 
     NewMessage::try_new(
         target,
@@ -41,7 +46,7 @@ fn store_initializes_wal_and_schema_version() {
         ("synchronous", 2_i64),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
-        ("user_version", 3),
+        ("user_version", 4),
     ] {
         let actual: i64 = connection.pragma_query_one(None, setting).unwrap();
         assert_eq!(actual, expected, "{setting}");
@@ -61,7 +66,7 @@ fn store_initializes_wal_and_schema_version() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     store
         .connection
         .pragma_update(None, "user_version", 99)
@@ -82,7 +87,7 @@ fn store_initializes_wal_and_schema_version() {
 }
 
 #[test]
-fn store_migrates_v1_to_v3_without_losing_messages() {
+fn store_migrates_v1_to_v4_without_losing_messages() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -119,7 +124,7 @@ fn store_migrates_v1_to_v3_without_losing_messages() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     for table in [
         "messages",
         "queues",
@@ -157,7 +162,7 @@ fn store_migrates_v1_to_v3_without_losing_messages() {
 }
 
 #[test]
-fn store_migrates_v2_to_v3_without_losing_existing_data() {
+fn store_migrates_v2_to_v4_without_losing_existing_data() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -207,7 +212,7 @@ fn store_migrates_v2_to_v3_without_losing_existing_data() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     for sql in [
         "SELECT COUNT(*) FROM deliveries",
         "SELECT COUNT(*) FROM publish_deduplication",

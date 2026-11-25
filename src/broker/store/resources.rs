@@ -13,6 +13,7 @@ const INSERT_QUEUE: &str = include_str!("scripts/insert_queue.sql");
 const INSERT_TOPIC: &str = include_str!("scripts/insert_topic.sql");
 const QUEUE_EXISTS: &str = include_str!("scripts/queue_exists.sql");
 const TOPIC_EXISTS: &str = include_str!("scripts/topic_exists.sql");
+const SUBSCRIPTION_EXISTS: &str = include_str!("scripts/subscription_exists.sql");
 const INSERT_SUBSCRIPTION: &str = include_str!("scripts/insert_subscription.sql");
 const INSERT_FILTER: &str = include_str!("scripts/insert_subscription_filter.sql");
 const LIST_SUBSCRIPTIONS: &str = include_str!("scripts/list_subscriptions.sql");
@@ -120,6 +121,23 @@ pub(super) fn entity_exists_on(
         PublishTarget::Topic(_) => TOPIC_EXISTS,
     };
     resource_exists_on(connection, sql, key.namespace(), key.target().entity_name())
+}
+
+pub(super) fn subscription_exists_on(
+    connection: &Connection,
+    key: &SubscriptionKey,
+) -> Result<bool, StoreError> {
+    connection
+        .query_row(
+            SUBSCRIPTION_EXISTS,
+            params![
+                key.namespace().as_str(),
+                key.topic().as_str(),
+                key.subscription().as_str()
+            ],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::ReadResource)
 }
 
 fn resource_exists_on(

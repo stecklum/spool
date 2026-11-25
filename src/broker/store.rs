@@ -13,6 +13,7 @@ use crate::broker::message::{
 use crate::broker::resource::ResourceError;
 
 pub(crate) mod actor;
+mod consume;
 mod publish;
 mod resources;
 #[cfg(test)]
@@ -21,7 +22,8 @@ mod tests;
 const INITIAL_SCHEMA: &str = include_str!("store/migrations/001_initial.sql");
 const RESOURCE_SCHEMA: &str = include_str!("store/migrations/002_resources.sql");
 const PUBLISHING_SCHEMA: &str = include_str!("store/migrations/003_publishing.sql");
-const CURRENT_SCHEMA_VERSION: i64 = 3;
+const CONSUMPTION_SCHEMA: &str = include_str!("store/migrations/004_consumption.sql");
+const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 const INSERT_MESSAGE: &str = include_str!("store/scripts/insert_message.sql");
 const GET_MESSAGE: &str = include_str!("store/scripts/get_message.sql");
@@ -53,6 +55,9 @@ pub(crate) enum StoreError {
     NoMatchingSubscriptions,
     DeduplicationConflict,
     Publish(Error),
+    Receive(Error),
+    Complete(Error),
+    LeaseLost,
     Resource(ResourceError),
     SystemTime(SystemTimeError),
     Message(MessageError),
@@ -100,7 +105,7 @@ impl Display for StoreError {
             Self::ReadResource(error) => write!(f, "failed to read broker resource: {error}"),
             Self::ResourceAlreadyExists => f.write_str("broker resource already exists"),
             Self::TopicNotFound => f.write_str("topic not found in namespace"),
-            Self::TargetNotFound => f.write_str("publish target not found in namespace"),
+            Self::TargetNotFound => f.write_str("broker target not found in namespace"),
             Self::NoMatchingSubscriptions => {
                 f.write_str("no subscription matches the message subject")
             }
@@ -108,6 +113,9 @@ impl Display for StoreError {
                 f.write_str("deduplication key already refers to different message content")
             }
             Self::Publish(error) => write!(f, "failed to publish message in SQLite: {error}"),
+            Self::Receive(error) => write!(f, "failed to reserve delivery in SQLite: {error}"),
+            Self::Complete(error) => write!(f, "failed to complete delivery in SQLite: {error}"),
+            Self::LeaseLost => f.write_str("delivery lease is no longer valid"),
             Self::Resource(error) => write!(f, "invalid broker resource: {error}"),
             Self::SystemTime(error) => {
                 write!(f, "system clock is before the Unix epoch: {error}")
@@ -135,7 +143,7 @@ impl std::error::Error for StoreError {
             Self::Open { source, .. } | Self::Configure { source, .. } => Some(source),
             Self::Migration(error) | Self::Insert(error) | Self::Read(error) => Some(error),
             Self::WriteResource(error) | Self::ReadResource(error) => Some(error),
-            Self::Publish(error) => Some(error),
+            Self::Publish(error) | Self::Receive(error) | Self::Complete(error) => Some(error),
             Self::Resource(error) => Some(error),
             Self::SystemTime(error) => Some(error),
             Self::Message(error) => Some(error),
@@ -153,6 +161,7 @@ impl std::error::Error for StoreError {
             | Self::TargetNotFound
             | Self::NoMatchingSubscriptions
             | Self::DeduplicationConflict
+            | Self::LeaseLost
             | Self::InvalidStoredData { source: None, .. }
             | Self::TimestampOutOfRange
             | Self::WorkerStopped
@@ -306,7 +315,7 @@ impl SqliteMessageStore {
             .map_err(StoreError::Migration)?;
 
         match user_version {
-            0..=2 => {
+            0..=3 => {
                 if user_version == 0 {
                     tx.execute_batch(INITIAL_SCHEMA)
                         .map_err(StoreError::Migration)?;
@@ -315,7 +324,11 @@ impl SqliteMessageStore {
                     tx.execute_batch(RESOURCE_SCHEMA)
                         .map_err(StoreError::Migration)?;
                 }
-                tx.execute_batch(PUBLISHING_SCHEMA)
+                if user_version <= 2 {
+                    tx.execute_batch(PUBLISHING_SCHEMA)
+                        .map_err(StoreError::Migration)?;
+                }
+                tx.execute_batch(CONSUMPTION_SCHEMA)
                     .map_err(StoreError::Migration)?;
                 tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
                     .map_err(StoreError::Migration)?;

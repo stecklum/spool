@@ -2,6 +2,7 @@ use std::{path::PathBuf, thread};
 
 use tokio::sync::{mpsc, oneshot};
 
+use crate::broker::delivery::{DeliveryId, DeliveryTarget, LeaseToken, LeasedDelivery};
 use crate::broker::message::{EntityName, MessageId, NewMessage, StoredMessage};
 use crate::broker::publish::PublishOutcome;
 use crate::broker::resource::{EntityKey, SubscriptionDefinition};
@@ -23,6 +24,17 @@ enum MessageStoreCommand {
         namespace: EntityName,
         message: Box<NewMessage>,
         response: oneshot::Sender<Result<PublishOutcome, StoreError>>,
+    },
+    Receive {
+        namespace: EntityName,
+        target: DeliveryTarget,
+        response: oneshot::Sender<Result<Option<LeasedDelivery>, StoreError>>,
+    },
+    Complete {
+        namespace: EntityName,
+        delivery_id: DeliveryId,
+        token: LeaseToken,
+        response: oneshot::Sender<Result<(), StoreError>>,
     },
     Get {
         namespace: EntityName,
@@ -54,6 +66,34 @@ pub(crate) struct MessageStoreHandle {
 }
 
 impl MessageStoreHandle {
+    pub(crate) async fn receive(
+        &self,
+        namespace: EntityName,
+        target: DeliveryTarget,
+    ) -> Result<Option<LeasedDelivery>, StoreError> {
+        self.request(|response| MessageStoreCommand::Receive {
+            namespace,
+            target,
+            response,
+        })
+        .await
+    }
+
+    pub(crate) async fn complete(
+        &self,
+        namespace: EntityName,
+        delivery_id: DeliveryId,
+        token: LeaseToken,
+    ) -> Result<(), StoreError> {
+        self.request(|response| MessageStoreCommand::Complete {
+            namespace,
+            delivery_id,
+            token,
+            response,
+        })
+        .await
+    }
+
     pub(crate) async fn publish(
         &self,
         namespace: EntityName,
@@ -209,6 +249,21 @@ fn run_commands(mut store: SqliteMessageStore, mut receiver: mpsc::Receiver<Mess
                 response,
             } => {
                 let _ = response.send(store.publish(&namespace, *message));
+            }
+            MessageStoreCommand::Receive {
+                namespace,
+                target,
+                response,
+            } => {
+                let _ = response.send(store.receive(&namespace, &target));
+            }
+            MessageStoreCommand::Complete {
+                namespace,
+                delivery_id,
+                token,
+                response,
+            } => {
+                let _ = response.send(store.complete(&namespace, delivery_id, token));
             }
             MessageStoreCommand::Get {
                 namespace,
