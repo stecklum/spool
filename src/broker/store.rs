@@ -10,12 +10,16 @@ use crate::broker::message::{
     EntityName, MessageError, MessageHeaders, MessageId, MessageMetadata, NewMessage,
     PublishTarget, StoredMessage,
 };
+use crate::broker::resource::ResourceError;
 
 pub(crate) mod actor;
+mod resources;
 #[cfg(test)]
 mod tests;
 
 const INITIAL_SCHEMA: &str = include_str!("store/migrations/001_initial.sql");
+const RESOURCE_SCHEMA: &str = include_str!("store/migrations/002_resources.sql");
+const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 const INSERT_MESSAGE: &str = include_str!("store/scripts/insert_message.sql");
 const GET_MESSAGE: &str = include_str!("store/scripts/get_message.sql");
@@ -39,6 +43,11 @@ pub(crate) enum StoreError {
     },
     Insert(Error),
     Read(Error),
+    WriteResource(Error),
+    ReadResource(Error),
+    ResourceAlreadyExists,
+    TopicNotFound,
+    Resource(ResourceError),
     SystemTime(SystemTimeError),
     Message(MessageError),
     EncodeHeaders(serde_json::Error),
@@ -81,6 +90,11 @@ impl Display for StoreError {
             }
             Self::Insert(error) => write!(f, "failed to insert message into SQLite: {error}"),
             Self::Read(error) => write!(f, "failed to read message from SQLite: {error}"),
+            Self::WriteResource(error) => write!(f, "failed to create broker resource: {error}"),
+            Self::ReadResource(error) => write!(f, "failed to read broker resource: {error}"),
+            Self::ResourceAlreadyExists => f.write_str("broker resource already exists"),
+            Self::TopicNotFound => f.write_str("topic not found in namespace"),
+            Self::Resource(error) => write!(f, "invalid broker resource: {error}"),
             Self::SystemTime(error) => {
                 write!(f, "system clock is before the Unix epoch: {error}")
             }
@@ -92,9 +106,7 @@ impl Display for StoreError {
                     "message timestamp is outside the supported Unix millisecond range"
                 )
             }
-            Self::InvalidStoredData { field, .. } => {
-                write!(f, "invalid stored message data: {field}")
-            }
+            Self::InvalidStoredData { field, .. } => write!(f, "invalid stored data: {field}"),
             Self::ThreadStart(error) => write!(f, "failed to start message store thread: {error}"),
             Self::WorkerStopped => write!(f, "message store worker stopped"),
             Self::WorkerPanicked => write!(f, "message store thread panicked"),
@@ -108,6 +120,8 @@ impl std::error::Error for StoreError {
         match self {
             Self::Open { source, .. } | Self::Configure { source, .. } => Some(source),
             Self::Migration(error) | Self::Insert(error) | Self::Read(error) => Some(error),
+            Self::WriteResource(error) | Self::ReadResource(error) => Some(error),
+            Self::Resource(error) => Some(error),
             Self::SystemTime(error) => Some(error),
             Self::Message(error) => Some(error),
             Self::EncodeHeaders(error) => Some(error),
@@ -119,6 +133,8 @@ impl std::error::Error for StoreError {
             Self::Join(error) => Some(error),
             Self::JournalMode { .. }
             | Self::UnsupportedSchemaVersion { .. }
+            | Self::ResourceAlreadyExists
+            | Self::TopicNotFound
             | Self::InvalidStoredData { source: None, .. }
             | Self::TimestampOutOfRange
             | Self::WorkerStopped
@@ -267,13 +283,17 @@ impl SqliteMessageStore {
             .map_err(StoreError::Migration)?;
 
         match user_version {
-            0 => {
-                tx.execute_batch(INITIAL_SCHEMA)
+            0 | 1 => {
+                if user_version == 0 {
+                    tx.execute_batch(INITIAL_SCHEMA)
+                        .map_err(StoreError::Migration)?;
+                }
+                tx.execute_batch(RESOURCE_SCHEMA)
                     .map_err(StoreError::Migration)?;
-                tx.pragma_update(None, "user_version", 1)
+                tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
                     .map_err(StoreError::Migration)?;
             }
-            1 => {}
+            CURRENT_SCHEMA_VERSION => {}
             version => return Err(StoreError::UnsupportedSchemaVersion { version }),
         }
 

@@ -1,0 +1,205 @@
+use std::collections::BTreeMap;
+
+use rusqlite::{Connection, TransactionBehavior, params};
+
+use crate::broker::{
+    message::{EntityName, PublishTarget},
+    resource::{EntityKey, ResourceError, SubscriptionDefinition, SubscriptionKey},
+};
+
+use super::{SqliteMessageStore, StoreError};
+
+const INSERT_QUEUE: &str = include_str!("scripts/insert_queue.sql");
+const INSERT_TOPIC: &str = include_str!("scripts/insert_topic.sql");
+const QUEUE_EXISTS: &str = include_str!("scripts/queue_exists.sql");
+const TOPIC_EXISTS: &str = include_str!("scripts/topic_exists.sql");
+const INSERT_SUBSCRIPTION: &str = include_str!("scripts/insert_subscription.sql");
+const INSERT_FILTER: &str = include_str!("scripts/insert_subscription_filter.sql");
+const LIST_SUBSCRIPTIONS: &str = include_str!("scripts/list_subscriptions.sql");
+
+impl SqliteMessageStore {
+    pub(crate) fn create_entity(&mut self, key: &EntityKey) -> Result<(), StoreError> {
+        let sql = match key.target() {
+            PublishTarget::Queue(_) => INSERT_QUEUE,
+            PublishTarget::Topic(_) => INSERT_TOPIC,
+        };
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::WriteResource)?;
+
+        let inserted = tx
+            .execute(
+                sql,
+                params![key.namespace().as_str(), key.target().entity_name()],
+            )
+            .map_err(StoreError::WriteResource)?;
+
+        if inserted == 0 {
+            return Err(StoreError::ResourceAlreadyExists);
+        }
+
+        tx.commit().map_err(StoreError::WriteResource)
+    }
+
+    pub(crate) fn entity_exists(&self, key: &EntityKey) -> Result<bool, StoreError> {
+        let sql = match key.target() {
+            PublishTarget::Queue(_) => QUEUE_EXISTS,
+            PublishTarget::Topic(_) => TOPIC_EXISTS,
+        };
+
+        entity_exists_on(
+            &self.connection,
+            sql,
+            key.namespace(),
+            key.target().entity_name(),
+        )
+    }
+
+    pub(crate) fn create_subscription(
+        &mut self,
+        definition: &SubscriptionDefinition,
+    ) -> Result<(), StoreError> {
+        let key = definition.key();
+        let namespace = key.namespace().as_str();
+        let topic = key.topic().as_str();
+        let subscription = key.subscription().as_str();
+
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::WriteResource)?;
+
+        require_topic(&tx, key.namespace(), key.topic())?;
+
+        let inserted = tx
+            .execute(INSERT_SUBSCRIPTION, params![namespace, topic, subscription])
+            .map_err(StoreError::WriteResource)?;
+
+        if inserted == 0 {
+            return Err(StoreError::ResourceAlreadyExists);
+        }
+
+        {
+            let mut insert_filter = tx
+                .prepare(INSERT_FILTER)
+                .map_err(StoreError::WriteResource)?;
+
+            for (position, pattern) in definition.patterns().iter().enumerate() {
+                let position = i64::try_from(position)
+                    .map_err(|_| StoreError::Resource(ResourceError::TooManyFilters))?;
+
+                insert_filter
+                    .execute(params![
+                        namespace,
+                        topic,
+                        subscription,
+                        position,
+                        pattern.to_string()
+                    ])
+                    .map_err(StoreError::WriteResource)?;
+            }
+        }
+
+        tx.commit().map_err(StoreError::WriteResource)
+    }
+
+    pub(crate) fn list_subscriptions(
+        &mut self,
+        namespace: &EntityName,
+        topic: &EntityName,
+    ) -> Result<Vec<SubscriptionDefinition>, StoreError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(StoreError::ReadResource)?;
+
+        let subscriptions = load_subscriptions(&tx, namespace, topic)?;
+        tx.commit().map_err(StoreError::ReadResource)?;
+
+        Ok(subscriptions)
+    }
+}
+
+fn entity_exists_on(
+    connection: &Connection,
+    sql: &str,
+    namespace: &EntityName,
+    name: &str,
+) -> Result<bool, StoreError> {
+    connection
+        .query_row(sql, params![namespace.as_str(), name], |row| row.get(0))
+        .map_err(StoreError::ReadResource)
+}
+
+fn require_topic(
+    connection: &Connection,
+    namespace: &EntityName,
+    topic: &EntityName,
+) -> Result<(), StoreError> {
+    if entity_exists_on(connection, TOPIC_EXISTS, namespace, topic.as_str())? {
+        Ok(())
+    } else {
+        Err(StoreError::TopicNotFound)
+    }
+}
+
+struct RawSubscriptionFilterRow {
+    subscription_name: String,
+    position: Option<i64>,
+    pattern: Option<String>,
+}
+
+fn load_subscriptions(
+    connection: &Connection,
+    namespace: &EntityName,
+    topic: &EntityName,
+) -> Result<Vec<SubscriptionDefinition>, StoreError> {
+    require_topic(connection, namespace, topic)?;
+
+    let mut statement = connection
+        .prepare(LIST_SUBSCRIPTIONS)
+        .map_err(StoreError::ReadResource)?;
+
+    let rows = statement
+        .query_map(params![namespace.as_str(), topic.as_str()], |row| {
+            Ok(RawSubscriptionFilterRow {
+                subscription_name: row.get(0)?,
+                position: row.get(1)?,
+                pattern: row.get(2)?,
+            })
+        })
+        .map_err(StoreError::ReadResource)?;
+
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for row in rows {
+        let row = row.map_err(StoreError::ReadResource)?;
+        let patterns = grouped.entry(row.subscription_name).or_default();
+
+        match (row.position, row.pattern) {
+            (Some(position), Some(pattern)) if usize::try_from(position) == Ok(patterns.len()) => {
+                patterns.push(pattern);
+            }
+            (None, None) => {}
+            _ => {
+                return Err(StoreError::invalid_stored_data(
+                    "subscription_filters.position",
+                    None,
+                ));
+            }
+        }
+    }
+
+    grouped
+        .into_iter()
+        .map(|(name, patterns)| {
+            let subscription = name.parse().map_err(|error| {
+                StoreError::invalid_stored_data("subscriptions.name", Some(error))
+            })?;
+            let key = SubscriptionKey::new(namespace.clone(), topic.clone(), subscription);
+            SubscriptionDefinition::try_new(key, patterns)
+                .map_err(|_| StoreError::invalid_stored_data("subscription_filters", None))
+        })
+        .collect()
+}

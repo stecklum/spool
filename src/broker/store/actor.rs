@@ -3,6 +3,7 @@ use std::{path::PathBuf, thread};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::broker::message::{EntityName, MessageId, NewMessage, StoredMessage};
+use crate::broker::resource::{EntityKey, SubscriptionDefinition};
 
 use super::{SqliteMessageStore, StoreError};
 
@@ -22,6 +23,23 @@ enum MessageStoreCommand {
         id: MessageId,
         response: oneshot::Sender<Result<Option<StoredMessage>, StoreError>>,
     },
+    CreateEntity {
+        key: EntityKey,
+        response: oneshot::Sender<Result<(), StoreError>>,
+    },
+    EntityExists {
+        key: EntityKey,
+        response: oneshot::Sender<Result<bool, StoreError>>,
+    },
+    CreateSubscription {
+        definition: SubscriptionDefinition,
+        response: oneshot::Sender<Result<(), StoreError>>,
+    },
+    ListSubscriptions {
+        namespace: EntityName,
+        topic: EntityName,
+        response: oneshot::Sender<Result<Vec<SubscriptionDefinition>, StoreError>>,
+    },
 }
 
 #[derive(Clone)]
@@ -35,16 +53,12 @@ impl MessageStoreHandle {
         namespace: EntityName,
         message: NewMessage,
     ) -> Result<StoredMessage, StoreError> {
-        let (response, result) = oneshot::channel();
-        self.sender
-            .send(MessageStoreCommand::Insert {
-                namespace,
-                message: Box::new(message),
-                response,
-            })
-            .await
-            .map_err(|_| StoreError::WorkerStopped)?;
-        result.await.map_err(|_| StoreError::WorkerStopped)?
+        self.request(|response| MessageStoreCommand::Insert {
+            namespace,
+            message: Box::new(message),
+            response,
+        })
+        .await
     }
 
     pub(crate) async fn get_message(
@@ -52,13 +66,55 @@ impl MessageStoreHandle {
         namespace: EntityName,
         id: MessageId,
     ) -> Result<Option<StoredMessage>, StoreError> {
+        self.request(|response| MessageStoreCommand::Get {
+            namespace,
+            id,
+            response,
+        })
+        .await
+    }
+
+    pub(crate) async fn create_entity(&self, key: EntityKey) -> Result<(), StoreError> {
+        self.request(|response| MessageStoreCommand::CreateEntity { key, response })
+            .await
+    }
+
+    pub(crate) async fn entity_exists(&self, key: EntityKey) -> Result<bool, StoreError> {
+        self.request(|response| MessageStoreCommand::EntityExists { key, response })
+            .await
+    }
+
+    pub(crate) async fn create_subscription(
+        &self,
+        definition: SubscriptionDefinition,
+    ) -> Result<(), StoreError> {
+        self.request(|response| MessageStoreCommand::CreateSubscription {
+            definition,
+            response,
+        })
+        .await
+    }
+
+    pub(crate) async fn list_subscriptions(
+        &self,
+        namespace: EntityName,
+        topic: EntityName,
+    ) -> Result<Vec<SubscriptionDefinition>, StoreError> {
+        self.request(|response| MessageStoreCommand::ListSubscriptions {
+            namespace,
+            topic,
+            response,
+        })
+        .await
+    }
+
+    async fn request<T>(
+        &self,
+        command: impl FnOnce(oneshot::Sender<Result<T, StoreError>>) -> MessageStoreCommand,
+    ) -> Result<T, StoreError> {
         let (response, result) = oneshot::channel();
         self.sender
-            .send(MessageStoreCommand::Get {
-                namespace,
-                id,
-                response,
-            })
+            .send(command(response))
             .await
             .map_err(|_| StoreError::WorkerStopped)?;
         result.await.map_err(|_| StoreError::WorkerStopped)?
@@ -134,6 +190,25 @@ fn run_commands(mut store: SqliteMessageStore, mut receiver: mpsc::Receiver<Mess
                 response,
             } => {
                 let _ = response.send(store.get_message(&namespace, id));
+            }
+            MessageStoreCommand::CreateEntity { key, response } => {
+                let _ = response.send(store.create_entity(&key));
+            }
+            MessageStoreCommand::EntityExists { key, response } => {
+                let _ = response.send(store.entity_exists(&key));
+            }
+            MessageStoreCommand::CreateSubscription {
+                definition,
+                response,
+            } => {
+                let _ = response.send(store.create_subscription(&definition));
+            }
+            MessageStoreCommand::ListSubscriptions {
+                namespace,
+                topic,
+                response,
+            } => {
+                let _ = response.send(store.list_subscriptions(&namespace, &topic));
             }
         }
     }

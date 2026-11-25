@@ -131,6 +131,16 @@ impl FromStr for TopicPattern {
     }
 }
 
+impl Display for TopicPattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Any => f.write_str("*"),
+            Self::Exact(topic) => f.write_str(&topic.0),
+            Self::Prefix(topic) => write!(f, "{}.*", topic.0),
+        }
+    }
+}
+
 impl TopicPattern {
     pub(crate) fn matches(&self, topic: &str) -> bool {
         match self {

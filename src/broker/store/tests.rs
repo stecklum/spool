@@ -3,6 +3,8 @@ use std::time::Instant;
 use bytes::Bytes;
 use tokio::time::timeout;
 
+use crate::broker::resource::{EntityKey, SubscriptionDefinition, SubscriptionKey};
+
 use super::actor::start_message_store;
 use super::*;
 
@@ -39,7 +41,7 @@ fn store_initializes_wal_and_schema_version() {
         ("synchronous", 2_i64),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
-        ("user_version", 1),
+        ("user_version", 2),
     ] {
         let actual: i64 = connection.pragma_query_one(None, setting).unwrap();
         assert_eq!(actual, expected, "{setting}");
@@ -59,7 +61,7 @@ fn store_initializes_wal_and_schema_version() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
     store
         .connection
         .pragma_update(None, "user_version", 99)
@@ -77,6 +79,228 @@ fn store_initializes_wal_and_schema_version() {
         .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
         .unwrap();
     assert_eq!(messages, 0);
+}
+
+#[test]
+fn store_migrates_v1_to_v2_without_losing_messages() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.db");
+    let namespace: EntityName = "veyra".parse().unwrap();
+    let expected = message(
+        PublishTarget::Topic("work".parse().unwrap()),
+        Bytes::from_static(&[0x00, 0xff, 0x80, 0x10]),
+    );
+    let mut connection = Connection::open(&path).unwrap();
+    let tx = connection.transaction().unwrap();
+    tx.execute_batch(INITIAL_SCHEMA).unwrap();
+    tx.execute(
+        INSERT_MESSAGE,
+        rusqlite::params![
+            namespace.as_str(),
+            "topic",
+            "work",
+            "work.check_requested",
+            "application/octet-stream",
+            expected.payload().as_ref(),
+            r#"[["source","veyra-api"]]"#,
+            "request-42",
+            "work-check-123",
+            1_234_i64,
+        ],
+    )
+    .unwrap();
+    let id = MessageId::try_from(u64::try_from(tx.last_insert_rowid()).unwrap()).unwrap();
+    tx.pragma_update(None, "user_version", 1).unwrap();
+    tx.commit().unwrap();
+    drop(connection);
+
+    let store = SqliteMessageStore::open(&path).unwrap();
+    let version: i64 = store
+        .connection
+        .pragma_query_one(None, "user_version")
+        .unwrap();
+    assert_eq!(version, 2);
+    for table in [
+        "messages",
+        "queues",
+        "topics",
+        "subscriptions",
+        "subscription_filters",
+    ] {
+        let exists: bool = store
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+                [table],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(exists, "missing migrated table {table}");
+    }
+    let stored = store.get_message(&namespace, id).unwrap().unwrap();
+    assert_eq!(stored.id(), id);
+    assert_eq!(
+        stored.accepted_at(),
+        UNIX_EPOCH + Duration::from_millis(1_234)
+    );
+    assert!(stored.message() == &expected);
+    assert!(
+        store
+            .get_message(&"quantabudget".parse().unwrap(), id)
+            .unwrap()
+            .is_none()
+    );
+    drop(store);
+
+    let reopened = SqliteMessageStore::open(&path).unwrap();
+    assert!(reopened.get_message(&namespace, id).unwrap().is_some());
+}
+
+fn subscription(
+    namespace: &str,
+    topic: &str,
+    name: &str,
+    patterns: &[&str],
+) -> SubscriptionDefinition {
+    let key = SubscriptionKey::new(
+        namespace.parse().unwrap(),
+        topic.parse().unwrap(),
+        name.parse().unwrap(),
+    );
+    SubscriptionDefinition::try_new(
+        key,
+        patterns.iter().map(|pattern| (*pattern).into()).collect(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn broker_resources_are_unique_within_their_scope() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
+    let veyra: EntityName = "veyra".parse().unwrap();
+    let quantabudget: EntityName = "quantabudget".parse().unwrap();
+    let jobs: EntityName = "jobs".parse().unwrap();
+    let veyra_queue = EntityKey::new(veyra.clone(), PublishTarget::Queue(jobs.clone()));
+    let veyra_topic = EntityKey::new(veyra.clone(), PublishTarget::Topic(jobs.clone()));
+    let quantabudget_queue =
+        EntityKey::new(quantabudget.clone(), PublishTarget::Queue(jobs.clone()));
+    let quantabudget_topic =
+        EntityKey::new(quantabudget.clone(), PublishTarget::Topic(jobs.clone()));
+
+    for key in [&veyra_queue, &veyra_topic, &quantabudget_queue] {
+        assert!(!store.entity_exists(key).unwrap());
+        store.create_entity(key).unwrap();
+        assert!(store.entity_exists(key).unwrap());
+    }
+    assert!(matches!(
+        store.create_entity(&veyra_queue),
+        Err(StoreError::ResourceAlreadyExists)
+    ));
+    assert!(
+        !store
+            .entity_exists(&EntityKey::new(
+                "unused".parse().unwrap(),
+                PublishTarget::Queue("exports".parse().unwrap()),
+            ))
+            .unwrap()
+    );
+    assert!(!store.entity_exists(&quantabudget_topic).unwrap());
+    assert!(matches!(
+        store.create_subscription(&subscription(
+            "quantabudget",
+            "jobs",
+            "notifications",
+            &["*"]
+        )),
+        Err(StoreError::TopicNotFound)
+    ));
+    assert!(
+        store
+            .connection
+            .execute(
+                "INSERT INTO subscriptions (namespace, topic_name, name) VALUES (?1, ?2, ?3)",
+                ["quantabudget", "jobs", "notifications"],
+            )
+            .is_err()
+    );
+    assert!(store.list_subscriptions(&veyra, &jobs).unwrap().is_empty());
+    assert!(matches!(
+        store.list_subscriptions(&quantabudget, &jobs),
+        Err(StoreError::TopicNotFound)
+    ));
+}
+
+#[test]
+fn subscription_creation_is_atomic_and_invalid_data_is_rejected() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
+    let definition = subscription(
+        "veyra",
+        "work",
+        "notifications",
+        &["work.check_requested", "work.completed"],
+    );
+    let namespace = definition.key().namespace();
+    let topic = definition.key().topic();
+    store
+        .create_entity(&EntityKey::new(
+            namespace.clone(),
+            PublishTarget::Topic(topic.clone()),
+        ))
+        .unwrap();
+
+    store
+        .connection
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_second_filter
+         BEFORE INSERT ON main.subscription_filters
+         WHEN NEW.position = 1
+         BEGIN
+             SELECT RAISE(ABORT, 'simulated filter insertion failure');
+         END;",
+        )
+        .unwrap();
+    let error = store.create_subscription(&definition).unwrap_err();
+    assert!(matches!(error, StoreError::WriteResource(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("simulated filter insertion failure")
+    );
+    for sql in [
+        "SELECT count(*) FROM subscriptions",
+        "SELECT count(*) FROM subscription_filters",
+    ] {
+        let count: i64 = store
+            .connection
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "{sql}");
+    }
+    store
+        .connection
+        .execute_batch("DROP TRIGGER fail_second_filter;")
+        .unwrap();
+
+    store.create_subscription(&definition).unwrap();
+    for (sql, invalid_field) in [
+        (
+            "UPDATE subscription_filters SET pattern = 'work.*.completed' WHERE position = 1",
+            "subscription_filters",
+        ),
+        (
+            "UPDATE subscription_filters SET pattern = 'work.completed', position = 2 WHERE position = 1",
+            "subscription_filters.position",
+        ),
+        ("DELETE FROM subscription_filters", "subscription_filters"),
+    ] {
+        store.connection.execute(sql, []).unwrap();
+        assert!(matches!(
+            store.list_subscriptions(namespace, topic),
+            Err(StoreError::InvalidStoredData { field, .. }) if field == invalid_field
+        ));
+    }
 }
 
 #[test]
@@ -147,7 +371,7 @@ fn store_rejects_invalid_persisted_message_data() {
             source: Some(MessageError::InvalidSubject),
         }
     ));
-    assert_eq!(error.to_string(), "invalid stored message data: subject");
+    assert_eq!(error.to_string(), "invalid stored data: subject");
 
     let duplicate_headers = r#"[["source","first"],["source","second"]]"#;
     store
@@ -287,6 +511,69 @@ fn message_store_actor_handles_concurrent_commands_and_shuts_down() {
     shutdown
         .expect("storage worker shutdown timed out")
         .unwrap();
+}
+
+#[test]
+fn message_store_actor_serializes_resource_creation() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let results =
+        runtime.block_on(async {
+            let deadline = Duration::from_secs(10);
+            let (handle, worker) = timeout(
+                deadline,
+                start_message_store(directory.path().join("spool.db")),
+            )
+            .await
+            .expect("storage worker startup timed out")
+            .unwrap();
+            let definition = subscription(
+                "veyra",
+                "work",
+                "integrations",
+                &["work.*", "work.check_requested"],
+            );
+            let namespace = definition.key().namespace().clone();
+            let topic = definition.key().topic().clone();
+            let key = EntityKey::new(namespace.clone(), PublishTarget::Topic(topic.clone()));
+
+            timeout(deadline, async {
+                assert!(!handle.entity_exists(key.clone()).await.unwrap());
+                handle.create_entity(key.clone()).await.unwrap();
+                assert!(handle.entity_exists(key).await.unwrap());
+
+                let first_handle = handle.clone();
+                let first_definition = definition.clone();
+                let first = tokio::spawn(async move {
+                    first_handle.create_subscription(first_definition).await
+                });
+                let second_handle = handle.clone();
+                let second_definition = definition.clone();
+                let second = tokio::spawn(async move {
+                    second_handle.create_subscription(second_definition).await
+                });
+                let (first, second) = tokio::join!(first, second);
+                assert!(matches!(
+                    (first.unwrap(), second.unwrap()),
+                    (Ok(()), Err(StoreError::ResourceAlreadyExists))
+                        | (Err(StoreError::ResourceAlreadyExists), Ok(()))
+                ));
+                assert_eq!(
+                    handle.list_subscriptions(namespace, topic).await.unwrap(),
+                    [definition]
+                );
+            })
+            .await
+            .expect("resource commands timed out");
+
+            drop(handle);
+            timeout(deadline, worker.join()).await
+        });
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    results.expect("storage worker shutdown timed out").unwrap();
 }
 
 #[test]
