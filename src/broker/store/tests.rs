@@ -41,7 +41,7 @@ fn store_initializes_wal_and_schema_version() {
         ("synchronous", 2_i64),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
-        ("user_version", 2),
+        ("user_version", 3),
     ] {
         let actual: i64 = connection.pragma_query_one(None, setting).unwrap();
         assert_eq!(actual, expected, "{setting}");
@@ -61,7 +61,7 @@ fn store_initializes_wal_and_schema_version() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     store
         .connection
         .pragma_update(None, "user_version", 99)
@@ -82,7 +82,7 @@ fn store_initializes_wal_and_schema_version() {
 }
 
 #[test]
-fn store_migrates_v1_to_v2_without_losing_messages() {
+fn store_migrates_v1_to_v3_without_losing_messages() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -119,7 +119,7 @@ fn store_migrates_v1_to_v2_without_losing_messages() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     for table in [
         "messages",
         "queues",
@@ -156,7 +156,96 @@ fn store_migrates_v1_to_v2_without_losing_messages() {
     assert!(reopened.get_message(&namespace, id).unwrap().is_some());
 }
 
-fn subscription(
+#[test]
+fn store_migrates_v2_to_v3_without_losing_existing_data() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.db");
+    let namespace: EntityName = "veyra".parse().unwrap();
+    let topic: EntityName = "work".parse().unwrap();
+    let expected = message(
+        PublishTarget::Topic(topic.clone()),
+        Bytes::from_static(&[0x00, 0xff, 0x80, 0x10]),
+    );
+    let mut connection = Connection::open(&path).unwrap();
+    connection
+        .pragma_update(None, "foreign_keys", "ON")
+        .unwrap();
+    let tx = connection.transaction().unwrap();
+    tx.execute_batch(INITIAL_SCHEMA).unwrap();
+    tx.execute_batch(RESOURCE_SCHEMA).unwrap();
+    tx.execute_batch(
+        "INSERT INTO queues VALUES ('veyra', 'exports');
+         INSERT INTO topics VALUES ('veyra', 'work');
+         INSERT INTO subscriptions VALUES ('veyra', 'work', 'audit');
+         INSERT INTO subscription_filters VALUES ('veyra', 'work', 'audit', 0, '*');
+         INSERT INTO subscription_filters VALUES ('veyra', 'work', 'audit', 1, 'work.*');",
+    )
+    .unwrap();
+    tx.execute(
+        INSERT_MESSAGE,
+        rusqlite::params![
+            namespace.as_str(),
+            "topic",
+            topic.as_str(),
+            "work.check_requested",
+            "application/octet-stream",
+            expected.payload().as_ref(),
+            r#"[["source","veyra-api"]]"#,
+            "request-42",
+            "work-check-123",
+            1_234_i64,
+        ],
+    )
+    .unwrap();
+    let id = message_id_from_sql(tx.last_insert_rowid()).unwrap();
+    tx.pragma_update(None, "user_version", 2).unwrap();
+    tx.commit().unwrap();
+    drop(connection);
+
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    let version: i64 = store
+        .connection
+        .pragma_query_one(None, "user_version")
+        .unwrap();
+    assert_eq!(version, 3);
+    for sql in [
+        "SELECT COUNT(*) FROM deliveries",
+        "SELECT COUNT(*) FROM publish_deduplication",
+    ] {
+        let count: i64 = store
+            .connection
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "{sql}");
+    }
+    for target in [
+        PublishTarget::Queue("exports".parse().unwrap()),
+        PublishTarget::Topic(topic.clone()),
+    ] {
+        assert!(
+            store
+                .entity_exists(&EntityKey::new(namespace.clone(), target))
+                .unwrap()
+        );
+    }
+    assert_eq!(
+        store.list_subscriptions(&namespace, &topic).unwrap(),
+        [subscription("veyra", "work", "audit", &["*", "work.*"])]
+    );
+    let stored = store.get_message(&namespace, id).unwrap().unwrap();
+    assert_eq!(stored.id(), id);
+    assert_eq!(
+        stored.accepted_at(),
+        UNIX_EPOCH + Duration::from_millis(1_234)
+    );
+    assert!(stored.message() == &expected);
+    drop(store);
+
+    let reopened = SqliteMessageStore::open(&path).unwrap();
+    assert!(reopened.get_message(&namespace, id).unwrap().is_some());
+}
+
+pub(super) fn subscription(
     namespace: &str,
     topic: &str,
     name: &str,

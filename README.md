@@ -18,3 +18,21 @@ Erster Lauf am 25. November 2026 auf einem MacBook Pro (Mac16,7, Apple M4 Pro, 2
 | P95 | 98,750 µs |
 | P99 | 150,709 µs |
 | Maximum | 883,041 µs |
+
+## Publish-Benchmark aus Kapitel 41
+
+```sh
+cargo test --release benchmark_transactional_publishing -- --ignored --nocapture
+```
+
+Jedes Szenario verwendet eine frische SQLite-Datei, eine synchrone Verbindung mit WAL und `synchronous=FULL` sowie genau eine Nachricht pro Transaktion. Auf 100 Aufwärmoperationen folgen 5.000 sequenzielle Operationen mit je 1 KiB Payload. Ressourcen, Nachrichten und Schlüssel werden vor der Zeitmessung vorbereitet. Das fünfte Szenario verwendet pro Queue-Publish einen eindeutigen Deduplizierungsschlüssel und lässt sich direkt mit dem Queue-Szenario ohne Schlüssel vergleichen.
+
+Messung am 25. November 2026 auf einem MacBook Pro (Mac16,7, Apple M4 Pro, 24 GB RAM) mit macOS 27.2.1, lokalem APFS, Rust 1.99.0 und SQLite 3.54.1 (`rusqlite` 0.43.0, `bundled`). Die Tabelle zeigt einen Release-Lauf. Der Low-Level-INSERT aus demselben Lauf dient als Vergleichsbasis.
+
+| Szenario | Deliveries pro Operation | Dauer (ms) | Nachrichten/s | P50 (µs) | P95 (µs) | P99 (µs) | Max (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Low-Level-INSERT | 0 | 234,579 | 21.314,75 | 40,959 | 71,875 | 85,834 | 895,834 |
+| Queue-Publish | 1 | 341,767 | 14.629,84 | 62,750 | 81,959 | 115,542 | 843,042 |
+| Topic-Publish mit 3 Subscriptions | 3 | 432,104 | 11.571,29 | 78,875 | 105,625 | 171,459 | 2.995,542 |
+| Topic-Publish mit 10 Subscriptions | 10 | 530,825 | 9.419,29 | 99,416 | 125,375 | 158,792 | 979,917 |
+| Queue-Publish mit eindeutigem Dedup-Key | 1 | 410,467 | 12.181,25 | 75,625 | 98,416 | 150,625 | 861,041 |

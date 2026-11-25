@@ -5,5 +5,6 @@
 
 pub mod delivery;
 pub mod message;
+pub mod publish;
 pub mod resource;
 pub mod store;

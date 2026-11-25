@@ -3,6 +3,7 @@ use std::{path::PathBuf, thread};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::broker::message::{EntityName, MessageId, NewMessage, StoredMessage};
+use crate::broker::publish::PublishOutcome;
 use crate::broker::resource::{EntityKey, SubscriptionDefinition};
 
 use super::{SqliteMessageStore, StoreError};
@@ -17,6 +18,11 @@ enum MessageStoreCommand {
         namespace: EntityName,
         message: Box<NewMessage>,
         response: oneshot::Sender<Result<StoredMessage, StoreError>>,
+    },
+    Publish {
+        namespace: EntityName,
+        message: Box<NewMessage>,
+        response: oneshot::Sender<Result<PublishOutcome, StoreError>>,
     },
     Get {
         namespace: EntityName,
@@ -48,6 +54,19 @@ pub(crate) struct MessageStoreHandle {
 }
 
 impl MessageStoreHandle {
+    pub(crate) async fn publish(
+        &self,
+        namespace: EntityName,
+        message: NewMessage,
+    ) -> Result<PublishOutcome, StoreError> {
+        self.request(|response| MessageStoreCommand::Publish {
+            namespace,
+            message: Box::new(message),
+            response,
+        })
+        .await
+    }
+
     pub(crate) async fn insert_message(
         &self,
         namespace: EntityName,
@@ -183,6 +202,13 @@ fn run_commands(mut store: SqliteMessageStore, mut receiver: mpsc::Receiver<Mess
                 response,
             } => {
                 let _ = response.send(store.insert_message(&namespace, *message));
+            }
+            MessageStoreCommand::Publish {
+                namespace,
+                message,
+                response,
+            } => {
+                let _ = response.send(store.publish(&namespace, *message));
             }
             MessageStoreCommand::Get {
                 namespace,

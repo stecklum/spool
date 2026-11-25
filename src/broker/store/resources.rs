@@ -43,17 +43,7 @@ impl SqliteMessageStore {
     }
 
     pub(crate) fn entity_exists(&self, key: &EntityKey) -> Result<bool, StoreError> {
-        let sql = match key.target() {
-            PublishTarget::Queue(_) => QUEUE_EXISTS,
-            PublishTarget::Topic(_) => TOPIC_EXISTS,
-        };
-
-        entity_exists_on(
-            &self.connection,
-            sql,
-            key.namespace(),
-            key.target().entity_name(),
-        )
+        entity_exists_on(&self.connection, key)
     }
 
     pub(crate) fn create_subscription(
@@ -121,7 +111,18 @@ impl SqliteMessageStore {
     }
 }
 
-fn entity_exists_on(
+pub(super) fn entity_exists_on(
+    connection: &Connection,
+    key: &EntityKey,
+) -> Result<bool, StoreError> {
+    let sql = match key.target() {
+        PublishTarget::Queue(_) => QUEUE_EXISTS,
+        PublishTarget::Topic(_) => TOPIC_EXISTS,
+    };
+    resource_exists_on(connection, sql, key.namespace(), key.target().entity_name())
+}
+
+fn resource_exists_on(
     connection: &Connection,
     sql: &str,
     namespace: &EntityName,
@@ -137,7 +138,7 @@ fn require_topic(
     namespace: &EntityName,
     topic: &EntityName,
 ) -> Result<(), StoreError> {
-    if entity_exists_on(connection, TOPIC_EXISTS, namespace, topic.as_str())? {
+    if resource_exists_on(connection, TOPIC_EXISTS, namespace, topic.as_str())? {
         Ok(())
     } else {
         Err(StoreError::TopicNotFound)
@@ -150,7 +151,7 @@ struct RawSubscriptionFilterRow {
     pattern: Option<String>,
 }
 
-fn load_subscriptions(
+pub(super) fn load_subscriptions(
     connection: &Connection,
     namespace: &EntityName,
     topic: &EntityName,
