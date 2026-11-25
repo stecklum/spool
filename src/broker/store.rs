@@ -1,0 +1,349 @@
+use std::{
+    fmt::Display,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH},
+};
+
+use rusqlite::{Connection, Error, OptionalExtension};
+
+use crate::broker::message::{
+    EntityName, MessageError, MessageHeaders, MessageId, MessageMetadata, NewMessage,
+    PublishTarget, StoredMessage,
+};
+
+pub(crate) mod actor;
+#[cfg(test)]
+mod tests;
+
+const INITIAL_SCHEMA: &str = include_str!("store/migrations/001_initial.sql");
+
+const INSERT_MESSAGE: &str = include_str!("store/scripts/insert_message.sql");
+const GET_MESSAGE: &str = include_str!("store/scripts/get_message.sql");
+
+#[derive(Debug)]
+pub(crate) enum StoreError {
+    Open {
+        path: PathBuf,
+        source: Error,
+    },
+    Configure {
+        setting: &'static str,
+        source: Error,
+    },
+    JournalMode {
+        actual: String,
+    },
+    Migration(Error),
+    UnsupportedSchemaVersion {
+        version: i64,
+    },
+    Insert(Error),
+    Read(Error),
+    SystemTime(SystemTimeError),
+    Message(MessageError),
+    EncodeHeaders(serde_json::Error),
+    TimestampOutOfRange,
+    InvalidStoredData {
+        field: &'static str,
+        source: Option<MessageError>,
+    },
+    ThreadStart(std::io::Error),
+    WorkerStopped,
+    WorkerPanicked,
+    Join(tokio::task::JoinError),
+}
+
+impl StoreError {
+    fn invalid_stored_data(field: &'static str, source: Option<MessageError>) -> Self {
+        Self::InvalidStoredData { field, source }
+    }
+}
+
+impl Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Open { path, source } => {
+                write!(
+                    f,
+                    "failed to open SQLite store at {}: {source}",
+                    path.display()
+                )
+            }
+            Self::Configure { setting, source } => {
+                write!(f, "failed to configure SQLite setting {setting}: {source}")
+            }
+            Self::JournalMode { actual } => {
+                write!(f, "SQLite store requires journal mode WAL, got {actual:?}")
+            }
+            Self::Migration(error) => write!(f, "failed to migrate SQLite schema: {error}"),
+            Self::UnsupportedSchemaVersion { version } => {
+                write!(f, "unsupported SQLite schema version {version}")
+            }
+            Self::Insert(error) => write!(f, "failed to insert message into SQLite: {error}"),
+            Self::Read(error) => write!(f, "failed to read message from SQLite: {error}"),
+            Self::SystemTime(error) => {
+                write!(f, "system clock is before the Unix epoch: {error}")
+            }
+            Self::Message(error) => write!(f, "invalid message data: {error}"),
+            Self::EncodeHeaders(error) => write!(f, "failed to encode message headers: {error}"),
+            Self::TimestampOutOfRange => {
+                write!(
+                    f,
+                    "message timestamp is outside the supported Unix millisecond range"
+                )
+            }
+            Self::InvalidStoredData { field, .. } => {
+                write!(f, "invalid stored message data: {field}")
+            }
+            Self::ThreadStart(error) => write!(f, "failed to start message store thread: {error}"),
+            Self::WorkerStopped => write!(f, "message store worker stopped"),
+            Self::WorkerPanicked => write!(f, "message store thread panicked"),
+            Self::Join(error) => write!(f, "failed to await message store thread join: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Open { source, .. } | Self::Configure { source, .. } => Some(source),
+            Self::Migration(error) | Self::Insert(error) | Self::Read(error) => Some(error),
+            Self::SystemTime(error) => Some(error),
+            Self::Message(error) => Some(error),
+            Self::EncodeHeaders(error) => Some(error),
+            Self::InvalidStoredData {
+                source: Some(error),
+                ..
+            } => Some(error),
+            Self::ThreadStart(error) => Some(error),
+            Self::Join(error) => Some(error),
+            Self::JournalMode { .. }
+            | Self::UnsupportedSchemaVersion { .. }
+            | Self::InvalidStoredData { source: None, .. }
+            | Self::TimestampOutOfRange
+            | Self::WorkerStopped
+            | Self::WorkerPanicked => None,
+        }
+    }
+}
+
+struct RawStoredMessage {
+    id: i64,
+    target_kind: String,
+    target_name: String,
+    subject: String,
+    content_type: String,
+    payload: Vec<u8>,
+    headers_json: String,
+    correlation_id: Option<String>,
+    deduplication_key: Option<String>,
+    accepted_at_unix_ms: i64,
+}
+
+impl RawStoredMessage {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get("id")?,
+            target_kind: row.get("target_kind")?,
+            target_name: row.get("target_name")?,
+            subject: row.get("subject")?,
+            content_type: row.get("content_type")?,
+            payload: row.get("payload")?,
+            headers_json: row.get("headers_json")?,
+            correlation_id: row.get("correlation_id")?,
+            deduplication_key: row.get("deduplication_key")?,
+            accepted_at_unix_ms: row.get("accepted_at_unix_ms")?,
+        })
+    }
+}
+
+impl TryFrom<RawStoredMessage> for StoredMessage {
+    type Error = StoreError;
+
+    fn try_from(raw: RawStoredMessage) -> Result<Self, Self::Error> {
+        let raw_id = u64::try_from(raw.id).map_err(|_| {
+            StoreError::invalid_stored_data("id", Some(MessageError::InvalidMessageId))
+        })?;
+        let id = MessageId::try_from(raw_id)
+            .map_err(|error| StoreError::invalid_stored_data("id", Some(error)))?;
+        let accepted_at = unix_ms_to_system_time(raw.accepted_at_unix_ms)
+            .map_err(|_| StoreError::invalid_stored_data("accepted_at_unix_ms", None))?;
+
+        let target_name = raw
+            .target_name
+            .parse()
+            .map_err(|error| StoreError::invalid_stored_data("target_name", Some(error)))?;
+        let target = match raw.target_kind.as_str() {
+            "queue" => PublishTarget::Queue(target_name),
+            "topic" => PublishTarget::Topic(target_name),
+            _ => return Err(StoreError::invalid_stored_data("target_kind", None)),
+        };
+        let subject = raw
+            .subject
+            .parse()
+            .map_err(|error| StoreError::invalid_stored_data("subject", Some(error)))?;
+        let content_type = raw
+            .content_type
+            .parse()
+            .map_err(|_| StoreError::invalid_stored_data("content_type", None))?;
+
+        let entries: Vec<(String, String)> = serde_json::from_str(&raw.headers_json)
+            .map_err(|_| StoreError::invalid_stored_data("headers_json", None))?;
+        let headers = MessageHeaders::try_from_entries(entries)
+            .map_err(|error| StoreError::invalid_stored_data("headers_json", Some(error)))?;
+        let metadata = MessageMetadata::try_new(headers, raw.correlation_id, raw.deduplication_key)
+            .map_err(|error| StoreError::invalid_stored_data("metadata", Some(error)))?;
+        let message =
+            NewMessage::try_new(target, subject, content_type, raw.payload.into(), metadata)
+                .map_err(|error| StoreError::invalid_stored_data("payload", Some(error)))?;
+
+        Ok(Self::new(id, accepted_at, message))
+    }
+}
+
+fn system_time_to_unix_ms(time: SystemTime) -> Result<i64, StoreError> {
+    let duration = time
+        .duration_since(UNIX_EPOCH)
+        .map_err(StoreError::SystemTime)?;
+    i64::try_from(duration.as_millis()).map_err(|_| StoreError::TimestampOutOfRange)
+}
+
+fn unix_ms_to_system_time(millis: i64) -> Result<SystemTime, StoreError> {
+    let millis = u64::try_from(millis).map_err(|_| StoreError::TimestampOutOfRange)?;
+    UNIX_EPOCH
+        .checked_add(Duration::from_millis(millis))
+        .ok_or(StoreError::TimestampOutOfRange)
+}
+
+pub(crate) struct SqliteMessageStore {
+    connection: Connection,
+}
+
+impl SqliteMessageStore {
+    pub(crate) fn open(path: &Path) -> Result<Self, StoreError> {
+        let mut connection = Connection::open(path).map_err(|source| StoreError::Open {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(|source| StoreError::Configure {
+                setting: "busy_timeout",
+                source,
+            })?;
+
+        let mode: String = connection
+            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+            .map_err(|source| StoreError::Configure {
+                setting: "journal_mode",
+                source,
+            })?;
+
+        if mode.ne("wal") {
+            return Err(StoreError::JournalMode { actual: mode });
+        }
+
+        connection
+            .pragma_update(None, "synchronous", "FULL")
+            .map_err(|source| StoreError::Configure {
+                setting: "synchronous",
+                source,
+            })?;
+
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .map_err(|source| StoreError::Configure {
+                setting: "foreign_keys",
+                source,
+            })?;
+
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(StoreError::Migration)?;
+
+        let user_version: i64 = tx
+            .pragma_query_one(None, "user_version")
+            .map_err(StoreError::Migration)?;
+
+        match user_version {
+            0 => {
+                tx.execute_batch(INITIAL_SCHEMA)
+                    .map_err(StoreError::Migration)?;
+                tx.pragma_update(None, "user_version", 1)
+                    .map_err(StoreError::Migration)?;
+            }
+            1 => {}
+            version => return Err(StoreError::UnsupportedSchemaVersion { version }),
+        }
+
+        tx.commit().map_err(StoreError::Migration)?;
+
+        Ok(Self { connection })
+    }
+
+    pub(crate) fn insert_message(
+        &mut self,
+        namespace: &EntityName,
+        message: NewMessage,
+    ) -> Result<StoredMessage, StoreError> {
+        let accepted_at_millis = system_time_to_unix_ms(SystemTime::now())?;
+        let accepted_at = unix_ms_to_system_time(accepted_at_millis)?;
+        let payload: &[u8] = message.payload().as_ref();
+        let metadata = message.metadata();
+        let header_entries: Vec<_> = metadata.headers().values().iter().collect();
+        let headers_json =
+            serde_json::to_string(&header_entries).map_err(StoreError::EncodeHeaders)?;
+
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(StoreError::Insert)?;
+
+        tx.execute(
+            INSERT_MESSAGE,
+            rusqlite::params![
+                namespace.as_str(),
+                message.target().kind(),
+                message.target().entity_name(),
+                message.subject().as_str(),
+                message.content_type().to_string(),
+                payload,
+                headers_json,
+                metadata.correlation_id().as_deref(),
+                metadata.deduplication_key().as_deref(),
+                accepted_at_millis,
+            ],
+        )
+        .map_err(StoreError::Insert)?;
+
+        let raw_id = u64::try_from(tx.last_insert_rowid())
+            .map_err(|_| StoreError::Message(MessageError::InvalidMessageId))?;
+        let message_id = MessageId::try_from(raw_id).map_err(StoreError::Message)?;
+
+        tx.commit().map_err(StoreError::Insert)?;
+
+        Ok(StoredMessage::new(message_id, accepted_at, message))
+    }
+
+    pub(crate) fn get_message(
+        &self,
+        namespace: &EntityName,
+        id: MessageId,
+    ) -> Result<Option<StoredMessage>, StoreError> {
+        let sql_id = i64::try_from(id.as_u64())
+            .map_err(|_| StoreError::Message(MessageError::InvalidMessageId))?;
+
+        let raw = self
+            .connection
+            .query_row(
+                GET_MESSAGE,
+                rusqlite::params![namespace.as_str(), sql_id],
+                RawStoredMessage::from_row,
+            )
+            .optional()
+            .map_err(StoreError::Read)?;
+
+        raw.map(StoredMessage::try_from).transpose()
+    }
+}

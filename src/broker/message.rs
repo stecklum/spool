@@ -156,6 +156,28 @@ pub(crate) enum PublishTarget {
     Topic(EntityName),
 }
 
+impl PublishTarget {
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Queue(_) => "queue",
+            Self::Topic(_) => "topic",
+        }
+    }
+
+    pub(crate) fn entity_name(&self) -> &str {
+        match self {
+            PublishTarget::Queue(entity_name) => entity_name.as_str(),
+            PublishTarget::Topic(entity_name) => entity_name.as_str(),
+        }
+    }
+}
+
+impl Display for PublishTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.kind())
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct MessageHeaders {
     values: BTreeMap<String, String>,
@@ -169,7 +191,7 @@ impl MessageHeaders {
 
         let header_size: usize = entries
             .iter()
-            .map(|(key, value)| key.bytes().len() + value.bytes().len())
+            .map(|(key, value)| key.len() + value.len())
             .sum();
 
         if header_size > MAX_HEADER_BYTES {

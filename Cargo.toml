@@ -33,6 +33,7 @@ opentelemetry-appender-tracing = "0.33"
 toml = "0.9"
 mime = "0.3"
 bytes = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
