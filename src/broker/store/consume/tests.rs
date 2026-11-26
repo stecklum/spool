@@ -14,7 +14,8 @@ use super::super::{
     actor::start_message_store,
     message_id_to_sql,
     tests::{
-        INITIAL_SCHEMA, PUBLISHING_SCHEMA, RESOURCE_SCHEMA, message, message_with_key, subscription,
+        CONSUMPTION_SCHEMA, INITIAL_SCHEMA, PUBLISHING_SCHEMA, RESOURCE_SCHEMA, message,
+        message_with_key, subscription,
     },
 };
 use super::*;
@@ -26,11 +27,13 @@ struct DeliveryState {
     token: Option<Vec<u8>>,
     expires_at: Option<i64>,
     completed_at: Option<i64>,
+    available_at: i64,
 }
 
 fn delivery_state(connection: &Connection, id: DeliveryId) -> Option<DeliveryState> {
     connection.query_row(
-        "SELECT state, attempt_count, lease_token, lease_expires_at_unix_ms, completed_at_unix_ms
+        "SELECT state, attempt_count, lease_token, lease_expires_at_unix_ms, completed_at_unix_ms,
+                available_at_unix_ms
          FROM deliveries WHERE id = ?1",
         [i64::try_from(id.as_u64()).unwrap()],
         |row| Ok(DeliveryState {
@@ -39,23 +42,25 @@ fn delivery_state(connection: &Connection, id: DeliveryId) -> Option<DeliverySta
             token: row.get(2)?,
             expires_at: row.get(3)?,
             completed_at: row.get(4)?,
+            available_at: row.get(5)?,
         }),
     ).optional().unwrap()
 }
 
-fn assert_available(connection: &Connection, id: DeliveryId) {
+fn assert_available(connection: &Connection, id: DeliveryId, expected_attempt_count: i64) -> i64 {
     let state = delivery_state(connection, id).unwrap();
     assert_eq!(state.state, "available");
-    assert_eq!(state.attempt_count, 0);
+    assert_eq!(state.attempt_count, expected_attempt_count);
     assert!(state.token.is_none());
     assert_eq!(state.expires_at, None);
     assert_eq!(state.completed_at, None);
+    state.available_at
 }
 
-fn assert_completed(connection: &Connection, id: DeliveryId) -> i64 {
+fn assert_completed(connection: &Connection, id: DeliveryId, expected_attempt_count: i64) -> i64 {
     let state = delivery_state(connection, id).unwrap();
     assert_eq!(state.state, "completed");
-    assert_eq!(state.attempt_count, 1);
+    assert_eq!(state.attempt_count, expected_attempt_count);
     assert!(state.token.is_none());
     assert_eq!(state.expires_at, None);
     let completed_at = state.completed_at.unwrap();
@@ -100,7 +105,7 @@ fn publish_queue_at(
 }
 
 #[test]
-fn store_migrates_v3_to_v4_preserving_available_deliveries() {
+fn store_migrates_v3_to_v5_preserving_available_deliveries() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -172,7 +177,7 @@ fn store_migrates_v3_to_v4_preserving_available_deliveries() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     let deduplicated_id: i64 = store
         .connection
         .query_row(
@@ -188,7 +193,7 @@ fn store_migrates_v3_to_v4_preserving_available_deliveries() {
         .unwrap();
     assert_eq!(deduplicated_id, message_id);
     let id = delivery_id_from_sql(delivery_id).unwrap();
-    assert_available(&store.connection, id);
+    assert_available(&store.connection, id, 0);
     let invalid_update = store.connection.execute(
         "UPDATE deliveries SET state = 'leased' WHERE id = ?1",
         [delivery_id],
@@ -270,8 +275,8 @@ fn receive_reserves_next_available_queue_delivery() {
             .unwrap()
             .is_none()
     );
-    assert_available(&store.connection, future_id);
-    assert_available(&store.connection, foreign_id);
+    assert_available(&store.connection, future_id, 0);
+    assert_available(&store.connection, foreign_id, 0);
     assert!(matches!(
         store.receive_with_clock(&"unknown".parse().unwrap(), &delivery_target, || time(
             100_000
@@ -321,7 +326,7 @@ fn subscription_consumers_settle_deliveries_independently() {
     store
         .complete(&namespace, audit.id(), audit.lease().token())
         .unwrap();
-    assert_completed(&store.connection, audit.id());
+    assert_completed(&store.connection, audit.id(), 1);
     assert!(delivery_state(&store.connection, notifications.id()) == Some(notification_state));
     assert!(store.receive(&namespace, &audit_target).unwrap().is_none());
     assert_eq!(receipt.delivery_count(), 2);
@@ -399,7 +404,7 @@ fn complete_requires_current_unexpired_lease() {
     store
         .complete_with_clock(&namespace, first_id, token, || time(129_999))
         .unwrap();
-    assert_eq!(assert_completed(&store.connection, first_id), 129_999);
+    assert_eq!(assert_completed(&store.connection, first_id, 1), 129_999);
     let completed = delivery_state(&store.connection, first_id);
     assert!(matches!(
         store.complete_with_clock(&namespace, first_id, token, || time(129_999)),
@@ -435,7 +440,7 @@ fn receive_rolls_back_when_message_reconstruction_fails() {
             ..
         })
     ));
-    assert_available(&store.connection, id);
+    assert_available(&store.connection, id, 0);
 
     store
         .connection
@@ -513,7 +518,589 @@ fn message_store_actor_prevents_duplicate_delivery_reservations() {
         .query_row("SELECT COUNT(*) FROM deliveries", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 1);
-    assert_completed(&store.connection, id);
+    assert_completed(&store.connection, id, 1);
     let stored = store.get_message(&namespace, message_id).unwrap().unwrap();
     assert!(stored.message() == &original);
+}
+
+fn create_queue(
+    store: &mut SqliteMessageStore,
+    namespace: &EntityName,
+    name: &str,
+) -> (PublishTarget, DeliveryTarget) {
+    let name: EntityName = name.parse().unwrap();
+    let target = PublishTarget::Queue(name.clone());
+    store
+        .create_entity(&EntityKey::new(namespace.clone(), target.clone()))
+        .unwrap();
+    (target, DeliveryTarget::Queue(name))
+}
+
+#[test]
+fn store_migrates_v4_to_v5_preserving_delivery_states() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.db");
+    let namespace: EntityName = "veyra".parse().unwrap();
+    let queue: EntityName = "exports".parse().unwrap();
+    let now = system_time_to_unix_ms(SystemTime::now()).unwrap();
+    let available_at = now - 60_000;
+    let mut connection = Connection::open(&path).unwrap();
+    connection
+        .pragma_update(None, "foreign_keys", "ON")
+        .unwrap();
+    let tx = connection.transaction().unwrap();
+    for schema in [
+        INITIAL_SCHEMA,
+        RESOURCE_SCHEMA,
+        PUBLISHING_SCHEMA,
+        CONSUMPTION_SCHEMA,
+    ] {
+        tx.execute_batch(schema).unwrap();
+    }
+    tx.execute(
+        "INSERT INTO queues (namespace, name) VALUES (?1, ?2)",
+        [namespace.as_str(), queue.as_str()],
+    )
+    .unwrap();
+
+    let mut fixtures = Vec::new();
+    for (payload, state, attempt_count, expires_at, completed_at) in [
+        (&b"available"[..], "available", 0, None, None),
+        (&b"active"[..], "leased", 1, Some(now + 30_000), None),
+        (&b"expired"[..], "leased", 2, Some(now - 1), None),
+        (&b"completed"[..], "completed", 1, None, Some(now - 1)),
+    ] {
+        let expected = message(
+            PublishTarget::Queue(queue.clone()),
+            Bytes::from_static(payload),
+        );
+        tx.execute(
+            INSERT_MESSAGE,
+            params![
+                namespace.as_str(),
+                "queue",
+                queue.as_str(),
+                "work.check_requested",
+                "application/octet-stream",
+                expected.payload().as_ref(),
+                r#"[["source","veyra-api"]]"#,
+                "request-42",
+                "work-check-123",
+                available_at,
+            ],
+        )
+        .unwrap();
+        let message_id = tx.last_insert_rowid();
+        let token = expires_at.map(|_| LeaseToken::generate());
+        tx.execute(
+            "INSERT INTO deliveries (namespace, message_id, target_kind, target_name, state,
+                    attempt_count, available_at_unix_ms, lease_token, lease_expires_at_unix_ms, completed_at_unix_ms)
+             VALUES (?1, ?2, 'queue', ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![namespace.as_str(), message_id, queue.as_str(), state, attempt_count, available_at,
+                token.as_ref().map(|token| token.as_bytes().as_slice()), expires_at, completed_at],
+        ).unwrap();
+        let id = delivery_id_from_sql(tx.last_insert_rowid()).unwrap();
+        fixtures.push((
+            id,
+            message_id_from_sql(message_id).unwrap(),
+            expected,
+            delivery_state(&tx, id).unwrap(),
+        ));
+    }
+    tx.pragma_update(None, "user_version", 4).unwrap();
+    tx.commit().unwrap();
+    drop(connection);
+
+    let store = SqliteMessageStore::open(&path).unwrap();
+    let version: i64 = store
+        .connection
+        .pragma_query_one(None, "user_version")
+        .unwrap();
+    assert_eq!(version, 5);
+    for name in [
+        "deliveries_expired_queue",
+        "deliveries_expired_subscription",
+    ] {
+        let exists: bool = store
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1)",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(exists, "missing index {name}");
+    }
+    for (id, message_id, expected, previous) in fixtures {
+        assert!(delivery_state(&store.connection, id) == Some(previous));
+        let stored = store.get_message(&namespace, message_id).unwrap().unwrap();
+        assert!(stored.message() == &expected);
+        assert_eq!(
+            system_time_to_unix_ms(stored.accepted_at()).unwrap(),
+            available_at
+        );
+    }
+}
+
+#[test]
+fn renew_extends_only_the_current_unexpired_lease() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.db");
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    let namespace: EntityName = "veyra".parse().unwrap();
+    let foreign: EntityName = "quantabudget".parse().unwrap();
+    let (target, delivery_target) = create_queue(&mut store, &namespace, "exports");
+    let (id, _, _) = publish_queue_at(&mut store, &namespace, &target, b"work", 90_000);
+    let (available_id, _, _) =
+        publish_queue_at(&mut store, &namespace, &target, b"available", 90_000);
+    let delivery = store
+        .receive_with_clock(&namespace, &delivery_target, || time(100_000))
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivery.id(), id);
+    assert_eq!(delivery.lease().expires_at(), time(130_000));
+    let token = delivery.lease().token();
+    let mut expected = delivery_state(&store.connection, id).unwrap();
+    assert_eq!(expected.attempt_count, 1);
+    expected.expires_at = Some(150_000);
+
+    for now in [120_000, 120_000, 110_000] {
+        let renewed = store
+            .renew_with_clock(&namespace, id, token, || time(now))
+            .unwrap();
+        assert_eq!(renewed.expires_at(), time(150_000));
+        assert_eq!(renewed.token(), token);
+        assert!(delivery_state(&store.connection, id).as_ref() == Some(&expected));
+    }
+
+    for (ns, id, token, now) in [
+        (&namespace, id, LeaseToken::generate(), 120_001),
+        (&foreign, id, token, 120_001),
+        (
+            &namespace,
+            DeliveryId::try_from(i64::MAX as u64).unwrap(),
+            token,
+            120_001,
+        ),
+        (&namespace, available_id, token, 120_001),
+        (&namespace, id, token, 150_000),
+        (&namespace, id, token, 150_001),
+    ] {
+        let previous = delivery_state(&store.connection, id);
+        assert!(matches!(
+            store.renew_with_clock(ns, id, token, || time(now)),
+            Err(StoreError::LeaseLost)
+        ));
+        assert!(delivery_state(&store.connection, id) == previous);
+    }
+    drop(store);
+
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    assert!(delivery_state(&store.connection, id) == Some(expected));
+    store
+        .complete_with_clock(&namespace, id, token, || time(140_000))
+        .unwrap();
+    assert_eq!(assert_completed(&store.connection, id, 1), 140_000);
+}
+
+#[test]
+fn abandon_releases_delivery_and_fences_previous_lease() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
+    let namespace: EntityName = "veyra".parse().unwrap();
+    let foreign: EntityName = "quantabudget".parse().unwrap();
+    let (target, delivery_target) = create_queue(&mut store, &namespace, "exports");
+    let (id, message_id, _) = publish_queue_at(&mut store, &namespace, &target, b"work", 90_000);
+    let first = store
+        .receive_with_clock(&namespace, &delivery_target, || time(100_000))
+        .unwrap()
+        .unwrap();
+    let old_token = first.lease().token();
+
+    store
+        .abandon_with_clock(&namespace, id, old_token, || time(110_000))
+        .unwrap();
+    assert_eq!(assert_available(&store.connection, id, 1), 110_000);
+
+    let second = store
+        .receive_with_clock(&namespace, &delivery_target, || time(110_000))
+        .unwrap()
+        .unwrap();
+    let token = second.lease().token();
+    assert_eq!(second.id(), id);
+    assert_eq!(second.message().id(), message_id);
+    assert_eq!(second.attempt_count().get(), 2);
+    assert_ne!(old_token, token);
+    let current = delivery_state(&store.connection, id);
+    let now = || time(110_001);
+    assert!(matches!(
+        store.complete_with_clock(&namespace, id, old_token, now),
+        Err(StoreError::LeaseLost)
+    ));
+    assert!(matches!(
+        store.renew_with_clock(&namespace, id, old_token, now),
+        Err(StoreError::LeaseLost)
+    ));
+    assert!(matches!(
+        store.abandon_with_clock(&namespace, id, old_token, now),
+        Err(StoreError::LeaseLost)
+    ));
+    assert!(delivery_state(&store.connection, id) == current);
+    store
+        .complete_with_clock(&namespace, id, token, now)
+        .unwrap();
+    assert_eq!(assert_completed(&store.connection, id, 2), 110_001);
+
+    for (attempt_namespace, attempt_time) in [(&foreign, 200_001), (&namespace, 230_000)] {
+        let (id, _, _) = publish_queue_at(&mut store, &namespace, &target, b"other", 190_000);
+        let delivery = store
+            .receive_with_clock(&namespace, &delivery_target, || time(200_000))
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivery.id(), id);
+        let previous = delivery_state(&store.connection, id);
+        assert!(matches!(
+            store.abandon_with_clock(attempt_namespace, id, delivery.lease().token(), || time(
+                attempt_time
+            )),
+            Err(StoreError::LeaseLost)
+        ));
+        assert!(delivery_state(&store.connection, id) == previous);
+    }
+}
+
+fn receive_at(
+    store: &mut SqliteMessageStore,
+    namespace: &EntityName,
+    target: &DeliveryTarget,
+    now: u64,
+) -> LeasedDelivery {
+    store
+        .receive_with_clock(namespace, target, || time(now))
+        .unwrap()
+        .expect("expected a delivery")
+}
+
+#[test]
+fn receive_recovers_expired_leases_in_target_scope() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
+    let namespace: EntityName = "veyra".parse().unwrap();
+    let foreign: EntityName = "quantabudget".parse().unwrap();
+    let (target, delivery_target) = create_queue(&mut store, &namespace, "exports");
+    let (other_target, other_delivery_target) = create_queue(&mut store, &namespace, "other");
+    let (foreign_target, foreign_delivery_target) = create_queue(&mut store, &foreign, "exports");
+
+    let (id, message_id, _) =
+        publish_queue_at(&mut store, &namespace, &target, b"original", 90_000);
+    let first = receive_at(&mut store, &namespace, &delivery_target, 100_000);
+    assert_eq!(first.id(), id);
+    assert_eq!(first.attempt_count().get(), 1);
+    assert_eq!(first.lease().expires_at(), time(130_000));
+    let original = delivery_state(&store.connection, id);
+
+    publish_queue_at(&mut store, &namespace, &other_target, b"other", 90_000);
+    let other = receive_at(&mut store, &namespace, &other_delivery_target, 100_000);
+    publish_queue_at(&mut store, &foreign, &foreign_target, b"foreign", 90_000);
+    let foreign_lease = receive_at(&mut store, &foreign, &foreign_delivery_target, 100_000);
+    publish_queue_at(&mut store, &namespace, &target, b"still valid", 90_000);
+    let active = receive_at(&mut store, &namespace, &delivery_target, 120_000);
+    assert_eq!(active.lease().expires_at(), time(150_000));
+    let isolated_ids = [other.id(), foreign_lease.id(), active.id()];
+    let previous = isolated_ids.map(|id| delivery_state(&store.connection, id).unwrap());
+
+    assert!(
+        store
+            .receive_with_clock(&namespace, &delivery_target, || time(129_999))
+            .unwrap()
+            .is_none()
+    );
+    assert!(delivery_state(&store.connection, id) == original);
+    let second = receive_at(&mut store, &namespace, &delivery_target, 130_000);
+    assert_eq!(second.id(), id);
+    assert_eq!(second.message().id(), message_id);
+    assert_ne!(first.lease().token(), second.lease().token());
+    assert_eq!(second.attempt_count().get(), 2);
+    assert_eq!(second.lease().expires_at(), time(160_000));
+    let recovered = delivery_state(&store.connection, id).unwrap();
+    assert_eq!(recovered.state, "leased");
+    assert_eq!(recovered.available_at, 130_000);
+    assert!(isolated_ids.map(|id| delivery_state(&store.connection, id).unwrap()) == previous);
+
+    let (ordered_target, ordered_delivery_target) = create_queue(&mut store, &namespace, "ordered");
+    let (expired_id, _, _) = publish_queue_at(
+        &mut store,
+        &namespace,
+        &ordered_target,
+        b"expires at 130000",
+        90_000,
+    );
+    assert_eq!(
+        receive_at(&mut store, &namespace, &ordered_delivery_target, 100_000).id(),
+        expired_id
+    );
+    let (earlier_id, _, _) =
+        publish_queue_at(&mut store, &namespace, &ordered_target, b"earlier", 125_000);
+    let (later_id, _, _) =
+        publish_queue_at(&mut store, &namespace, &ordered_target, b"later", 135_000);
+    assert_eq!(
+        receive_at(&mut store, &namespace, &ordered_delivery_target, 140_000).id(),
+        earlier_id
+    );
+    assert_eq!(assert_available(&store.connection, expired_id, 1), 130_000);
+    assert_eq!(
+        receive_at(&mut store, &namespace, &ordered_delivery_target, 140_000).id(),
+        expired_id
+    );
+    assert_eq!(
+        receive_at(&mut store, &namespace, &ordered_delivery_target, 140_000).id(),
+        later_id
+    );
+
+    let topic: EntityName = "work".parse().unwrap();
+    let target = PublishTarget::Topic(topic.clone());
+    store
+        .create_entity(&EntityKey::new(namespace.clone(), target.clone()))
+        .unwrap();
+    for name in ["audit", "notifications"] {
+        store
+            .create_subscription(&subscription("veyra", "work", name, &["work.*"]))
+            .unwrap();
+    }
+    let receipt = created(
+        store
+            .publish(&namespace, message(target, Bytes::from_static(b"topic")))
+            .unwrap(),
+    );
+    store
+        .connection
+        .execute(
+            "UPDATE deliveries SET available_at_unix_ms = 90000 WHERE message_id = ?1",
+            [message_id_to_sql(receipt.message_id()).unwrap()],
+        )
+        .unwrap();
+    let audit_target = DeliveryTarget::Subscription {
+        topic: topic.clone(),
+        subscription: "audit".parse().unwrap(),
+    };
+    let notifications_target = DeliveryTarget::Subscription {
+        topic,
+        subscription: "notifications".parse().unwrap(),
+    };
+    let audit = receive_at(&mut store, &namespace, &audit_target, 100_000);
+    let notifications = receive_at(&mut store, &namespace, &notifications_target, 100_000);
+    let notifications_state = delivery_state(&store.connection, notifications.id());
+    let renewed = receive_at(&mut store, &namespace, &audit_target, 130_000);
+    assert_eq!(renewed.id(), audit.id());
+    assert_eq!(renewed.message().id(), receipt.message_id());
+    assert_eq!(renewed.attempt_count().get(), 2);
+    assert_ne!(renewed.lease().token(), audit.lease().token());
+    assert_eq!(renewed.lease().expires_at(), time(160_000));
+    assert!(delivery_state(&store.connection, notifications.id()) == notifications_state);
+}
+
+#[test]
+fn receive_rolls_back_recovery_when_reservation_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
+    let namespace: EntityName = "veyra".parse().unwrap();
+    let (target, delivery_target) = create_queue(&mut store, &namespace, "exports");
+    let (id, message_id, original) =
+        publish_queue_at(&mut store, &namespace, &target, b"work", 90_000);
+    let first = receive_at(&mut store, &namespace, &delivery_target, 100_000);
+    assert_eq!(first.id(), id);
+    let previous = delivery_state(&store.connection, id).unwrap();
+    assert_eq!(previous.state, "leased");
+    assert_eq!(previous.attempt_count, 1);
+    assert_eq!(previous.expires_at, Some(130_000));
+    let sql_id = message_id_to_sql(message_id).unwrap();
+    let update_subject = "UPDATE messages SET subject = ?1 WHERE id = ?2";
+
+    store
+        .connection
+        .execute(update_subject, params!["work..invalid", sql_id])
+        .unwrap();
+    assert!(matches!(
+        store.receive_with_clock(&namespace, &delivery_target, || time(130_000)),
+        Err(StoreError::InvalidStoredData {
+            field: "subject",
+            ..
+        })
+    ));
+    assert!(delivery_state(&store.connection, id) == Some(previous));
+
+    store
+        .connection
+        .execute(update_subject, params![original.subject().as_str(), sql_id])
+        .unwrap();
+    let recovery = receive_at(&mut store, &namespace, &delivery_target, 130_000);
+    assert_eq!(recovery.id(), id);
+    assert_eq!(recovery.message().id(), message_id);
+    assert!(recovery.message().message() == &original);
+    assert_eq!(recovery.attempt_count().get(), 2);
+    assert_ne!(recovery.lease().token(), first.lease().token());
+}
+
+#[test]
+fn concurrent_settlement_preserves_valid_lease_transitions() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.db");
+    let namespace: EntityName = "veyra".parse().unwrap();
+    let deadline = Duration::from_secs(10);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let ((abandon_id, expected, renew_id), shutdown) = runtime.block_on(async {
+        let (handle, worker) = timeout(deadline, start_message_store(path.clone()))
+            .await
+            .expect("storage startup timed out")
+            .unwrap();
+        let outcomes = timeout(deadline, async {
+            let reserve = async |queue: &str| {
+                let name: EntityName = queue.parse().unwrap();
+                let target = PublishTarget::Queue(name.clone());
+                handle
+                    .create_entity(EntityKey::new(namespace.clone(), target.clone()))
+                    .await
+                    .unwrap();
+                handle
+                    .publish(
+                        namespace.clone(),
+                        message_with_key(target, Bytes::from_static(b"work"), None),
+                    )
+                    .await
+                    .unwrap();
+                handle
+                    .receive(namespace.clone(), DeliveryTarget::Queue(name))
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+
+            let first = reserve("abandon-race").await;
+            let abandon_id = first.id();
+            let token = first.lease().token();
+            let abandon_handle = handle.clone();
+            let abandon_namespace = namespace.clone();
+            let abandon = tokio::spawn(async move {
+                abandon_handle
+                    .abandon(abandon_namespace, abandon_id, token)
+                    .await
+            });
+            let complete_handle = handle.clone();
+            let complete_namespace = namespace.clone();
+            let complete = tokio::spawn(async move {
+                complete_handle
+                    .complete(complete_namespace, abandon_id, token)
+                    .await
+            });
+            let (abandon, complete) = tokio::join!(abandon, complete);
+            let expected = match (abandon.unwrap(), complete.unwrap()) {
+                (Ok(()), Err(StoreError::LeaseLost)) => "available",
+                (Err(StoreError::LeaseLost), Ok(())) => "completed",
+                results => panic!("expected exactly one successful settlement, got {results:?}"),
+            };
+
+            let second = reserve("renew-race").await;
+            let renew_id = second.id();
+            let token = second.lease().token();
+            let renew_handle = handle.clone();
+            let renew_namespace = namespace.clone();
+            let renew =
+                tokio::spawn(
+                    async move { renew_handle.renew(renew_namespace, renew_id, token).await },
+                );
+            let complete_handle = handle.clone();
+            let complete_namespace = namespace.clone();
+            let complete = tokio::spawn(async move {
+                complete_handle
+                    .complete(complete_namespace, renew_id, token)
+                    .await
+            });
+            let (renew, complete) = tokio::join!(renew, complete);
+            complete.unwrap().unwrap();
+            match renew.unwrap() {
+                Ok(lease) => {
+                    assert_eq!(lease.token(), token);
+                    assert!(lease.expires_at() >= second.lease().expires_at());
+                }
+                Err(StoreError::LeaseLost) => {}
+                Err(error) => panic!("unexpected renew failure: {error}"),
+            }
+            (abandon_id, expected, renew_id)
+        })
+        .await
+        .expect("settlement commands timed out");
+        drop(handle);
+        (outcomes, timeout(deadline, worker.join()).await)
+    });
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    shutdown.expect("storage shutdown timed out").unwrap();
+
+    let store = SqliteMessageStore::open(&path).unwrap();
+    let first = delivery_state(&store.connection, abandon_id).unwrap();
+    assert_eq!(first.state, expected);
+    assert_eq!(first.attempt_count, 1);
+    assert!(first.token.is_none());
+    assert_eq!(first.expires_at, None);
+    assert_eq!(first.completed_at.is_some(), expected == "completed");
+    assert_completed(&store.connection, renew_id, 1);
+}
+
+#[test]
+fn renew_rolls_back_when_sqlite_update_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
+    let namespace = "veyra".parse().unwrap();
+    let (target, delivery_target) = create_queue(&mut store, &namespace, "exports");
+    let (id, _, _) = publish_queue_at(&mut store, &namespace, &target, b"work", 90_000);
+    let lease = receive_at(&mut store, &namespace, &delivery_target, 100_000).lease();
+    let previous = delivery_state(&store.connection, id).unwrap();
+
+    // FAIL in an AFTER trigger leaves the write for the transaction to roll back.
+    store.connection.execute_batch(
+        "CREATE TEMP TRIGGER fail_renew AFTER UPDATE OF lease_expires_at_unix_ms ON main.deliveries
+         WHEN OLD.state = 'leased' AND NEW.state = 'leased'
+              AND NEW.lease_expires_at_unix_ms > OLD.lease_expires_at_unix_ms
+         BEGIN SELECT RAISE(FAIL, 'simulated renew failure'); END;",
+    ).unwrap();
+    let error = store
+        .renew_with_clock(&namespace, id, lease.token(), || time(120_000))
+        .unwrap_err();
+    assert!(matches!(&error, StoreError::Renew(_)), "{error}");
+    assert!(
+        error.to_string().contains("simulated renew failure"),
+        "{error}"
+    );
+    assert!(delivery_state(&store.connection, id) == Some(previous));
+}
+
+#[test]
+fn abandon_rolls_back_when_sqlite_update_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
+    let namespace = "veyra".parse().unwrap();
+    let (target, delivery_target) = create_queue(&mut store, &namespace, "exports");
+    let (id, _, _) = publish_queue_at(&mut store, &namespace, &target, b"work", 90_000);
+    let lease = receive_at(&mut store, &namespace, &delivery_target, 100_000).lease();
+    let previous = delivery_state(&store.connection, id).unwrap();
+
+    store
+        .connection
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_abandon AFTER UPDATE OF state ON main.deliveries
+         WHEN OLD.state = 'leased' AND NEW.state = 'available'
+         BEGIN SELECT RAISE(FAIL, 'simulated abandon failure'); END;",
+        )
+        .unwrap();
+    let error = store
+        .abandon_with_clock(&namespace, id, lease.token(), || time(120_000))
+        .unwrap_err();
+    assert!(matches!(&error, StoreError::Abandon(_)), "{error}");
+    assert!(
+        error.to_string().contains("simulated abandon failure"),
+        "{error}"
+    );
+    assert!(delivery_state(&store.connection, id) == Some(previous));
 }

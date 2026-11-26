@@ -52,6 +52,8 @@ pub(crate) enum StoreError {
     Publish(Error),
     Receive(Error),
     Complete(Error),
+    Renew(Error),
+    Abandon(Error),
     LeaseLost,
     Resource(ResourceError),
     SystemTime(SystemTimeError),
@@ -110,6 +112,10 @@ impl Display for StoreError {
             Self::Publish(error) => write!(f, "failed to publish message in SQLite: {error}"),
             Self::Receive(error) => write!(f, "failed to reserve delivery in SQLite: {error}"),
             Self::Complete(error) => write!(f, "failed to complete delivery in SQLite: {error}"),
+            Self::Renew(error) => write!(f, "failed to renew delivery lease in SQLite: {error}"),
+            Self::Abandon(error) => {
+                write!(f, "failed to abandon delivery lease in SQLite: {error}")
+            }
             Self::LeaseLost => f.write_str("delivery lease is no longer valid"),
             Self::Resource(error) => write!(f, "invalid broker resource: {error}"),
             Self::SystemTime(error) => {
@@ -139,6 +145,7 @@ impl std::error::Error for StoreError {
             Self::Migration(error) | Self::Insert(error) | Self::Read(error) => Some(error),
             Self::WriteResource(error) | Self::ReadResource(error) => Some(error),
             Self::Publish(error) | Self::Receive(error) | Self::Complete(error) => Some(error),
+            Self::Renew(error) | Self::Abandon(error) => Some(error),
             Self::Resource(error) => Some(error),
             Self::SystemTime(error) => Some(error),
             Self::Message(error) => Some(error),

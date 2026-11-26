@@ -11,6 +11,7 @@ use super::*;
 pub(super) const INITIAL_SCHEMA: &str = include_str!("migrations/001_initial.sql");
 pub(super) const RESOURCE_SCHEMA: &str = include_str!("migrations/002_resources.sql");
 pub(super) const PUBLISHING_SCHEMA: &str = include_str!("migrations/003_publishing.sql");
+pub(super) const CONSUMPTION_SCHEMA: &str = include_str!("migrations/004_consumption.sql");
 
 pub(super) fn message(target: PublishTarget, payload: Bytes) -> NewMessage {
     message_with_key(target, payload, Some("work-check-123"))
@@ -50,7 +51,7 @@ fn store_initializes_wal_and_schema_version() {
         ("synchronous", 2_i64),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
-        ("user_version", 4),
+        ("user_version", 5),
     ] {
         let actual: i64 = connection.pragma_query_one(None, setting).unwrap();
         assert_eq!(actual, expected, "{setting}");
@@ -70,7 +71,7 @@ fn store_initializes_wal_and_schema_version() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     drop(store);
 
     let connection = Connection::open(&path).unwrap();
@@ -134,7 +135,7 @@ fn failed_migration_rolls_back_schema_changes_and_keeps_version() {
 }
 
 #[test]
-fn store_migrates_v1_to_v4_without_losing_messages() {
+fn store_migrates_v1_to_v5_without_losing_messages() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -171,7 +172,7 @@ fn store_migrates_v1_to_v4_without_losing_messages() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     for table in [
         "messages",
         "queues",
@@ -209,7 +210,7 @@ fn store_migrates_v1_to_v4_without_losing_messages() {
 }
 
 #[test]
-fn store_migrates_v2_to_v4_without_losing_existing_data() {
+fn store_migrates_v2_to_v5_without_losing_existing_data() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -259,7 +260,7 @@ fn store_migrates_v2_to_v4_without_losing_existing_data() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     for sql in [
         "SELECT COUNT(*) FROM deliveries",
         "SELECT COUNT(*) FROM publish_deduplication",

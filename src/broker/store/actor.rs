@@ -2,7 +2,7 @@ use std::{path::PathBuf, thread};
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::broker::delivery::{DeliveryId, DeliveryTarget, LeaseToken, LeasedDelivery};
+use crate::broker::delivery::{DeliveryId, DeliveryTarget, Lease, LeaseToken, LeasedDelivery};
 use crate::broker::message::{EntityName, MessageId, NewMessage, StoredMessage};
 use crate::broker::publish::PublishOutcome;
 use crate::broker::resource::{EntityKey, SubscriptionDefinition};
@@ -31,6 +31,18 @@ enum MessageStoreCommand {
         response: oneshot::Sender<Result<Option<LeasedDelivery>, StoreError>>,
     },
     Complete {
+        namespace: EntityName,
+        delivery_id: DeliveryId,
+        token: LeaseToken,
+        response: oneshot::Sender<Result<(), StoreError>>,
+    },
+    Renew {
+        namespace: EntityName,
+        delivery_id: DeliveryId,
+        token: LeaseToken,
+        response: oneshot::Sender<Result<Lease, StoreError>>,
+    },
+    Abandon {
         namespace: EntityName,
         delivery_id: DeliveryId,
         token: LeaseToken,
@@ -86,6 +98,36 @@ impl MessageStoreHandle {
         token: LeaseToken,
     ) -> Result<(), StoreError> {
         self.request(|response| MessageStoreCommand::Complete {
+            namespace,
+            delivery_id,
+            token,
+            response,
+        })
+        .await
+    }
+
+    pub(crate) async fn renew(
+        &self,
+        namespace: EntityName,
+        delivery_id: DeliveryId,
+        token: LeaseToken,
+    ) -> Result<Lease, StoreError> {
+        self.request(|response| MessageStoreCommand::Renew {
+            namespace,
+            delivery_id,
+            token,
+            response,
+        })
+        .await
+    }
+
+    pub(crate) async fn abandon(
+        &self,
+        namespace: EntityName,
+        delivery_id: DeliveryId,
+        token: LeaseToken,
+    ) -> Result<(), StoreError> {
+        self.request(|response| MessageStoreCommand::Abandon {
             namespace,
             delivery_id,
             token,
@@ -264,6 +306,22 @@ fn run_commands(mut store: SqliteMessageStore, mut receiver: mpsc::Receiver<Mess
                 response,
             } => {
                 let _ = response.send(store.complete(&namespace, delivery_id, token));
+            }
+            MessageStoreCommand::Renew {
+                namespace,
+                delivery_id,
+                token,
+                response,
+            } => {
+                let _ = response.send(store.renew(&namespace, delivery_id, token));
+            }
+            MessageStoreCommand::Abandon {
+                namespace,
+                delivery_id,
+                token,
+                response,
+            } => {
+                let _ = response.send(store.abandon(&namespace, delivery_id, token));
             }
             MessageStoreCommand::Get {
                 namespace,
