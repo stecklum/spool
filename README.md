@@ -74,3 +74,19 @@ SEARCH deliveries USING INDEX deliveries_expired_subscription (namespace=? AND t
 Die Indizes begrenzen die Suche auf das Empfangsziel und den Ablaufzeitpunkt. In Kapitel 44 gab das jeweilige Update alle in diesem Bereich abgelaufenen Leases innerhalb der Receive-Transaktion frei.
 
 Seit Kapitel 45 wählt SQLite die abgelaufenen Leases aus. Rust berechnet für jede Delivery den nächsten Retry oder den Dead-Letter-Übergang innerhalb derselben Receive-Transaktion. [Queue-Auswahl](src/broker/store/scripts/select_expired_queue.sql), [Subscription-Auswahl](src/broker/store/scripts/select_expired_subscription.sql)
+
+## Webhook-Adapter lokal ausprobieren
+
+Starte den Beispiel-Empfänger in einem Terminal.
+
+```sh
+cargo run --example delivery_receiver
+```
+
+Starte den Broker-Smoke-Test in einem zweiten Terminal.
+
+```sh
+cargo test webhook_example_receiver_smoke_test -- --ignored --nocapture
+```
+
+Der Test sendet an `http://127.0.0.1:4000/webhook`. `delivery.ok` wird bestätigt. `delivery.slow` überschreitet das HTTP-Zeitbudget von 500 ms und wird vom Broker mit derselben Delivery-ID erneut zugestellt.

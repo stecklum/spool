@@ -49,13 +49,22 @@ pub(crate) struct HttpTransport {
     endpoint: reqwest::Url,
 }
 
+pub(crate) fn delivery_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+}
+
+pub(crate) fn inject_delivery_trace_context(request: &mut reqwest::Request) {
+    let client_context = tracing::Span::current().context();
+    global::get_text_map_propagator(|propagator| {
+        propagator.inject_context(&client_context, &mut HeaderInjector(request.headers_mut()));
+    });
+}
+
 impl HttpTransport {
     pub(crate) fn new(endpoint: reqwest::Url) -> Result<Self, reqwest::Error> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()?;
-
+        let client = delivery_client_builder().build()?;
         Ok(HttpTransport { client, endpoint })
     }
 }
@@ -78,13 +87,7 @@ impl DeliveryTransport for HttpTransport {
                 }
             })?;
 
-            let client_context = tracing::Span::current().context();
-
-            global::get_text_map_propagator(|propagator| {
-                propagator
-                    .inject_context(&client_context, &mut HeaderInjector(request.headers_mut()));
-            });
-
+            inject_delivery_trace_context(&mut request);
             let response = self.client.execute(request).await;
 
             match response {
