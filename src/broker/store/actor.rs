@@ -2,7 +2,9 @@ use std::{path::PathBuf, thread};
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::broker::delivery::{DeliveryId, DeliveryTarget, Lease, LeaseToken, LeasedDelivery};
+use crate::broker::delivery::{
+    DeadLetter, DeliveryId, DeliveryTarget, Lease, LeaseToken, LeasedDelivery,
+};
 use crate::broker::message::{EntityName, MessageId, NewMessage, StoredMessage};
 use crate::broker::publish::PublishOutcome;
 use crate::broker::resource::{EntityKey, SubscriptionDefinition};
@@ -47,6 +49,12 @@ enum MessageStoreCommand {
         delivery_id: DeliveryId,
         token: LeaseToken,
         response: oneshot::Sender<Result<(), StoreError>>,
+    },
+    ListDeadLetters {
+        namespace: EntityName,
+        target: DeliveryTarget,
+        limit: usize,
+        response: oneshot::Sender<Result<Vec<DeadLetter>, StoreError>>,
     },
     Get {
         namespace: EntityName,
@@ -131,6 +139,21 @@ impl MessageStoreHandle {
             namespace,
             delivery_id,
             token,
+            response,
+        })
+        .await
+    }
+
+    pub(crate) async fn list_dead_letters(
+        &self,
+        namespace: EntityName,
+        target: DeliveryTarget,
+        limit: usize,
+    ) -> Result<Vec<DeadLetter>, StoreError> {
+        self.request(|response| MessageStoreCommand::ListDeadLetters {
+            namespace,
+            target,
+            limit,
             response,
         })
         .await
@@ -322,6 +345,14 @@ fn run_commands(mut store: SqliteMessageStore, mut receiver: mpsc::Receiver<Mess
                 response,
             } => {
                 let _ = response.send(store.abandon(&namespace, delivery_id, token));
+            }
+            MessageStoreCommand::ListDeadLetters {
+                namespace,
+                target,
+                limit,
+                response,
+            } => {
+                let _ = response.send(store.list_dead_letters(&namespace, &target, limit));
             }
             MessageStoreCommand::Get {
                 namespace,

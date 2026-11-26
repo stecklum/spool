@@ -12,6 +12,11 @@ pub(super) const INITIAL_SCHEMA: &str = include_str!("migrations/001_initial.sql
 pub(super) const RESOURCE_SCHEMA: &str = include_str!("migrations/002_resources.sql");
 pub(super) const PUBLISHING_SCHEMA: &str = include_str!("migrations/003_publishing.sql");
 pub(super) const CONSUMPTION_SCHEMA: &str = include_str!("migrations/004_consumption.sql");
+pub(super) const LEASE_RECOVERY_SCHEMA: &str = include_str!("migrations/005_lease_recovery.sql");
+pub(super) const INSERT_LEGACY_MESSAGE: &str = "INSERT INTO messages (
+        namespace, target_kind, target_name, subject, content_type, payload,
+        headers_json, correlation_id, deduplication_key, accepted_at_unix_ms
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
 
 pub(super) fn message(target: PublishTarget, payload: Bytes) -> NewMessage {
     message_with_key(target, payload, Some("work-check-123"))
@@ -51,7 +56,7 @@ fn store_initializes_wal_and_schema_version() {
         ("synchronous", 2_i64),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
-        ("user_version", 5),
+        ("user_version", 6),
     ] {
         let actual: i64 = connection.pragma_query_one(None, setting).unwrap();
         assert_eq!(actual, expected, "{setting}");
@@ -71,7 +76,7 @@ fn store_initializes_wal_and_schema_version() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     drop(store);
 
     let connection = Connection::open(&path).unwrap();
@@ -135,7 +140,7 @@ fn failed_migration_rolls_back_schema_changes_and_keeps_version() {
 }
 
 #[test]
-fn store_migrates_v1_to_v5_without_losing_messages() {
+fn store_migrates_v1_to_v6_without_losing_messages() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -147,7 +152,7 @@ fn store_migrates_v1_to_v5_without_losing_messages() {
     let tx = connection.transaction().unwrap();
     tx.execute_batch(INITIAL_SCHEMA).unwrap();
     tx.execute(
-        INSERT_MESSAGE,
+        INSERT_LEGACY_MESSAGE,
         rusqlite::params![
             namespace.as_str(),
             "topic",
@@ -172,7 +177,7 @@ fn store_migrates_v1_to_v5_without_losing_messages() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     for table in [
         "messages",
         "queues",
@@ -210,7 +215,7 @@ fn store_migrates_v1_to_v5_without_losing_messages() {
 }
 
 #[test]
-fn store_migrates_v2_to_v5_without_losing_existing_data() {
+fn store_migrates_v2_to_v6_without_losing_existing_data() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -235,7 +240,7 @@ fn store_migrates_v2_to_v5_without_losing_existing_data() {
     )
     .unwrap();
     tx.execute(
-        INSERT_MESSAGE,
+        INSERT_LEGACY_MESSAGE,
         rusqlite::params![
             namespace.as_str(),
             "topic",
@@ -260,7 +265,7 @@ fn store_migrates_v2_to_v5_without_losing_existing_data() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     for sql in [
         "SELECT COUNT(*) FROM deliveries",
         "SELECT COUNT(*) FROM publish_deduplication",

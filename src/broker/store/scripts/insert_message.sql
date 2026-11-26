@@ -8,9 +8,12 @@ INSERT INTO messages (
     headers_json,
     correlation_id,
     deduplication_key,
-    accepted_at_unix_ms
+    accepted_at_unix_ms,
+    ttl_ms,
+    expires_at_unix_ms
 )
 VALUES (
     ?1, ?2, ?3, ?4, ?5,
-    ?6, ?7, ?8, ?9, ?10
+    ?6, ?7, ?8, ?9, ?10,
+    ?11, ?12
 );

@@ -585,3 +585,84 @@ fn benchmark_transactional_publishing() {
         );
     }
 }
+
+#[test]
+fn publish_preserves_original_ttl_across_deduplication_and_restart() {
+    use crate::broker::message::MessageTtl;
+    use std::time::SystemTime;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.db");
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    let namespace: EntityName = "veyra".parse().unwrap();
+    let target = PublishTarget::Queue("jobs".parse().unwrap());
+    store
+        .create_entity(&EntityKey::new(namespace.clone(), target.clone()))
+        .unwrap();
+    let without_ttl = message(target, b"short-lived", Some("request"));
+    let ttl = MessageTtl::try_from(1_000).unwrap();
+    let original = without_ttl.clone().with_ttl(ttl);
+    let receipt = created(store.publish(&namespace, original.clone()).unwrap());
+    assert_eq!(receipt.delivery_count(), 1);
+    let sql_id = super::super::message_id_to_sql(receipt.message_id()).unwrap();
+    let stored_expiration = |connection: &Connection| -> (i64, i64) {
+        connection
+            .query_row(
+                "SELECT ttl_ms, expires_at_unix_ms FROM messages WHERE id = ?1",
+                [sql_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    let expiry = receipt.accepted_at() + Duration::from_millis(ttl.as_millis());
+    let original_expiration = (1_000, system_time_to_unix_ms(expiry).unwrap());
+    assert_eq!(stored_expiration(&store.connection), original_expiration);
+    drop(store);
+
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    let stored = store
+        .get_message(&namespace, receipt.message_id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.id(), receipt.message_id());
+    assert_eq!(stored.accepted_at(), receipt.accepted_at());
+    assert_eq!(stored.message().ttl(), Some(ttl));
+    assert!(stored.message() == &original);
+    assert_eq!(stored_expiration(&store.connection), original_expiration);
+    assert_eq!(
+        store.publish(&namespace, original.clone()).unwrap(),
+        PublishOutcome::Existing(receipt.clone()),
+    );
+
+    if let Ok(remaining) = expiry.duration_since(SystemTime::now()) {
+        std::thread::sleep(remaining);
+    }
+    assert!(SystemTime::now() >= expiry);
+    assert_eq!(
+        store.publish(&namespace, original.clone()).unwrap(),
+        PublishOutcome::Existing(receipt.clone()),
+    );
+    assert!(matches!(
+        store.publish(
+            &namespace,
+            without_ttl
+                .clone()
+                .with_ttl(MessageTtl::try_from(2_000).unwrap())
+        ),
+        Err(StoreError::DeduplicationConflict)
+    ));
+    assert!(matches!(
+        store.publish(&namespace, without_ttl),
+        Err(StoreError::DeduplicationConflict)
+    ));
+    assert_eq!(counts(&store.connection), [1, 1, 1]);
+    assert_eq!(stored_expiration(&store.connection), original_expiration);
+
+    let low_level = store.insert_message(&namespace, original.clone()).unwrap();
+    let fetched = store
+        .get_message(&namespace, low_level.id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.accepted_at(), low_level.accepted_at());
+    assert!(fetched.message() == &original);
+}

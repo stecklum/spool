@@ -26,6 +26,7 @@ pub(crate) enum MessageError {
     HeadersTooLarge,
     InvalidCorrelationId,
     InvalidDeduplicationKey,
+    InvalidTtl,
 }
 
 impl Display for MessageError {
@@ -48,6 +49,9 @@ impl Display for MessageError {
             MessageError::HeadersTooLarge => write!(f, "headers too large"),
             MessageError::InvalidCorrelationId => write!(f, "invalid correlation id"),
             MessageError::InvalidDeduplicationKey => write!(f, "invalid deduplication key"),
+            MessageError::InvalidTtl => {
+                write!(f, "message TTL must be between 1 second and 7 days")
+            }
         }
     }
 }
@@ -287,6 +291,30 @@ impl MessageMetadata {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct MessageTtl(u64);
+
+impl MessageTtl {
+    const MIN_MS: u64 = 1_000;
+    const MAX_MS: u64 = 604_800_000;
+
+    pub(crate) fn as_millis(self) -> u64 {
+        self.0
+    }
+}
+
+impl TryFrom<u64> for MessageTtl {
+    type Error = MessageError;
+
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        if (Self::MIN_MS..=Self::MAX_MS).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Err(MessageError::InvalidTtl)
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct NewMessage {
     target: PublishTarget,
@@ -294,6 +322,7 @@ pub(crate) struct NewMessage {
     content_type: mime::Mime,
     payload: bytes::Bytes,
     metadata: MessageMetadata,
+    ttl: Option<MessageTtl>,
 }
 
 impl NewMessage {
@@ -317,7 +346,17 @@ impl NewMessage {
             content_type,
             payload,
             metadata,
+            ttl: None,
         })
+    }
+
+    pub(crate) fn with_ttl(mut self, ttl: MessageTtl) -> Self {
+        self.ttl = Some(ttl);
+        self
+    }
+
+    pub(crate) fn ttl(&self) -> Option<MessageTtl> {
+        self.ttl
     }
 
     pub(crate) fn target(&self) -> &PublishTarget {

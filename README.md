@@ -41,13 +41,13 @@ Messung am 25. November 2026 auf einem MacBook Pro (Mac16,7, Apple M4 Pro, 24 GB
 
 `EXPLAIN QUERY PLAN` lief mit der gebündelten SQLite-Version 3.54.1 auf einer In-Memory-Datenbank mit den Migrationen 001 bis 004. Die Testdatenbank enthielt 4.000 Deliveries, davon 500 im Zustand `available`. Vor der Analyse der Abfragepläne lief `ANALYZE`.
 
-Für die Queue `veyra / exports` und den Entscheidungszeitpunkt `100000` nutzte SQLite den partiellen Queue-Index. [Queue-Abfrage](src/broker/store/scripts/select_available_queue_delivery.sql)
+Für die Queue `veyra / exports` und den Entscheidungszeitpunkt `100000` nutzte SQLite den partiellen Queue-Index.
 
 ```text
 SEARCH deliveries USING INDEX deliveries_receive_queue (namespace=? AND target_name=? AND available_at_unix_ms<?)
 ```
 
-Für die Subscription `veyra / work / audit` zum selben Zeitpunkt nutzte SQLite den partiellen Subscription-Index. [Subscription-Abfrage](src/broker/store/scripts/select_available_subscription_delivery.sql)
+Für die Subscription `veyra / work / audit` zum selben Zeitpunkt nutzte SQLite den partiellen Subscription-Index.
 
 ```text
 SEARCH deliveries USING INDEX deliveries_receive_subscription (namespace=? AND target_name=? AND subscription_name=? AND available_at_unix_ms<?)
@@ -59,16 +59,18 @@ Die beiden Indizes liefern die Reihenfolge für `ORDER BY available_at_unix_ms, 
 
 `EXPLAIN QUERY PLAN` lief mit der gebündelten SQLite-Version 3.54.1 auf einer isolierten In-Memory-Datenbank mit den Migrationen 001 bis 005. Die Testdatenbank enthielt 4.000 Deliveries, davon 500 `available`, 500 `leased` und 3.000 `completed`. Vor der Analyse lief `ANALYZE`.
 
-Für die Queue `veyra / exports` mit dem Zeit-Snapshot `130000` verwendete SQLite den partiellen Queue-Recovery-Index. [Queue-Recovery](src/broker/store/scripts/recover_expired_queue.sql)
+Für die Queue `veyra / exports` mit dem Zeit-Snapshot `130000` verwendete SQLite den partiellen Queue-Recovery-Index.
 
 ```text
 SEARCH deliveries USING INDEX deliveries_expired_queue (namespace=? AND target_name=? AND lease_expires_at_unix_ms<?)
 ```
 
-Für `veyra / work / audit` zum selben Zeitpunkt verwendete SQLite den partiellen Subscription-Recovery-Index. [Subscription-Recovery](src/broker/store/scripts/recover_expired_subscription.sql)
+Für `veyra / work / audit` zum selben Zeitpunkt verwendete SQLite den partiellen Subscription-Recovery-Index.
 
 ```text
 SEARCH deliveries USING INDEX deliveries_expired_subscription (namespace=? AND target_name=? AND subscription_name=? AND lease_expires_at_unix_ms<?)
 ```
 
-Die Indizes begrenzen die Suche auf das Empfangsziel und den Ablaufzeitpunkt. Das jeweilige Update gibt alle in diesem Bereich abgelaufenen Leases innerhalb der Receive-Transaktion frei.
+Die Indizes begrenzen die Suche auf das Empfangsziel und den Ablaufzeitpunkt. In Kapitel 44 gab das jeweilige Update alle in diesem Bereich abgelaufenen Leases innerhalb der Receive-Transaktion frei.
+
+Seit Kapitel 45 wählt SQLite die abgelaufenen Leases aus. Rust berechnet für jede Delivery den nächsten Retry oder den Dead-Letter-Übergang innerhalb derselben Receive-Transaktion. [Queue-Auswahl](src/broker/store/scripts/select_expired_queue.sql), [Subscription-Auswahl](src/broker/store/scripts/select_expired_subscription.sql)

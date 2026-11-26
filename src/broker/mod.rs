@@ -7,4 +7,5 @@ pub mod delivery;
 pub mod message;
 pub mod publish;
 pub mod resource;
+pub(crate) mod retry;
 pub mod store;

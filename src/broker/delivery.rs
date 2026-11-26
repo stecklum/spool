@@ -3,6 +3,7 @@ use std::{fmt, num::NonZeroU64, time::SystemTime};
 use uuid::Uuid;
 
 use crate::broker::message::{EntityName, MessageId, StoredMessage};
+use crate::broker::retry::DeadLetterReason;
 
 #[cfg(test)]
 mod tests;
@@ -113,6 +114,66 @@ pub(crate) struct LeasedDelivery {
     message: StoredMessage,
     lease: Lease,
     attempt_count: NonZeroU64,
+}
+
+pub(crate) struct DeadLetter {
+    id: DeliveryId,
+    namespace: EntityName,
+    target: DeliveryTarget,
+    message: StoredMessage,
+    attempt_count: u64,
+    reason: DeadLetterReason,
+    dead_lettered_at: SystemTime,
+}
+
+impl DeadLetter {
+    pub(super) fn new(
+        id: DeliveryId,
+        namespace: EntityName,
+        target: DeliveryTarget,
+        message: StoredMessage,
+        attempt_count: u64,
+        reason: DeadLetterReason,
+        dead_lettered_at: SystemTime,
+    ) -> Self {
+        Self {
+            id,
+            namespace,
+            target,
+            message,
+            attempt_count,
+            reason,
+            dead_lettered_at,
+        }
+    }
+
+    pub(crate) fn id(&self) -> DeliveryId {
+        self.id
+    }
+
+    pub(crate) fn namespace(&self) -> &EntityName {
+        &self.namespace
+    }
+
+    pub(crate) fn target(&self) -> &DeliveryTarget {
+        &self.target
+    }
+
+    pub(crate) fn message(&self) -> &StoredMessage {
+        &self.message
+    }
+
+    pub(crate) fn attempt_count(&self) -> u64 {
+        self.attempt_count
+    }
+
+    pub(crate) fn reason(&self) -> DeadLetterReason {
+        self.reason
+    }
+
+    pub(crate) fn dead_lettered_at(&self) -> SystemTime {
+        self.dead_lettered_at
+    }
 }
 
 impl LeasedDelivery {

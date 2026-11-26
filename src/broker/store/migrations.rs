@@ -9,6 +9,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/003_publishing.sql"),
     include_str!("migrations/004_consumption.sql"),
     include_str!("migrations/005_lease_recovery.sql"),
+    include_str!("migrations/006_retry_and_ttl.sql"),
 ];
 
 pub(super) fn migrate(connection: &mut Connection) -> Result<(), StoreError> {

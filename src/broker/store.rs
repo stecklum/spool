@@ -6,16 +6,20 @@ use std::{
 
 use rusqlite::{Connection, Error, OptionalExtension, Transaction};
 
+use crate::broker::delivery::{DeliveryId, DeliveryTarget};
 use crate::broker::message::{
-    EntityName, MessageError, MessageHeaders, MessageId, MessageMetadata, NewMessage,
+    EntityName, MessageError, MessageHeaders, MessageId, MessageMetadata, MessageTtl, NewMessage,
     PublishTarget, StoredMessage,
 };
 use crate::broker::resource::ResourceError;
+use crate::broker::retry::RetryError;
 
 pub(crate) mod actor;
 mod consume;
+mod dead_letters;
 mod migrations;
 mod publish;
+mod recovery;
 mod resources;
 #[cfg(test)]
 mod tests;
@@ -54,6 +58,9 @@ pub(crate) enum StoreError {
     Complete(Error),
     Renew(Error),
     Abandon(Error),
+    Retry(RetryError),
+    ReadDeadLetters(Error),
+    InvalidDeadLetterLimit,
     LeaseLost,
     Resource(ResourceError),
     SystemTime(SystemTimeError),
@@ -116,6 +123,9 @@ impl Display for StoreError {
             Self::Abandon(error) => {
                 write!(f, "failed to abandon delivery lease in SQLite: {error}")
             }
+            Self::Retry(error) => write!(f, "failed to schedule delivery retry: {error}"),
+            Self::ReadDeadLetters(error) => write!(f, "failed to read dead letters: {error}"),
+            Self::InvalidDeadLetterLimit => f.write_str("dead-letter limit must be in 1..=100"),
             Self::LeaseLost => f.write_str("delivery lease is no longer valid"),
             Self::Resource(error) => write!(f, "invalid broker resource: {error}"),
             Self::SystemTime(error) => {
@@ -145,7 +155,8 @@ impl std::error::Error for StoreError {
             Self::Migration(error) | Self::Insert(error) | Self::Read(error) => Some(error),
             Self::WriteResource(error) | Self::ReadResource(error) => Some(error),
             Self::Publish(error) | Self::Receive(error) | Self::Complete(error) => Some(error),
-            Self::Renew(error) | Self::Abandon(error) => Some(error),
+            Self::Renew(error) | Self::Abandon(error) | Self::ReadDeadLetters(error) => Some(error),
+            Self::Retry(error) => Some(error),
             Self::Resource(error) => Some(error),
             Self::SystemTime(error) => Some(error),
             Self::Message(error) => Some(error),
@@ -163,6 +174,7 @@ impl std::error::Error for StoreError {
             | Self::TargetNotFound
             | Self::NoMatchingSubscriptions
             | Self::DeduplicationConflict
+            | Self::InvalidDeadLetterLimit
             | Self::LeaseLost
             | Self::InvalidStoredData { source: None, .. }
             | Self::TimestampOutOfRange
@@ -183,6 +195,8 @@ struct RawStoredMessage {
     correlation_id: Option<String>,
     deduplication_key: Option<String>,
     accepted_at_unix_ms: i64,
+    ttl_ms: Option<i64>,
+    expires_at_unix_ms: Option<i64>,
 }
 
 impl RawStoredMessage {
@@ -198,6 +212,8 @@ impl RawStoredMessage {
             correlation_id: row.get("correlation_id")?,
             deduplication_key: row.get("deduplication_key")?,
             accepted_at_unix_ms: row.get("accepted_at_unix_ms")?,
+            ttl_ms: row.get("ttl_ms")?,
+            expires_at_unix_ms: row.get("expires_at_unix_ms")?,
         })
     }
 }
@@ -235,9 +251,24 @@ impl TryFrom<RawStoredMessage> for StoredMessage {
             .map_err(|error| StoreError::invalid_stored_data("headers_json", Some(error)))?;
         let metadata = MessageMetadata::try_new(headers, raw.correlation_id, raw.deduplication_key)
             .map_err(|error| StoreError::invalid_stored_data("metadata", Some(error)))?;
-        let message =
+        let mut message =
             NewMessage::try_new(target, subject, content_type, raw.payload.into(), metadata)
                 .map_err(|error| StoreError::invalid_stored_data("payload", Some(error)))?;
+
+        match (raw.ttl_ms, raw.expires_at_unix_ms) {
+            (None, None) => {}
+            (Some(ttl_ms), Some(expires_at)) => {
+                let ttl = u64::try_from(ttl_ms)
+                    .map_err(|_| MessageError::InvalidTtl)
+                    .and_then(MessageTtl::try_from)
+                    .map_err(|error| StoreError::invalid_stored_data("ttl_ms", Some(error)))?;
+                if raw.accepted_at_unix_ms.checked_add(ttl_ms) != Some(expires_at) {
+                    return Err(StoreError::invalid_stored_data("expires_at_unix_ms", None));
+                }
+                message = message.with_ttl(ttl);
+            }
+            _ => return Err(StoreError::invalid_stored_data("message TTL", None)),
+        }
 
         Ok(Self::new(id, accepted_at, message))
     }
@@ -263,6 +294,23 @@ fn message_id_from_sql(id: i64) -> Result<MessageId, MessageError> {
 
 fn message_id_to_sql(id: MessageId) -> Result<i64, StoreError> {
     i64::try_from(id.as_u64()).map_err(|_| StoreError::Message(MessageError::InvalidMessageId))
+}
+
+fn delivery_id_from_sql(id: i64) -> Result<DeliveryId, StoreError> {
+    u64::try_from(id)
+        .ok()
+        .and_then(|id| DeliveryId::try_from(id).ok())
+        .ok_or_else(|| StoreError::invalid_stored_data("deliveries.id", None))
+}
+
+fn delivery_target_params(target: &DeliveryTarget) -> (&'static str, &str, Option<&str>) {
+    match target {
+        DeliveryTarget::Queue(queue) => ("queue", queue.as_str(), None),
+        DeliveryTarget::Subscription {
+            topic,
+            subscription,
+        } => ("topic", topic.as_str(), Some(subscription.as_str())),
+    }
 }
 
 pub(crate) struct SqliteMessageStore {
@@ -354,6 +402,18 @@ fn insert_message_on(
 ) -> Result<InsertedMessage, StoreError> {
     let accepted_at_unix_ms = system_time_to_unix_ms(SystemTime::now())?;
     let accepted_at = unix_ms_to_system_time(accepted_at_unix_ms)?;
+    let ttl_ms = message
+        .ttl()
+        .map(|ttl| i64::try_from(ttl.as_millis()))
+        .transpose()
+        .map_err(|_| StoreError::TimestampOutOfRange)?;
+    let expires_at_unix_ms = ttl_ms
+        .map(|ttl| {
+            accepted_at_unix_ms
+                .checked_add(ttl)
+                .ok_or(StoreError::TimestampOutOfRange)
+        })
+        .transpose()?;
     let payload: &[u8] = message.payload().as_ref();
     let metadata = message.metadata();
     let header_entries: Vec<_> = metadata.headers().values().iter().collect();
@@ -371,6 +431,8 @@ fn insert_message_on(
             metadata.correlation_id().as_deref(),
             metadata.deduplication_key().as_deref(),
             accepted_at_unix_ms,
+            ttl_ms,
+            expires_at_unix_ms,
         ],
     )
     .map_err(StoreError::Insert)?;
@@ -398,4 +460,22 @@ fn get_message_on(
         .optional()
         .map_err(StoreError::Read)?;
     raw.map(StoredMessage::try_from).transpose()
+}
+
+fn get_delivery_message_on(
+    tx: &Transaction<'_>,
+    namespace: &EntityName,
+    target: &DeliveryTarget,
+    message_id: i64,
+) -> Result<StoredMessage, StoreError> {
+    let message_id = message_id_from_sql(message_id)
+        .map_err(|error| StoreError::invalid_stored_data("deliveries.message_id", Some(error)))?;
+    let message = get_message_on(tx, namespace, message_id)?
+        .ok_or_else(|| StoreError::invalid_stored_data("deliveries.message_id", None))?;
+    let (kind, name, _) = delivery_target_params(target);
+    let publish_target = message.message().target();
+    if publish_target.kind() != kind || publish_target.entity_name() != name {
+        return Err(StoreError::invalid_stored_data("deliveries.target", None));
+    }
+    Ok(message)
 }

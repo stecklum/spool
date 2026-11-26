@@ -6,10 +6,12 @@ use crate::broker::{
     delivery::{DeliveryId, DeliveryTarget, Lease, LeaseToken, LeasedDelivery},
     message::{EntityName, PublishTarget},
     resource::{EntityKey, SubscriptionKey},
+    retry::MAX_ATTEMPTS,
 };
 
 use super::{
-    SqliteMessageStore, StoreError, get_message_on, message_id_from_sql,
+    SqliteMessageStore, StoreError, delivery_id_from_sql, get_delivery_message_on,
+    recovery::{abandon_on, dead_letter_exhausted_on, expire_deliveries_on, recover_expired_on},
     resources::{entity_exists_on, subscription_exists_on},
     system_time_to_unix_ms, unix_ms_to_system_time,
 };
@@ -24,9 +26,6 @@ const SELECT_AVAILABLE_SUBSCRIPTION: &str =
 const RESERVE_DELIVERY: &str = include_str!("scripts/reserve_delivery.sql");
 const COMPLETE_DELIVERY: &str = include_str!("scripts/complete_delivery.sql");
 const RENEW_DELIVERY: &str = include_str!("scripts/renew_delivery.sql");
-const ABANDON_DELIVERY: &str = include_str!("scripts/abandon_delivery.sql");
-const RECOVER_EXPIRED_QUEUE: &str = include_str!("scripts/recover_expired_queue.sql");
-const RECOVER_EXPIRED_SUBSCRIPTION: &str = include_str!("scripts/recover_expired_subscription.sql");
 
 impl SqliteMessageStore {
     pub(crate) fn complete(
@@ -137,18 +136,8 @@ impl SqliteMessageStore {
 
         let now_ms = system_time_to_unix_ms(now())?;
         let id = delivery_id_to_sql(id).map_err(StoreError::Abandon)?;
-        let affected = tx
-            .execute(
-                ABANDON_DELIVERY,
-                params![now_ms, namespace.as_str(), id, token.as_bytes().as_slice()],
-            )
-            .map_err(StoreError::Abandon)?;
-
-        match affected {
-            0 => Err(StoreError::LeaseLost),
-            1 => tx.commit().map_err(StoreError::Abandon),
-            _ => Err(StoreError::invalid_stored_data("deliveries.abandon", None)),
-        }
+        abandon_on(&tx, namespace, id, token, now_ms)?;
+        tx.commit().map_err(StoreError::Abandon)
     }
 
     pub(crate) fn receive(
@@ -171,7 +160,9 @@ impl SqliteMessageStore {
             .map_err(StoreError::Receive)?;
         let now_ms = system_time_to_unix_ms(now())?;
         require_delivery_target(&tx, namespace, target)?;
+        expire_deliveries_on(&tx, namespace, target, now_ms)?;
         recover_expired_on(&tx, namespace, target, now_ms)?;
+        dead_letter_exhausted_on(&tx, namespace, target, now_ms)?;
         let delivery = next_available(&tx, namespace, target, now_ms)?
             .map(|candidate| reserve_delivery(&tx, namespace, target, candidate, now_ms))
             .transpose()?;
@@ -184,6 +175,8 @@ struct ReceiveCandidate {
     id: i64,
     message_id: i64,
     attempt_count: i64,
+    stored_message_id: Option<i64>,
+    message_expires_at_unix_ms: Option<i64>,
 }
 
 impl ReceiveCandidate {
@@ -192,11 +185,13 @@ impl ReceiveCandidate {
             id: row.get(0)?,
             message_id: row.get(1)?,
             attempt_count: row.get(2)?,
+            stored_message_id: row.get(3)?,
+            message_expires_at_unix_ms: row.get(4)?,
         })
     }
 }
 
-fn require_delivery_target(
+pub(super) fn require_delivery_target(
     connection: &Connection,
     namespace: &EntityName,
     target: &DeliveryTarget,
@@ -219,33 +214,6 @@ fn require_delivery_target(
     } else {
         Err(StoreError::TargetNotFound)
     }
-}
-
-fn recover_expired_on(
-    tx: &Transaction<'_>,
-    namespace: &EntityName,
-    target: &DeliveryTarget,
-    now_ms: i64,
-) -> Result<usize, StoreError> {
-    let affected = match target {
-        DeliveryTarget::Queue(queue) => tx.execute(
-            RECOVER_EXPIRED_QUEUE,
-            params![namespace.as_str(), queue.as_str(), now_ms],
-        ),
-        DeliveryTarget::Subscription {
-            topic,
-            subscription,
-        } => tx.execute(
-            RECOVER_EXPIRED_SUBSCRIPTION,
-            params![
-                namespace.as_str(),
-                topic.as_str(),
-                subscription.as_str(),
-                now_ms
-            ],
-        ),
-    };
-    affected.map_err(StoreError::Receive)
 }
 
 fn next_available(
@@ -285,9 +253,16 @@ fn reserve_delivery(
     now_ms: i64,
 ) -> Result<LeasedDelivery, StoreError> {
     let id = delivery_id_from_sql(candidate.id)?;
-    let message_id = message_id_from_sql(candidate.message_id)
-        .map_err(|error| StoreError::invalid_stored_data("deliveries.message_id", Some(error)))?;
+    if candidate.stored_message_id.is_none() {
+        return Err(StoreError::invalid_stored_data(
+            "deliveries.message_id",
+            None,
+        ));
+    }
     let invalid_attempt = || StoreError::invalid_stored_data("deliveries.attempt_count", None);
+    if !(0..MAX_ATTEMPTS as i64).contains(&candidate.attempt_count) {
+        return Err(invalid_attempt());
+    }
     let next_attempt = candidate
         .attempt_count
         .checked_add(1)
@@ -296,9 +271,17 @@ fn reserve_delivery(
         .ok()
         .and_then(NonZeroU64::new)
         .ok_or_else(invalid_attempt)?;
-    let expires_at_ms = now_ms
+    let normal_expiration = now_ms
         .checked_add(LEASE_DURATION_MS)
         .ok_or(StoreError::TimestampOutOfRange)?;
+    let expires_at_ms = candidate
+        .message_expires_at_unix_ms
+        .map_or(normal_expiration, |message_expiration| {
+            normal_expiration.min(message_expiration)
+        });
+    if expires_at_ms <= now_ms {
+        return Err(StoreError::invalid_stored_data("expires_at_unix_ms", None));
+    }
     let lease = Lease::new(
         LeaseToken::generate(),
         unix_ms_to_system_time(expires_at_ms)?,
@@ -325,16 +308,7 @@ fn reserve_delivery(
         ));
     }
 
-    let message = get_message_on(tx, namespace, message_id)?
-        .ok_or_else(|| StoreError::invalid_stored_data("deliveries.message_id", None))?;
-    let target_matches = match (target, message.message().target()) {
-        (DeliveryTarget::Queue(queue), PublishTarget::Queue(name)) => queue == name,
-        (DeliveryTarget::Subscription { topic, .. }, PublishTarget::Topic(name)) => topic == name,
-        _ => false,
-    };
-    if !target_matches {
-        return Err(StoreError::invalid_stored_data("deliveries.target", None));
-    }
+    let message = get_delivery_message_on(tx, namespace, target, candidate.message_id)?;
 
     Ok(LeasedDelivery::new(
         id,
@@ -344,13 +318,6 @@ fn reserve_delivery(
         lease,
         attempt_count,
     ))
-}
-
-fn delivery_id_from_sql(id: i64) -> Result<DeliveryId, StoreError> {
-    u64::try_from(id)
-        .ok()
-        .and_then(|id| DeliveryId::try_from(id).ok())
-        .ok_or_else(|| StoreError::invalid_stored_data("deliveries.id", None))
 }
 
 fn delivery_id_to_sql(id: DeliveryId) -> rusqlite::Result<i64> {

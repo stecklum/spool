@@ -10,15 +10,16 @@ use crate::broker::{
 };
 
 use super::super::{
-    INSERT_MESSAGE,
     actor::start_message_store,
-    message_id_to_sql,
+    message_id_from_sql, message_id_to_sql,
     tests::{
-        CONSUMPTION_SCHEMA, INITIAL_SCHEMA, PUBLISHING_SCHEMA, RESOURCE_SCHEMA, message,
-        message_with_key, subscription,
+        CONSUMPTION_SCHEMA, INITIAL_SCHEMA, INSERT_LEGACY_MESSAGE, PUBLISHING_SCHEMA,
+        RESOURCE_SCHEMA, message, message_with_key, subscription,
     },
 };
 use super::*;
+
+mod retry;
 
 #[derive(PartialEq, Eq)]
 struct DeliveryState {
@@ -105,7 +106,7 @@ fn publish_queue_at(
 }
 
 #[test]
-fn store_migrates_v3_to_v5_preserving_available_deliveries() {
+fn store_migrates_v3_to_v6_preserving_available_deliveries() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -128,7 +129,7 @@ fn store_migrates_v3_to_v5_preserving_available_deliveries() {
     )
     .unwrap();
     tx.execute(
-        INSERT_MESSAGE,
+        INSERT_LEGACY_MESSAGE,
         params![
             namespace.as_str(),
             "queue",
@@ -177,7 +178,7 @@ fn store_migrates_v3_to_v5_preserving_available_deliveries() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let deduplicated_id: i64 = store
         .connection
         .query_row(
@@ -537,7 +538,7 @@ fn create_queue(
 }
 
 #[test]
-fn store_migrates_v4_to_v5_preserving_delivery_states() {
+fn store_migrates_v4_to_v6_preserving_delivery_states() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -575,7 +576,7 @@ fn store_migrates_v4_to_v5_preserving_delivery_states() {
             Bytes::from_static(payload),
         );
         tx.execute(
-            INSERT_MESSAGE,
+            INSERT_LEGACY_MESSAGE,
             params![
                 namespace.as_str(),
                 "queue",
@@ -616,7 +617,7 @@ fn store_migrates_v4_to_v5_preserving_delivery_states() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     for name in [
         "deliveries_expired_queue",
         "deliveries_expired_subscription",
@@ -720,10 +721,16 @@ fn abandon_releases_delivery_and_fences_previous_lease() {
     store
         .abandon_with_clock(&namespace, id, old_token, || time(110_000))
         .unwrap();
-    assert_eq!(assert_available(&store.connection, id, 1), 110_000);
+    assert_eq!(assert_available(&store.connection, id, 1), 111_000);
+    assert!(
+        store
+            .receive_with_clock(&namespace, &delivery_target, || time(110_000))
+            .unwrap()
+            .is_none()
+    );
 
     let second = store
-        .receive_with_clock(&namespace, &delivery_target, || time(110_000))
+        .receive_with_clock(&namespace, &delivery_target, || time(111_000))
         .unwrap()
         .unwrap();
     let token = second.lease().token();
@@ -732,7 +739,7 @@ fn abandon_releases_delivery_and_fences_previous_lease() {
     assert_eq!(second.attempt_count().get(), 2);
     assert_ne!(old_token, token);
     let current = delivery_state(&store.connection, id);
-    let now = || time(110_001);
+    let now = || time(111_001);
     assert!(matches!(
         store.complete_with_clock(&namespace, id, old_token, now),
         Err(StoreError::LeaseLost)
@@ -749,7 +756,7 @@ fn abandon_releases_delivery_and_fences_previous_lease() {
     store
         .complete_with_clock(&namespace, id, token, now)
         .unwrap();
-    assert_eq!(assert_completed(&store.connection, id, 2), 110_001);
+    assert_eq!(assert_completed(&store.connection, id, 2), 111_001);
 
     for (attempt_namespace, attempt_time) in [(&foreign, 200_001), (&namespace, 230_000)] {
         let (id, _, _) = publish_queue_at(&mut store, &namespace, &target, b"other", 190_000);
@@ -816,15 +823,21 @@ fn receive_recovers_expired_leases_in_target_scope() {
             .is_none()
     );
     assert!(delivery_state(&store.connection, id) == original);
-    let second = receive_at(&mut store, &namespace, &delivery_target, 130_000);
+    assert!(
+        store
+            .receive_with_clock(&namespace, &delivery_target, || time(130_000))
+            .unwrap()
+            .is_none()
+    );
+    let second = receive_at(&mut store, &namespace, &delivery_target, 131_000);
     assert_eq!(second.id(), id);
     assert_eq!(second.message().id(), message_id);
     assert_ne!(first.lease().token(), second.lease().token());
     assert_eq!(second.attempt_count().get(), 2);
-    assert_eq!(second.lease().expires_at(), time(160_000));
+    assert_eq!(second.lease().expires_at(), time(161_000));
     let recovered = delivery_state(&store.connection, id).unwrap();
     assert_eq!(recovered.state, "leased");
-    assert_eq!(recovered.available_at, 130_000);
+    assert_eq!(recovered.available_at, 131_000);
     assert!(isolated_ids.map(|id| delivery_state(&store.connection, id).unwrap()) == previous);
 
     let (ordered_target, ordered_delivery_target) = create_queue(&mut store, &namespace, "ordered");
@@ -847,7 +860,7 @@ fn receive_recovers_expired_leases_in_target_scope() {
         receive_at(&mut store, &namespace, &ordered_delivery_target, 140_000).id(),
         earlier_id
     );
-    assert_eq!(assert_available(&store.connection, expired_id, 1), 130_000);
+    assert_eq!(assert_available(&store.connection, expired_id, 1), 131_000);
     assert_eq!(
         receive_at(&mut store, &namespace, &ordered_delivery_target, 140_000).id(),
         expired_id
@@ -890,12 +903,12 @@ fn receive_recovers_expired_leases_in_target_scope() {
     let audit = receive_at(&mut store, &namespace, &audit_target, 100_000);
     let notifications = receive_at(&mut store, &namespace, &notifications_target, 100_000);
     let notifications_state = delivery_state(&store.connection, notifications.id());
-    let renewed = receive_at(&mut store, &namespace, &audit_target, 130_000);
+    let renewed = receive_at(&mut store, &namespace, &audit_target, 131_000);
     assert_eq!(renewed.id(), audit.id());
     assert_eq!(renewed.message().id(), receipt.message_id());
     assert_eq!(renewed.attempt_count().get(), 2);
     assert_ne!(renewed.lease().token(), audit.lease().token());
-    assert_eq!(renewed.lease().expires_at(), time(160_000));
+    assert_eq!(renewed.lease().expires_at(), time(161_000));
     assert!(delivery_state(&store.connection, notifications.id()) == notifications_state);
 }
 
@@ -921,7 +934,7 @@ fn receive_rolls_back_recovery_when_reservation_fails() {
         .execute(update_subject, params!["work..invalid", sql_id])
         .unwrap();
     assert!(matches!(
-        store.receive_with_clock(&namespace, &delivery_target, || time(130_000)),
+        store.receive_with_clock(&namespace, &delivery_target, || time(131_000)),
         Err(StoreError::InvalidStoredData {
             field: "subject",
             ..
@@ -933,7 +946,7 @@ fn receive_rolls_back_recovery_when_reservation_fails() {
         .connection
         .execute(update_subject, params![original.subject().as_str(), sql_id])
         .unwrap();
-    let recovery = receive_at(&mut store, &namespace, &delivery_target, 130_000);
+    let recovery = receive_at(&mut store, &namespace, &delivery_target, 131_000);
     assert_eq!(recovery.id(), id);
     assert_eq!(recovery.message().id(), message_id);
     assert!(recovery.message().message() == &original);

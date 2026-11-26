@@ -1,0 +1,197 @@
+use std::num::NonZeroU64;
+
+use rusqlite::{OptionalExtension, Row, Transaction, params};
+
+use crate::broker::{
+    delivery::{DeliveryTarget, LeaseToken},
+    message::EntityName,
+    retry::{FailureDecision, MAX_ATTEMPTS, after_failure},
+};
+
+use super::{StoreError, delivery_id_from_sql, delivery_target_params};
+
+const SELECT_ABANDON_CANDIDATE: &str = include_str!("scripts/select_abandon_candidate.sql");
+const SELECT_EXPIRED_QUEUE: &str = include_str!("scripts/select_expired_queue.sql");
+const SELECT_EXPIRED_SUBSCRIPTION: &str = include_str!("scripts/select_expired_subscription.sql");
+const TRANSITION_FAILED_DELIVERY: &str = include_str!("scripts/transition_failed_delivery.sql");
+const EXPIRE_DELIVERIES: &str = include_str!("scripts/expire_deliveries.sql");
+const DEAD_LETTER_EXHAUSTED: &str = include_str!("scripts/dead_letter_exhausted.sql");
+
+struct FailureCandidate {
+    id: i64,
+    attempt_count: i64,
+    lease_token: Vec<u8>,
+    lease_expires_at_unix_ms: i64,
+}
+
+impl FailureCandidate {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            attempt_count: row.get(1)?,
+            lease_token: row.get(2)?,
+            lease_expires_at_unix_ms: row.get(3)?,
+        })
+    }
+}
+
+pub(super) fn abandon_on(
+    tx: &Transaction<'_>,
+    namespace: &EntityName,
+    id: i64,
+    token: LeaseToken,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let candidate = tx
+        .query_row(
+            SELECT_ABANDON_CANDIDATE,
+            params![namespace.as_str(), id, token.as_bytes().as_slice(), now_ms],
+            FailureCandidate::from_row,
+        )
+        .optional()
+        .map_err(StoreError::Abandon)?
+        .ok_or(StoreError::LeaseLost)?;
+
+    transition_failed_on(
+        tx,
+        namespace,
+        &candidate,
+        now_ms,
+        now_ms,
+        StoreError::Abandon,
+    )
+}
+
+pub(super) fn recover_expired_on(
+    tx: &Transaction<'_>,
+    namespace: &EntityName,
+    target: &DeliveryTarget,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let (sql, bindings) = match target {
+        DeliveryTarget::Queue(queue) => (
+            SELECT_EXPIRED_QUEUE,
+            params![namespace.as_str(), queue.as_str(), now_ms],
+        ),
+        DeliveryTarget::Subscription {
+            topic,
+            subscription,
+        } => (
+            SELECT_EXPIRED_SUBSCRIPTION,
+            params![
+                namespace.as_str(),
+                topic.as_str(),
+                now_ms,
+                subscription.as_str()
+            ],
+        ),
+    };
+    let candidates = {
+        let mut statement = tx.prepare(sql).map_err(StoreError::Receive)?;
+        statement
+            .query_map(bindings, FailureCandidate::from_row)
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(StoreError::Receive)?
+    };
+    for candidate in candidates {
+        transition_failed_on(
+            tx,
+            namespace,
+            &candidate,
+            candidate.lease_expires_at_unix_ms,
+            now_ms,
+            StoreError::Receive,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn expire_deliveries_on(
+    tx: &Transaction<'_>,
+    namespace: &EntityName,
+    target: &DeliveryTarget,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let (kind, name, subscription) = delivery_target_params(target);
+    tx.execute(
+        EXPIRE_DELIVERIES,
+        params![namespace.as_str(), kind, name, subscription, now_ms],
+    )
+    .map_err(StoreError::Receive)?;
+    Ok(())
+}
+
+pub(super) fn dead_letter_exhausted_on(
+    tx: &Transaction<'_>,
+    namespace: &EntityName,
+    target: &DeliveryTarget,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let (kind, name, subscription) = delivery_target_params(target);
+    tx.execute(
+        DEAD_LETTER_EXHAUSTED,
+        params![
+            namespace.as_str(),
+            kind,
+            name,
+            subscription,
+            now_ms,
+            MAX_ATTEMPTS as i64
+        ],
+    )
+    .map_err(StoreError::Receive)?;
+    Ok(())
+}
+
+fn transition_failed_on(
+    tx: &Transaction<'_>,
+    namespace: &EntityName,
+    candidate: &FailureCandidate,
+    failed_at_ms: i64,
+    now_ms: i64,
+    sql_error: fn(rusqlite::Error) -> StoreError,
+) -> Result<(), StoreError> {
+    delivery_id_from_sql(candidate.id)?;
+    let attempt_count = u64::try_from(candidate.attempt_count)
+        .ok()
+        .and_then(NonZeroU64::new)
+        .ok_or_else(|| StoreError::invalid_stored_data("deliveries.attempt_count", None))?;
+    if candidate.lease_token.len() != 16 {
+        return Err(StoreError::invalid_stored_data(
+            "deliveries.lease_token",
+            None,
+        ));
+    }
+    let decision = after_failure(attempt_count, failed_at_ms).map_err(StoreError::Retry)?;
+    let (state, available_at, reason, dead_lettered_at) = match decision {
+        FailureDecision::RetryAt {
+            available_at_unix_ms,
+        } => ("available", Some(available_at_unix_ms), None, None),
+        FailureDecision::DeadLetter { reason } => {
+            ("dead_lettered", None, Some(reason.as_str()), Some(now_ms))
+        }
+    };
+    let affected = tx
+        .prepare_cached(TRANSITION_FAILED_DELIVERY)
+        .and_then(|mut statement| {
+            statement.execute(params![
+                state,
+                available_at,
+                reason,
+                dead_lettered_at,
+                namespace.as_str(),
+                candidate.id,
+                candidate.lease_token.as_slice(),
+                candidate.lease_expires_at_unix_ms,
+                candidate.attempt_count,
+            ])
+        })
+        .map_err(sql_error)?;
+    if affected != 1 {
+        return Err(StoreError::invalid_stored_data(
+            "deliveries.failure_transition",
+            None,
+        ));
+    }
+    Ok(())
+}

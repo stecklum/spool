@@ -118,6 +118,7 @@ fn has_same_content(original: &NewMessage, incoming: &NewMessage) -> bool {
     original.subject() == incoming.subject()
         && original.content_type() == incoming.content_type()
         && original.payload() == incoming.payload()
+        && original.ttl() == incoming.ttl()
         && original.metadata().headers() == incoming.metadata().headers()
         && original.metadata().correlation_id() == incoming.metadata().correlation_id()
 }
@@ -166,13 +167,7 @@ fn insert_deliveries(
     let id = message_id_to_sql(inserted.id)?;
     let mut statement = tx.prepare(INSERT_DELIVERY).map_err(StoreError::Publish)?;
     for target in targets {
-        let (kind, name, subscription) = match target {
-            DeliveryTarget::Queue(queue) => ("queue", queue.as_str(), None),
-            DeliveryTarget::Subscription {
-                topic,
-                subscription,
-            } => ("topic", topic.as_str(), Some(subscription.as_str())),
-        };
+        let (kind, name, subscription) = super::delivery_target_params(target);
         statement
             .execute(params![
                 namespace.as_str(),
