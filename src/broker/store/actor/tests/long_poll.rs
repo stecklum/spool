@@ -1,0 +1,431 @@
+use std::collections::HashSet;
+
+use rusqlite::{Connection, params};
+use tokio::{sync::Barrier, time::interval};
+
+use super::super::super::tests::{message_with_key, subscription};
+use super::*;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+const LONG_WAIT: Duration = Duration::from_secs(20);
+
+async fn start() -> (
+    tempfile::TempDir,
+    MessageStoreHandle,
+    MessageStoreWorker,
+    EntityName,
+    PublishTarget,
+    DeliveryTarget,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, worker) = timeout(
+        TEST_TIMEOUT,
+        start_message_store(directory.path().join("spool.db")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let namespace: EntityName = "veyra".parse().unwrap();
+    let name: EntityName = "jobs".parse().unwrap();
+    let target = PublishTarget::Queue(name.clone());
+    handle
+        .create_entity(EntityKey::new(namespace.clone(), target.clone()))
+        .await
+        .unwrap();
+    (
+        directory,
+        handle,
+        worker,
+        namespace,
+        target,
+        DeliveryTarget::Queue(name),
+    )
+}
+
+async fn publish(
+    handle: &MessageStoreHandle,
+    namespace: &EntityName,
+    target: &PublishTarget,
+) -> MessageId {
+    let message = message_with_key(target.clone(), Bytes::from_static(b"job"), None);
+    let PublishOutcome::Created(receipt) =
+        handle.publish(namespace.clone(), message).await.unwrap()
+    else {
+        panic!("expected a new publication");
+    };
+    receipt.message_id()
+}
+
+async fn join(handle: MessageStoreHandle, worker: MessageStoreWorker) {
+    drop(handle);
+    timeout(TEST_TIMEOUT, worker.join()).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_batch_receives_do_not_overlap() {
+    let (_directory, handle, worker, namespace, target, queue) = start().await;
+    let mut published = HashSet::new();
+    for _ in 0..8 {
+        published.insert(publish(&handle, &namespace, &target).await);
+    }
+    let barrier = Arc::new(Barrier::new(4));
+    let mut consumers = Vec::new();
+    for _ in 0..3 {
+        let (consumer, namespace, queue) = (handle.clone(), namespace.clone(), queue.clone());
+        let barrier = Arc::clone(&barrier);
+        consumers.push(tokio::spawn(async move {
+            barrier.wait().await;
+            consumer.receive_batch(namespace, queue, 3).await.unwrap()
+        }));
+    }
+    timeout(TEST_TIMEOUT, async {
+        barrier.wait().await;
+        let mut ids = HashSet::new();
+        let mut messages = HashSet::new();
+        for consumer in consumers {
+            let batch = consumer.await.unwrap();
+            assert!(batch.len() <= 3);
+            for delivery in batch {
+                assert!(ids.insert(delivery.id()), "duplicate reservation");
+                assert!(messages.insert(delivery.message().id()));
+                assert_eq!(delivery.attempt_count().get(), 1);
+            }
+        }
+        assert_eq!(ids.len(), 8);
+        assert_eq!(messages, published);
+        assert!(
+            handle
+                .receive_batch(namespace, queue, 3)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    })
+    .await
+    .unwrap();
+    join(handle, worker).await;
+}
+
+#[tokio::test]
+async fn long_poll_returns_after_publish() {
+    let (_directory, handle, worker, namespace, target, queue) = start().await;
+    let topic = PublishTarget::Topic("work".parse().unwrap());
+    handle
+        .create_entity(EntityKey::new(namespace.clone(), topic.clone()))
+        .await
+        .unwrap();
+    handle
+        .create_subscription(subscription("veyra", "work", "audit", &["work.*"]))
+        .await
+        .unwrap();
+    let subscription = DeliveryTarget::Subscription {
+        topic: "work".parse().unwrap(),
+        subscription: "audit".parse().unwrap(),
+    };
+
+    let consumer = handle.clone();
+    for (publish_target, receive_target) in [(target, queue), (topic, subscription)] {
+        timeout(TEST_TIMEOUT, async {
+            let mut waiting = std::pin::pin!(consumer.receive_wait(
+                namespace.clone(),
+                receive_target.clone(),
+                3,
+                LONG_WAIT
+            ));
+            let id = tokio::select! {
+                biased;
+                _ = &mut waiting => panic!("receive finished before publication"),
+                id = publish(&handle, &namespace, &publish_target) => id,
+            };
+            let batch = waiting.await.unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].message().id(), id);
+            assert_eq!(batch[0].target(), &receive_target);
+        })
+        .await
+        .unwrap();
+    }
+    drop(consumer);
+    join(handle, worker).await;
+}
+
+#[tokio::test]
+async fn long_poll_returns_empty_batch_on_timeout() {
+    let (_directory, handle, worker, namespace, _, queue) = start().await;
+    let wait = Duration::from_millis(35);
+    let started = Instant::now();
+    let batch = timeout(TEST_TIMEOUT, handle.receive_wait(namespace, queue, 1, wait))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(batch.is_empty());
+    assert!(started.elapsed() >= wait);
+    join(handle, worker).await;
+}
+
+#[tokio::test]
+async fn long_poll_wakes_for_scheduled_delivery() {
+    let (directory, handle, worker, namespace, target, queue) = start().await;
+    let id = publish(&handle, &namespace, &target).await;
+    let original = handle
+        .receive(namespace.clone(), queue.clone())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let consumer = handle.clone();
+    let after_abandon = timeout(TEST_TIMEOUT, async {
+        let mut waiting = std::pin::pin!(consumer.receive_wait(namespace.clone(), queue.clone(), 2, LONG_WAIT));
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("leased delivery returned before abandon"),
+            result = handle.abandon(namespace.clone(), original.id(), original.lease().token()) => result.unwrap(),
+        }
+        let retry_at: i64 = Connection::open(directory.path().join("spool.db")).unwrap().query_row(
+            "SELECT available_at_unix_ms FROM deliveries WHERE id = ?1",
+            [i64::try_from(original.id().as_u64()).unwrap()],
+            |row| row.get(0),
+        ).unwrap();
+        let batch = waiting.await.unwrap();
+        assert_eq!(batch.len(), 1);
+        assert!(system_time_to_unix_ms(SystemTime::now()).unwrap() >= retry_at);
+        batch.into_iter().next().unwrap()
+    }).await.unwrap();
+    assert_eq!(after_abandon.id(), original.id());
+    assert_eq!(after_abandon.message().id(), id);
+    assert_eq!(after_abandon.attempt_count().get(), 2);
+    assert_ne!(after_abandon.lease().token(), original.lease().token());
+    handle
+        .complete(
+            namespace.clone(),
+            after_abandon.id(),
+            after_abandon.lease().token(),
+        )
+        .await
+        .unwrap();
+
+    let id = publish(&handle, &namespace, &target).await;
+    let original = handle
+        .receive(namespace.clone(), queue.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let expiry = system_time_to_unix_ms(SystemTime::now()).unwrap() + 250;
+    assert_eq!(
+        Connection::open(directory.path().join("spool.db"))
+            .unwrap()
+            .execute(
+                "UPDATE deliveries SET lease_expires_at_unix_ms = ?1 WHERE id = ?2",
+                params![expiry, i64::try_from(original.id().as_u64()).unwrap()],
+            )
+            .unwrap(),
+        1
+    );
+    let batch = timeout(
+        TEST_TIMEOUT,
+        consumer.receive_wait(namespace, queue, 2, LONG_WAIT),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(system_time_to_unix_ms(SystemTime::now()).unwrap() >= expiry + 1_000);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].id(), original.id());
+    assert_eq!(batch[0].message().id(), id);
+    assert_eq!(batch[0].attempt_count().get(), 2);
+    assert_ne!(batch[0].lease().token(), original.lease().token());
+    drop(consumer);
+    join(handle, worker).await;
+}
+
+#[tokio::test]
+async fn long_poll_does_not_lose_notification() {
+    let (_directory, handle, worker, namespace, target, queue) = start().await;
+    let (empty, observed_empty) = oneshot::channel();
+    let (release, proceed) = oneshot::channel();
+    let consumer = handle.clone();
+    let receive_namespace = namespace.clone();
+    let waiting = tokio::spawn(async move {
+        let mut gate = Some((empty, proceed));
+        consumer
+            .receive_wait_with(receive_namespace, queue, 2, LONG_WAIT, || {
+                let (empty, proceed) = gate
+                    .take()
+                    .expect("consumer should receive the publication next");
+                async move {
+                    empty.send(()).unwrap();
+                    proceed.await.unwrap();
+                }
+            })
+            .await
+    });
+
+    timeout(TEST_TIMEOUT, async {
+        observed_empty.await.unwrap();
+        let (response, result) = oneshot::channel();
+        drop(result);
+        let message = message_with_key(
+            target.clone(),
+            Bytes::from_static(b"published without response"),
+            None,
+        );
+        assert!(
+            handle
+                .sender
+                .try_send(MessageStoreCommand::Publish {
+                    namespace: namespace.clone(),
+                    message: Box::new(message),
+                    response,
+                })
+                .is_ok()
+        );
+        // This command replies only after the publish has committed and sent its notification.
+        assert!(
+            handle
+                .entity_exists(EntityKey::new(namespace, target))
+                .await
+                .unwrap()
+        );
+        release.send(()).unwrap();
+        let batch = waiting.await.unwrap().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(
+            batch[0].message().message().payload().as_ref(),
+            b"published without response"
+        );
+    })
+    .await
+    .unwrap();
+    join(handle, worker).await;
+}
+
+#[tokio::test]
+async fn long_poll_preserves_deadline_and_worker_lifecycle() {
+    let (_directory, handle, worker, namespace, target, queue) = start().await;
+    let unrelated = PublishTarget::Queue("unrelated".parse().unwrap());
+    handle
+        .create_entity(EntityKey::new(namespace.clone(), unrelated.clone()))
+        .await
+        .unwrap();
+
+    let (stop, mut stopped) = oneshot::channel();
+    let (producer, publish_namespace) = (handle.clone(), namespace.clone());
+    let activity = tokio::spawn(async move {
+        let mut ticks = interval(Duration::from_millis(25));
+        let mut count = 0;
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stopped => return count,
+                _ = ticks.tick() => {
+                    publish(&producer, &publish_namespace, &unrelated).await;
+                    count += 1;
+                }
+            }
+        }
+    });
+
+    let wait = Duration::from_millis(250);
+    let started = Instant::now();
+    let batch = timeout(
+        TEST_TIMEOUT,
+        handle.receive_wait(namespace.clone(), queue.clone(), 1, wait),
+    )
+    .await
+    .expect("unrelated notifications must not reset the deadline")
+    .unwrap();
+    assert!(batch.is_empty());
+    assert!(started.elapsed() >= wait);
+    stop.send(()).unwrap();
+    assert!(timeout(TEST_TIMEOUT, activity).await.unwrap().unwrap() >= 2);
+
+    let (empty, observed_empty) = oneshot::channel();
+    let (consumer, receive_namespace, receive_target) =
+        (handle.clone(), namespace.clone(), queue.clone());
+    let waiting = tokio::spawn(async move {
+        let mut empty = Some(empty);
+        consumer
+            .receive_wait_with(receive_namespace, receive_target, 1, LONG_WAIT, || {
+                if let Some(empty) = empty.take() {
+                    empty.send(()).unwrap();
+                }
+                ready(())
+            })
+            .await
+    });
+    timeout(TEST_TIMEOUT, observed_empty)
+        .await
+        .unwrap()
+        .unwrap();
+    waiting.abort();
+    assert!(
+        timeout(TEST_TIMEOUT, waiting)
+            .await
+            .unwrap()
+            .err()
+            .unwrap()
+            .is_cancelled()
+    );
+
+    timeout(TEST_TIMEOUT, async {
+        let id = publish(&handle, &namespace, &target).await;
+        let batch = handle.receive_batch(namespace, queue, 1).await.unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].message().id(), id);
+    })
+    .await
+    .unwrap();
+    join(handle, worker).await;
+}
+
+#[tokio::test]
+async fn receive_rejects_invalid_parameters() {
+    let (_directory, handle, worker, namespace, target, queue) = start().await;
+    for limit in [0, 101] {
+        assert!(matches!(
+            handle
+                .receive_wait(namespace.clone(), queue.clone(), limit, Duration::ZERO)
+                .await,
+            Err(StoreError::InvalidReceiveLimit)
+        ));
+        assert!(matches!(
+            handle
+                .receive_batch(namespace.clone(), queue.clone(), limit)
+                .await,
+            Err(StoreError::InvalidReceiveLimit)
+        ));
+    }
+    assert!(matches!(
+        handle
+            .receive_wait(namespace.clone(), queue.clone(), 1, Duration::from_secs(31))
+            .await,
+        Err(StoreError::InvalidReceiveWait)
+    ));
+    timeout(TEST_TIMEOUT, async {
+        assert!(
+            handle
+                .receive_wait(namespace.clone(), queue.clone(), 1, Duration::ZERO)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let id = publish(&handle, &namespace, &target).await;
+        let batch = handle
+            .receive_wait(namespace.clone(), queue, 100, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].message().id(), id);
+
+        let missing = DeliveryTarget::Queue("missing".parse().unwrap());
+        assert!(matches!(
+            handle
+                .receive_wait(namespace, missing, 1, Duration::from_secs(30))
+                .await,
+            Err(StoreError::TargetNotFound)
+        ));
+    })
+    .await
+    .unwrap();
+    join(handle, worker).await;
+}

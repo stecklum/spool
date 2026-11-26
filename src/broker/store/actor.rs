@@ -1,6 +1,13 @@
-use std::{path::PathBuf, thread};
+use std::{
+    future::{Future, ready},
+    path::PathBuf,
+    sync::Arc,
+    thread,
+    time::{Duration, SystemTime},
+};
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::broker::delivery::{
     DeadLetter, DeliveryId, DeliveryTarget, Lease, LeaseToken, LeasedDelivery,
@@ -9,12 +16,16 @@ use crate::broker::message::{EntityName, MessageId, NewMessage, StoredMessage};
 use crate::broker::publish::PublishOutcome;
 use crate::broker::resource::{EntityKey, SubscriptionDefinition};
 
-use super::{SqliteMessageStore, StoreError};
+use super::{
+    ReceiveBatchResult, SqliteMessageStore, StoreError, consume::validate_receive_limit,
+    system_time_to_unix_ms,
+};
 
 #[cfg(test)]
 mod tests;
 
 const STORE_CHANNEL_CAPACITY: usize = 32;
+const MAX_RECEIVE_WAIT: Duration = Duration::from_secs(30);
 
 enum MessageStoreCommand {
     Insert {
@@ -27,10 +38,11 @@ enum MessageStoreCommand {
         message: Box<NewMessage>,
         response: oneshot::Sender<Result<PublishOutcome, StoreError>>,
     },
-    Receive {
+    ReceiveBatch {
         namespace: EntityName,
         target: DeliveryTarget,
-        response: oneshot::Sender<Result<Option<LeasedDelivery>, StoreError>>,
+        limit: usize,
+        response: oneshot::Sender<Result<ReceiveBatchResult, StoreError>>,
     },
     Complete {
         namespace: EntityName,
@@ -83,6 +95,7 @@ enum MessageStoreCommand {
 #[derive(Clone)]
 pub(crate) struct MessageStoreHandle {
     sender: mpsc::Sender<MessageStoreCommand>,
+    availability: Arc<Notify>,
 }
 
 impl MessageStoreHandle {
@@ -91,12 +104,97 @@ impl MessageStoreHandle {
         namespace: EntityName,
         target: DeliveryTarget,
     ) -> Result<Option<LeasedDelivery>, StoreError> {
-        self.request(|response| MessageStoreCommand::Receive {
-            namespace,
-            target,
-            response,
-        })
-        .await
+        Ok(self.receive_batch(namespace, target, 1).await?.pop())
+    }
+
+    pub(crate) async fn receive_batch(
+        &self,
+        namespace: EntityName,
+        target: DeliveryTarget,
+        limit: usize,
+    ) -> Result<Vec<LeasedDelivery>, StoreError> {
+        Ok(self
+            .receive_batch_once(namespace, target, limit)
+            .await?
+            .deliveries)
+    }
+
+    async fn receive_batch_once(
+        &self,
+        namespace: EntityName,
+        target: DeliveryTarget,
+        limit: usize,
+    ) -> Result<ReceiveBatchResult, StoreError> {
+        self.request(receive_batch_command(namespace, target, limit))
+            .await
+    }
+
+    pub(crate) async fn receive_wait(
+        &self,
+        namespace: EntityName,
+        target: DeliveryTarget,
+        limit: usize,
+        max_wait: Duration,
+    ) -> Result<Vec<LeasedDelivery>, StoreError> {
+        self.receive_wait_with(namespace, target, limit, max_wait, || ready(()))
+            .await
+    }
+
+    async fn receive_wait_with<F: Future<Output = ()>>(
+        &self,
+        namespace: EntityName,
+        target: DeliveryTarget,
+        limit: usize,
+        max_wait: Duration,
+        mut after_empty: impl FnMut() -> F,
+    ) -> Result<Vec<LeasedDelivery>, StoreError> {
+        validate_receive_limit(limit)?;
+        if max_wait > MAX_RECEIVE_WAIT {
+            return Err(StoreError::InvalidReceiveWait);
+        }
+        if max_wait.is_zero() {
+            return self.receive_batch(namespace, target, limit).await;
+        }
+
+        let deadline = Instant::now() + max_wait;
+        loop {
+            // Observe publishes that commit between the storage check and the wait.
+            let notified = self.availability.notified();
+            let permit = match timeout_at(deadline, self.sender.reserve()).await {
+                Ok(Ok(permit)) if Instant::now() < deadline => permit,
+                Ok(Err(_)) => return Err(StoreError::WorkerStopped),
+                _ => return Ok(Vec::new()),
+            };
+            // Once sent, an attempt can finish its SQLite transaction past the deadline.
+            let batch = Self::request_on(
+                permit,
+                receive_batch_command(namespace.clone(), target.clone(), limit),
+            )
+            .await?;
+            if !batch.deliveries.is_empty() {
+                return Ok(batch.deliveries);
+            }
+
+            after_empty().await;
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(Vec::new());
+            }
+            let wake_at = match batch.next_wakeup_at_unix_ms {
+                Some(wakeup_ms) => {
+                    let now_ms = system_time_to_unix_ms(SystemTime::now())?;
+                    let remaining_ms = u64::try_from(wakeup_ms.saturating_sub(now_ms)).unwrap_or(0);
+                    now + Duration::from_millis(remaining_ms).min(deadline - now)
+                }
+                None => deadline,
+            };
+            tokio::select! {
+                biased;
+                _ = sleep_until(wake_at) => {}
+                _ = notified => {}
+                _ = self.sender.closed() => return Err(StoreError::WorkerStopped),
+            }
+        }
     }
 
     pub(crate) async fn complete(
@@ -236,12 +334,34 @@ impl MessageStoreHandle {
         &self,
         command: impl FnOnce(oneshot::Sender<Result<T, StoreError>>) -> MessageStoreCommand,
     ) -> Result<T, StoreError> {
-        let (response, result) = oneshot::channel();
-        self.sender
-            .send(command(response))
+        let permit = self
+            .sender
+            .reserve()
             .await
             .map_err(|_| StoreError::WorkerStopped)?;
+        Self::request_on(permit, command).await
+    }
+
+    async fn request_on<T>(
+        permit: mpsc::Permit<'_, MessageStoreCommand>,
+        command: impl FnOnce(oneshot::Sender<Result<T, StoreError>>) -> MessageStoreCommand,
+    ) -> Result<T, StoreError> {
+        let (response, result) = oneshot::channel();
+        permit.send(command(response));
         result.await.map_err(|_| StoreError::WorkerStopped)?
+    }
+}
+
+fn receive_batch_command(
+    namespace: EntityName,
+    target: DeliveryTarget,
+    limit: usize,
+) -> impl FnOnce(oneshot::Sender<Result<ReceiveBatchResult, StoreError>>) -> MessageStoreCommand {
+    move |response| MessageStoreCommand::ReceiveBatch {
+        namespace,
+        target,
+        limit,
+        response,
     }
 }
 
@@ -264,6 +384,8 @@ pub(crate) async fn start_message_store(
 ) -> Result<(MessageStoreHandle, MessageStoreWorker), StoreError> {
     let (sender, receiver) = mpsc::channel(STORE_CHANNEL_CAPACITY);
     let (ready_tx, ready_rx) = oneshot::channel();
+    let availability = Arc::new(Notify::new());
+    let worker_availability = Arc::clone(&availability);
 
     let thread = thread::Builder::new()
         .name("spool-message-store".to_owned())
@@ -279,7 +401,7 @@ pub(crate) async fn start_message_store(
                 return;
             }
 
-            run_commands(store, receiver);
+            run_commands(store, receiver, &worker_availability);
         })
         .map_err(StoreError::ThreadStart)?;
     let worker = MessageStoreWorker { thread };
@@ -289,7 +411,13 @@ pub(crate) async fn start_message_store(
         .map_err(|_| StoreError::WorkerStopped)
         .and_then(|result| result);
     match startup {
-        Ok(()) => Ok((MessageStoreHandle { sender }, worker)),
+        Ok(()) => Ok((
+            MessageStoreHandle {
+                sender,
+                availability,
+            },
+            worker,
+        )),
         Err(error) => {
             drop(sender);
             worker.join().await?;
@@ -298,7 +426,11 @@ pub(crate) async fn start_message_store(
     }
 }
 
-fn run_commands(mut store: SqliteMessageStore, mut receiver: mpsc::Receiver<MessageStoreCommand>) {
+fn run_commands(
+    mut store: SqliteMessageStore,
+    mut receiver: mpsc::Receiver<MessageStoreCommand>,
+    availability: &Notify,
+) {
     while let Some(command) = receiver.blocking_recv() {
         match command {
             MessageStoreCommand::Insert {
@@ -313,14 +445,19 @@ fn run_commands(mut store: SqliteMessageStore, mut receiver: mpsc::Receiver<Mess
                 message,
                 response,
             } => {
-                let _ = response.send(store.publish(&namespace, *message));
+                let result = store.publish(&namespace, *message);
+                if matches!(&result, Ok(PublishOutcome::Created(_))) {
+                    availability.notify_waiters();
+                }
+                let _ = response.send(result);
             }
-            MessageStoreCommand::Receive {
+            MessageStoreCommand::ReceiveBatch {
                 namespace,
                 target,
+                limit,
                 response,
             } => {
-                let _ = response.send(store.receive(&namespace, &target));
+                let _ = response.send(store.receive_batch_with_wakeup(&namespace, &target, limit));
             }
             MessageStoreCommand::Complete {
                 namespace,
@@ -336,7 +473,11 @@ fn run_commands(mut store: SqliteMessageStore, mut receiver: mpsc::Receiver<Mess
                 token,
                 response,
             } => {
-                let _ = response.send(store.renew(&namespace, delivery_id, token));
+                let result = store.renew(&namespace, delivery_id, token);
+                if result.is_ok() {
+                    availability.notify_waiters();
+                }
+                let _ = response.send(result);
             }
             MessageStoreCommand::Abandon {
                 namespace,
@@ -344,7 +485,11 @@ fn run_commands(mut store: SqliteMessageStore, mut receiver: mpsc::Receiver<Mess
                 token,
                 response,
             } => {
-                let _ = response.send(store.abandon(&namespace, delivery_id, token));
+                let result = store.abandon(&namespace, delivery_id, token);
+                if result.is_ok() {
+                    availability.notify_waiters();
+                }
+                let _ = response.send(result);
             }
             MessageStoreCommand::ListDeadLetters {
                 namespace,

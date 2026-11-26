@@ -19,6 +19,7 @@ use super::super::{
 };
 use super::*;
 
+mod batch;
 mod retry;
 
 #[derive(PartialEq, Eq)]

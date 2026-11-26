@@ -8,6 +8,8 @@ use crate::broker::message::PublishTarget;
 use super::super::tests::message;
 use super::*;
 
+mod long_poll;
+
 #[test]
 fn worker_drains_queued_inserts_on_channel_close() {
     let directory = tempfile::tempdir().unwrap();
@@ -35,7 +37,7 @@ fn worker_drains_queued_inserts_on_channel_close() {
     let worker = MessageStoreWorker {
         thread: thread::spawn(move || {
             let store = SqliteMessageStore::open(&worker_path).unwrap();
-            run_commands(store, receiver);
+            run_commands(store, receiver, &Notify::new());
         }),
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -103,9 +105,10 @@ fn abandoned_receive_response_is_recovered_after_restart() {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .unwrap();
             let (response, result) = oneshot::channel();
-            let command = MessageStoreCommand::Receive {
+            let command = MessageStoreCommand::ReceiveBatch {
                 namespace: namespace.clone(),
                 target: delivery_target.clone(),
+                limit: 1,
                 response,
             };
             assert!(handle.sender.try_send(command).is_ok());

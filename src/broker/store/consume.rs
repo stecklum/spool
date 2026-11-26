@@ -10,7 +10,8 @@ use crate::broker::{
 };
 
 use super::{
-    SqliteMessageStore, StoreError, delivery_id_from_sql, get_delivery_message_on,
+    ReceiveBatchResult, SqliteMessageStore, StoreError, delivery_id_from_sql,
+    delivery_target_params, get_delivery_message_on,
     recovery::{abandon_on, dead_letter_exhausted_on, expire_deliveries_on, recover_expired_on},
     resources::{entity_exists_on, subscription_exists_on},
     system_time_to_unix_ms, unix_ms_to_system_time,
@@ -20,12 +21,14 @@ use super::{
 mod tests;
 
 const LEASE_DURATION_MS: i64 = 30_000;
+const MAX_RECEIVE_BATCH_SIZE: usize = 100;
 const SELECT_AVAILABLE_QUEUE: &str = include_str!("scripts/select_available_queue_delivery.sql");
 const SELECT_AVAILABLE_SUBSCRIPTION: &str =
     include_str!("scripts/select_available_subscription_delivery.sql");
 const RESERVE_DELIVERY: &str = include_str!("scripts/reserve_delivery.sql");
 const COMPLETE_DELIVERY: &str = include_str!("scripts/complete_delivery.sql");
 const RENEW_DELIVERY: &str = include_str!("scripts/renew_delivery.sql");
+const NEXT_WAKEUP_AT: &str = include_str!("scripts/next_receive_wakeup.sql");
 
 impl SqliteMessageStore {
     pub(crate) fn complete(
@@ -154,6 +157,40 @@ impl SqliteMessageStore {
         target: &DeliveryTarget,
         now: impl FnOnce() -> SystemTime,
     ) -> Result<Option<LeasedDelivery>, StoreError> {
+        Ok(self
+            .receive_batch_with_clock(namespace, target, 1, now)?
+            .deliveries
+            .pop())
+    }
+
+    pub(crate) fn receive_batch(
+        &mut self,
+        namespace: &EntityName,
+        target: &DeliveryTarget,
+        limit: usize,
+    ) -> Result<Vec<LeasedDelivery>, StoreError> {
+        Ok(self
+            .receive_batch_with_wakeup(namespace, target, limit)?
+            .deliveries)
+    }
+
+    pub(super) fn receive_batch_with_wakeup(
+        &mut self,
+        namespace: &EntityName,
+        target: &DeliveryTarget,
+        limit: usize,
+    ) -> Result<ReceiveBatchResult, StoreError> {
+        self.receive_batch_with_clock(namespace, target, limit, SystemTime::now)
+    }
+
+    fn receive_batch_with_clock(
+        &mut self,
+        namespace: &EntityName,
+        target: &DeliveryTarget,
+        limit: usize,
+        now: impl FnOnce() -> SystemTime,
+    ) -> Result<ReceiveBatchResult, StoreError> {
+        validate_receive_limit(limit)?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -163,11 +200,28 @@ impl SqliteMessageStore {
         expire_deliveries_on(&tx, namespace, target, now_ms)?;
         recover_expired_on(&tx, namespace, target, now_ms)?;
         dead_letter_exhausted_on(&tx, namespace, target, now_ms)?;
-        let delivery = next_available(&tx, namespace, target, now_ms)?
+        let deliveries = available_candidates(&tx, namespace, target, now_ms, limit as i64)?
+            .into_iter()
             .map(|candidate| reserve_delivery(&tx, namespace, target, candidate, now_ms))
-            .transpose()?;
+            .collect::<Result<Vec<_>, _>>()?;
+        let next_wakeup_at_unix_ms = if deliveries.is_empty() {
+            next_wakeup_at(&tx, namespace, target, now_ms)?
+        } else {
+            None
+        };
         tx.commit().map_err(StoreError::Receive)?;
-        Ok(delivery)
+        Ok(ReceiveBatchResult {
+            deliveries,
+            next_wakeup_at_unix_ms,
+        })
+    }
+}
+
+pub(super) fn validate_receive_limit(limit: usize) -> Result<(), StoreError> {
+    if (1..=MAX_RECEIVE_BATCH_SIZE).contains(&limit) {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidReceiveLimit)
     }
 }
 
@@ -216,33 +270,59 @@ pub(super) fn require_delivery_target(
     }
 }
 
-fn next_available(
+fn available_candidates(
     tx: &Transaction<'_>,
     namespace: &EntityName,
     target: &DeliveryTarget,
     now_ms: i64,
-) -> Result<Option<ReceiveCandidate>, StoreError> {
-    let candidate = match target {
-        DeliveryTarget::Queue(queue) => tx.query_row(
+    limit: i64,
+) -> Result<Vec<ReceiveCandidate>, StoreError> {
+    let (sql, bindings) = match target {
+        DeliveryTarget::Queue(queue) => (
             SELECT_AVAILABLE_QUEUE,
-            params![namespace.as_str(), queue.as_str(), now_ms],
-            ReceiveCandidate::from_row,
+            params![namespace.as_str(), queue.as_str(), now_ms, limit],
         ),
         DeliveryTarget::Subscription {
             topic,
             subscription,
-        } => tx.query_row(
+        } => (
             SELECT_AVAILABLE_SUBSCRIPTION,
             params![
                 namespace.as_str(),
                 topic.as_str(),
                 subscription.as_str(),
-                now_ms
+                now_ms,
+                limit
             ],
-            ReceiveCandidate::from_row,
         ),
     };
-    candidate.optional().map_err(StoreError::Receive)
+    let mut statement = tx.prepare(sql).map_err(StoreError::Receive)?;
+    statement
+        .query_map(bindings, ReceiveCandidate::from_row)
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        .map_err(StoreError::Receive)
+}
+
+fn next_wakeup_at(
+    tx: &Transaction<'_>,
+    namespace: &EntityName,
+    target: &DeliveryTarget,
+    now_ms: i64,
+) -> Result<Option<i64>, StoreError> {
+    let (kind, name, subscription) = delivery_target_params(target);
+    tx.query_row(
+        NEXT_WAKEUP_AT,
+        params![
+            namespace.as_str(),
+            kind,
+            name,
+            subscription,
+            now_ms,
+            MAX_ATTEMPTS as i64
+        ],
+        |row| row.get(0),
+    )
+    .map_err(StoreError::Receive)
 }
 
 fn reserve_delivery(

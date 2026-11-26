@@ -11,4 +11,4 @@ WHERE d.namespace = ?1
   AND d.state = 'available'
   AND d.available_at_unix_ms <= ?3
 ORDER BY d.available_at_unix_ms ASC, d.id ASC
-LIMIT 1;
+LIMIT ?4;

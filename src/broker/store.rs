@@ -6,7 +6,7 @@ use std::{
 
 use rusqlite::{Connection, Error, OptionalExtension, Transaction};
 
-use crate::broker::delivery::{DeliveryId, DeliveryTarget};
+use crate::broker::delivery::{DeliveryId, DeliveryTarget, LeasedDelivery};
 use crate::broker::message::{
     EntityName, MessageError, MessageHeaders, MessageId, MessageMetadata, MessageTtl, NewMessage,
     PublishTarget, StoredMessage,
@@ -55,6 +55,8 @@ pub(crate) enum StoreError {
     DeduplicationConflict,
     Publish(Error),
     Receive(Error),
+    InvalidReceiveLimit,
+    InvalidReceiveWait,
     Complete(Error),
     Renew(Error),
     Abandon(Error),
@@ -118,6 +120,8 @@ impl Display for StoreError {
             }
             Self::Publish(error) => write!(f, "failed to publish message in SQLite: {error}"),
             Self::Receive(error) => write!(f, "failed to reserve delivery in SQLite: {error}"),
+            Self::InvalidReceiveLimit => f.write_str("receive batch limit must be in 1..=100"),
+            Self::InvalidReceiveWait => f.write_str("receive wait must be at most 30 seconds"),
             Self::Complete(error) => write!(f, "failed to complete delivery in SQLite: {error}"),
             Self::Renew(error) => write!(f, "failed to renew delivery lease in SQLite: {error}"),
             Self::Abandon(error) => {
@@ -175,6 +179,8 @@ impl std::error::Error for StoreError {
             | Self::NoMatchingSubscriptions
             | Self::DeduplicationConflict
             | Self::InvalidDeadLetterLimit
+            | Self::InvalidReceiveLimit
+            | Self::InvalidReceiveWait
             | Self::LeaseLost
             | Self::InvalidStoredData { source: None, .. }
             | Self::TimestampOutOfRange
@@ -315,6 +321,20 @@ fn delivery_target_params(target: &DeliveryTarget) -> (&'static str, &str, Optio
 
 pub(crate) struct SqliteMessageStore {
     connection: Connection,
+}
+
+pub(super) struct ReceiveBatchResult {
+    pub deliveries: Vec<LeasedDelivery>,
+    pub next_wakeup_at_unix_ms: Option<i64>,
+}
+
+impl std::fmt::Debug for ReceiveBatchResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReceiveBatchResult")
+            .field("delivery_count", &self.deliveries.len())
+            .field("next_wakeup_at_unix_ms", &self.next_wakeup_at_unix_ms)
+            .finish()
+    }
 }
 
 impl SqliteMessageStore {
