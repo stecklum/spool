@@ -29,8 +29,11 @@ fn different_subscriptions_have_distinct_delivery_keys() {
 fn subscription_deliveries_share_message_id() {
     let (notifications, integrations) = subscription_keys();
 
-    assert_eq!(notifications.message_id, integrations.message_id);
-    assert_eq!(notifications.message_id, MessageId::try_from(42).unwrap());
+    assert_eq!(notifications.message_id(), integrations.message_id());
+    assert_eq!(
+        notifications.message_id(),
+        &MessageId::try_from(42).unwrap()
+    );
 }
 
 #[test]
@@ -49,6 +52,7 @@ fn queue_delivery_differs_from_subscription_delivery_with_same_resource_name() {
     );
 
     assert_ne!(queue, subscription);
+    assert_ne!(queue.target(), subscription.target());
 }
 
 #[test]

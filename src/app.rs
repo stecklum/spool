@@ -6,7 +6,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     api,
-    config::{self, Config, RepairMode},
+    broker::runtime::run_broker,
+    config::{self, AppMode, Config, RepairMode},
     delivery::DeliveryOutcome,
     dispatcher::Dispatcher,
     event::TracedEvent,
@@ -22,6 +23,15 @@ use crate::{
 const WORKER_COUNT: usize = 3;
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    match AppMode::from_env()? {
+        AppMode::Legacy => run_legacy().await,
+        AppMode::Broker => run_broker()
+            .await
+            .map_err(|error| -> Box<dyn std::error::Error> { error }),
+    }
+}
+
+async fn run_legacy() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("spool starting");
 
     let meter = global::meter("spool");

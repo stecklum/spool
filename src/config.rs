@@ -1,3 +1,6 @@
+mod broker;
+pub(crate) use broker::{AppMode, BrokerConfig};
+
 #[cfg(test)]
 mod tests;
 
@@ -89,25 +92,7 @@ impl TryFrom<RawConfig> for Config {
     type Error = ConfigError;
 
     fn try_from(value: RawConfig) -> Result<Self, Self::Error> {
-        let bind_addr = match value.bind_addr {
-            Some(addr) => {
-                let socket_addr =
-                    SocketAddr::from_str(&addr).map_err(|_| ConfigError::Invalid {
-                        name: "SPOOL_BIND_ADDR",
-                        reason: "bind address could not be parsed",
-                    })?;
-
-                if !socket_addr.ip().is_loopback() {
-                    return Err(ConfigError::Invalid {
-                        name: "SPOOL_BIND_ADDR",
-                        reason: "bind address is not a valid loopback address",
-                    });
-                }
-
-                socket_addr
-            }
-            None => SocketAddr::from(([127, 0, 0, 1], 3000)),
-        };
+        let bind_addr = parse_bind_addr(value.bind_addr.as_deref())?;
 
         let journal_path = match value.journal_path {
             Some(path) => {
@@ -155,25 +140,7 @@ impl TryFrom<RawConfig> for Config {
             None => RepairMode::Disabled,
         };
 
-        let api_token = match value.api_token {
-            Some(token) => {
-                let is_valid = token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit());
-
-                if !is_valid {
-                    return Err(ConfigError::Invalid {
-                        name: "SPOOL_API_TOKEN",
-                        reason: "invalid api token",
-                    });
-                }
-
-                ApiToken(token)
-            }
-            None => {
-                return Err(ConfigError::Missing {
-                    name: "SPOOL_API_TOKEN",
-                });
-            }
-        };
+        let api_token = parse_api_token(value.api_token.as_deref())?;
 
         Ok(Self {
             bind_addr,
@@ -313,5 +280,46 @@ impl std::fmt::Debug for ApiToken {
 impl ApiToken {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         self.0.as_bytes()
+    }
+}
+
+fn parse_bind_addr(value: Option<&str>) -> Result<SocketAddr, ConfigError> {
+    let Some(value) = value else {
+        return Ok(SocketAddr::from(([127, 0, 0, 1], 3000)));
+    };
+    let socket_addr = value
+        .parse::<SocketAddr>()
+        .map_err(|_| ConfigError::Invalid {
+            name: "SPOOL_BIND_ADDR",
+            reason: "bind address could not be parsed",
+        })?;
+    if !socket_addr.ip().is_loopback() {
+        return Err(ConfigError::Invalid {
+            name: "SPOOL_BIND_ADDR",
+            reason: "bind address is not a valid loopback address",
+        });
+    }
+    Ok(socket_addr)
+}
+
+fn parse_api_token(value: Option<&str>) -> Result<ApiToken, ConfigError> {
+    value
+        .ok_or(ConfigError::Missing {
+            name: "SPOOL_API_TOKEN",
+        })?
+        .parse()
+}
+
+impl FromStr for ApiToken {
+    type Err = ConfigError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(ConfigError::Invalid {
+                name: "SPOOL_API_TOKEN",
+                reason: "invalid api token",
+            });
+        }
+        Ok(Self(value.into()))
     }
 }

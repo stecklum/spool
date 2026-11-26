@@ -1,0 +1,242 @@
+use std::{path::Path, sync::Arc, time::Duration};
+
+use axum::{Router, body::Bytes, http::HeaderMap, http::StatusCode, routing::post};
+use reqwest::{Client, Response, Url};
+use serde_json::{Value, json};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::time::timeout;
+
+use crate::test_support::TestServer;
+
+use super::*;
+
+const WAIT: Duration = Duration::from_secs(10);
+const TOKEN: &str = "aabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccdd";
+
+struct Runtime {
+    shutdown: CancellationToken,
+    task: tokio::task::JoinHandle<Result<(), ComponentError>>,
+    url: Url,
+    client: Client,
+}
+
+impl Runtime {
+    async fn start(database_path: &Path, webhook: Option<WebhookBinding>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind_addr = listener.local_addr().unwrap();
+        let url = Url::parse(&format!("http://{bind_addr}/")).unwrap();
+        let config = BrokerConfig {
+            bind_addr,
+            database_path: database_path.to_owned(),
+            api_token: TOKEN.parse().unwrap(),
+            webhook,
+        };
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(run_broker_on(listener, config, shutdown.clone()));
+        let client = Client::builder().no_proxy().timeout(WAIT).build().unwrap();
+        Self {
+            shutdown,
+            task,
+            url,
+            client,
+        }
+    }
+
+    async fn post(&self, route: &str, body: Value) -> Response {
+        self.client
+            .post(
+                self.url
+                    .join(&format!("v1/namespaces/demo/{route}"))
+                    .unwrap(),
+            )
+            .bearer_auth(TOKEN)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn publish(&self, queue: &str) -> Value {
+        let response = self
+            .post(
+                "publish",
+                json!({
+                    "target":{"kind":"queue","name":queue}, "subject":"delivery.ok",
+                    "contentType":"application/octet-stream", "payloadBase64":"AAH/gA==",
+                }),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        response.json().await.unwrap()
+    }
+}
+
+fn webhook(endpoint: &Url, queue: &str) -> WebhookBinding {
+    WebhookBinding::try_new(
+        "demo".parse().unwrap(),
+        DeliveryTarget::Queue(queue.parse().unwrap()),
+        endpoint.as_str(),
+    )
+    .unwrap()
+}
+
+fn persisted(database_path: &Path, id: &Value) -> (String, Vec<u8>) {
+    let db = rusqlite::Connection::open(database_path).unwrap();
+    db.query_row(
+        "SELECT d.state, m.payload FROM deliveries AS d JOIN messages AS m ON m.id = d.message_id WHERE m.id = ?1",
+        [id.as_str().unwrap().parse::<i64>().unwrap()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap()
+}
+
+fn assert_database_released(database_path: &Path) {
+    let db = rusqlite::Connection::open(database_path).unwrap();
+    let mode: String = db
+        .pragma_update_and_check(None, "journal_mode", "DELETE", |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+}
+
+#[tokio::test]
+async fn broker_runtime_starts_serves_and_shuts_down_cleanly() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("spool.db");
+    let runtime = Runtime::start(&db, None).await;
+    assert_eq!(
+        runtime
+            .client
+            .get(runtime.url.join("livez").unwrap())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        runtime
+            .client
+            .post(runtime.url.join("events").unwrap())
+            .bearer_auth(TOKEN)
+            .json(&json!({"topic":"legacy.only"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for queue in ["jobs", "webhook-jobs"] {
+        assert_eq!(
+            runtime.post("queues", json!({"name":queue})).await.status(),
+            StatusCode::CREATED
+        );
+    }
+
+    let published = runtime.publish("jobs").await;
+    let received = runtime
+        .post("receive", json!({"target":{"kind":"queue","name":"jobs"}}))
+        .await;
+    assert_eq!(received.status(), StatusCode::OK);
+    let batch: Value = received.json().await.unwrap();
+    let delivery = &batch["deliveries"][0];
+    assert_eq!(delivery["message"]["messageId"], published["messageId"]);
+    assert_eq!(
+        runtime
+            .post(
+                &format!(
+                    "deliveries/{}/complete",
+                    delivery["deliveryId"].as_str().unwrap()
+                ),
+                json!({"leaseToken":delivery["lease"]["token"]}),
+            )
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    runtime.shutdown.cancel();
+    timeout(WAIT, runtime.task).await.unwrap().unwrap().unwrap();
+    assert_eq!(
+        persisted(&db, &published["messageId"]),
+        ("completed".into(), vec![0, 1, 255, 128])
+    );
+    assert_database_released(&db);
+
+    let gate = Arc::new(Semaphore::new(0));
+    let handler_gate = gate.clone();
+    let (sent, mut entered) = mpsc::unbounded_channel();
+    let receiver = TestServer::start(Router::new().route(
+        "/deliver",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let sent = sent.clone();
+            let handler_gate = handler_gate.clone();
+            async move {
+                sent.send((headers, body)).unwrap();
+                handler_gate.acquire().await.unwrap().forget();
+                StatusCode::NO_CONTENT
+            }
+        }),
+    ))
+    .await;
+
+    let missing = Runtime::start(&db, Some(webhook(&receiver.endpoint, "missing"))).await;
+    let error = timeout(WAIT, missing.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "configured webhook target does not exist"
+    );
+    assert_database_released(&db);
+
+    let runtime = Runtime::start(&db, Some(webhook(&receiver.endpoint, "webhook-jobs"))).await;
+    let published = runtime.publish("webhook-jobs").await;
+    let (headers, payload) = timeout(WAIT, entered.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        headers["spool-message-id"],
+        published["messageId"].as_str().unwrap()
+    );
+    assert_eq!(payload.as_ref(), [0, 1, 255, 128]);
+    assert_eq!(persisted(&db, &published["messageId"]).0, "leased");
+    runtime.shutdown.cancel();
+    assert!(!runtime.task.is_finished());
+    gate.add_permits(1);
+    timeout(WAIT, runtime.task).await.unwrap().unwrap().unwrap();
+    assert_eq!(persisted(&db, &published["messageId"]).0, "completed");
+    assert_database_released(&db);
+
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_webhook_settlement BEFORE UPDATE OF state ON deliveries
+         WHEN NEW.state = 'completed' AND NEW.target_name = 'webhook-jobs'
+         BEGIN SELECT RAISE(ABORT, 'simulated component failure'); END;",
+        )
+        .unwrap();
+    drop(connection);
+    let runtime = Runtime::start(&db, Some(webhook(&receiver.endpoint, "webhook-jobs"))).await;
+    let published = runtime.publish("webhook-jobs").await;
+    let _ = timeout(WAIT, entered.recv()).await.unwrap().unwrap();
+    gate.add_permits(1);
+    let error = timeout(WAIT, runtime.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<StoreError>(),
+        Some(StoreError::Complete(_))
+    ));
+    assert!(runtime.shutdown.is_cancelled());
+    assert!(
+        tokio::net::TcpStream::connect((
+            runtime.url.host_str().unwrap(),
+            runtime.url.port().unwrap()
+        ))
+        .await
+        .is_err()
+    );
+    assert_eq!(persisted(&db, &published["messageId"]).0, "leased");
+    assert_database_released(&db);
+    timeout(WAIT, receiver.shutdown()).await.unwrap();
+}

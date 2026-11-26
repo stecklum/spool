@@ -381,6 +381,7 @@ impl SqliteMessageStore {
         Ok(Self { connection })
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_message(
         &mut self,
         namespace: &EntityName,
@@ -400,6 +401,7 @@ impl SqliteMessageStore {
         ))
     }
 
+    #[cfg(test)]
     pub(crate) fn get_message(
         &self,
         namespace: &EntityName,

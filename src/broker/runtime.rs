@@ -1,0 +1,168 @@
+use std::{error::Error, io};
+
+use tokio::{
+    net::TcpListener,
+    task::{JoinError, JoinSet},
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{ApiToken, BrokerConfig};
+
+use super::{
+    api,
+    delivery::DeliveryTarget,
+    message::PublishTarget,
+    resource::EntityKey,
+    store::{
+        StoreError,
+        actor::{MessageStoreHandle, start_message_store},
+    },
+    webhook::{WebhookAdapter, WebhookBinding, WebhookSettings},
+};
+
+type ComponentError = Box<dyn Error + Send + Sync>;
+type ComponentResult = (&'static str, Result<(), ComponentError>);
+
+pub(crate) async fn run_broker() -> Result<(), ComponentError> {
+    let config = BrokerConfig::from_env()?;
+    let listener = TcpListener::bind(config.bind_addr).await?;
+    let shutdown = CancellationToken::new();
+    let runtime = run_broker_on(listener, config, shutdown.clone());
+    tokio::pin!(runtime);
+    tokio::select! {
+        result = &mut runtime => result,
+        signal = tokio::signal::ctrl_c() => {
+            shutdown.cancel();
+            let result = runtime.await;
+            signal?;
+            result
+        }
+    }
+}
+
+pub(crate) async fn run_broker_on(
+    listener: TcpListener,
+    config: BrokerConfig,
+    shutdown: CancellationToken,
+) -> Result<(), ComponentError> {
+    let bind_addr = listener.local_addr()?;
+    if !bind_addr.ip().is_loopback() {
+        return Err(io::Error::other("broker listener must use a loopback address").into());
+    }
+    let (store, worker) = start_message_store(config.database_path).await?;
+    let result = serve_broker(listener, &store, config.api_token, config.webhook, shutdown).await;
+
+    drop(store);
+    let joined = worker.join().await.map_err(ComponentError::from);
+    result.and(joined)
+}
+
+async fn serve_broker(
+    listener: TcpListener,
+    store: &MessageStoreHandle,
+    token: ApiToken,
+    webhook: Option<WebhookBinding>,
+    shutdown: CancellationToken,
+) -> Result<(), ComponentError> {
+    let adapter = match webhook {
+        Some(binding) => Some(prepare_webhook(store, binding).await?),
+        None => None,
+    };
+    let router = api::router(store.clone(), token, shutdown.clone());
+    tracing::info!(bind_addr = %listener.local_addr()?, "broker listening");
+
+    let mut components = JoinSet::new();
+    let server_shutdown = shutdown.clone();
+    components.spawn(async move {
+        let result = axum::serve(listener, router)
+            .with_graceful_shutdown(server_shutdown.cancelled_owned())
+            .await
+            .map_err(ComponentError::from);
+        ("HTTP server", result)
+    });
+    if let Some(adapter) = adapter {
+        let adapter_shutdown = shutdown.clone();
+        components.spawn(async move {
+            (
+                "webhook adapter",
+                adapter
+                    .run(adapter_shutdown)
+                    .await
+                    .map_err(ComponentError::from),
+            )
+        });
+    }
+    supervise(components, shutdown).await
+}
+
+async fn prepare_webhook(
+    store: &MessageStoreHandle,
+    binding: WebhookBinding,
+) -> Result<WebhookAdapter, ComponentError> {
+    let namespace = binding.namespace().clone();
+    let exists = match binding.target() {
+        DeliveryTarget::Queue(queue) => {
+            store
+                .entity_exists(EntityKey::new(
+                    namespace,
+                    PublishTarget::Queue(queue.clone()),
+                ))
+                .await?
+        }
+        DeliveryTarget::Subscription {
+            topic,
+            subscription,
+        } => match store.list_subscriptions(namespace, topic.clone()).await {
+            Ok(definitions) => definitions
+                .iter()
+                .any(|definition| definition.key().subscription() == subscription),
+            Err(StoreError::TopicNotFound) => false,
+            Err(error) => return Err(error.into()),
+        },
+    };
+    if !exists {
+        return Err(io::Error::other("configured webhook target does not exist").into());
+    }
+    Ok(WebhookAdapter::new(
+        store.clone(),
+        binding,
+        WebhookSettings::default(),
+    )?)
+}
+
+async fn supervise(
+    mut components: JoinSet<ComponentResult>,
+    shutdown: CancellationToken,
+) -> Result<(), ComponentError> {
+    let mut first_error = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => None,
+        result = components.join_next() => result.and_then(|result| component_error(result, !shutdown.is_cancelled())),
+    };
+    shutdown.cancel();
+    while let Some(result) = components.join_next().await {
+        let failure = component_error(result, false);
+        first_error = first_error.or(failure);
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+fn component_error(
+    result: Result<ComponentResult, JoinError>,
+    unexpected_exit: bool,
+) -> Option<ComponentError> {
+    match result {
+        Err(error) => Some(error.into()),
+        Ok((name, Err(error))) => {
+            tracing::error!(component = name, "broker component failed");
+            Some(error)
+        }
+        Ok((name, Ok(()))) if unexpected_exit => {
+            Some(io::Error::other(format!("{name} stopped unexpectedly")).into())
+        }
+        Ok((_, Ok(()))) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests;

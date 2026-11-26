@@ -16,9 +16,8 @@ use axum::{
 };
 use opentelemetry::global;
 use opentelemetry_http::HeaderExtractor;
-use reqwest::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use reqwest::header::WWW_AUTHENTICATE;
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
@@ -87,36 +86,8 @@ async fn authentication_middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    let unauthorized =
-        || (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, "Bearer")]).into_response();
-
-    let authorization_headers = request.headers().get_all(AUTHORIZATION);
-    let mut values = authorization_headers.iter();
-
-    let Some(value) = values.next() else {
-        return unauthorized();
-    };
-
-    if values.next().is_some() {
-        return unauthorized();
-    }
-
-    let Ok(value) = value.to_str() else {
-        return unauthorized();
-    };
-
-    let Some((scheme, token)) = value.split_once(' ') else {
-        return unauthorized();
-    };
-
-    let token = token.trim_start_matches(' ');
-
-    if !scheme.eq_ignore_ascii_case("Bearer") || token.is_empty() {
-        return unauthorized();
-    }
-
-    if !bool::from(token.as_bytes().ct_eq(auth.token.as_bytes())) {
-        return unauthorized();
+    if !crate::auth::is_authorized(request.headers(), &auth.token) {
+        return (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, "Bearer")]).into_response();
     }
 
     next.run(request).await

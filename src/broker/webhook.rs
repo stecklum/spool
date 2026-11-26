@@ -70,6 +70,10 @@ pub(crate) struct WebhookSettings {
 }
 
 impl WebhookSettings {
+    #[allow(
+        dead_code,
+        reason = "Supports programmatic settings; the broker runtime uses defaults"
+    )]
     pub(crate) fn try_new(
         batch_size: usize,
         max_attempt_duration: Duration,

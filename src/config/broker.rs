@@ -1,0 +1,134 @@
+use std::{env, net::SocketAddr, path::PathBuf};
+
+use crate::broker::{delivery::DeliveryTarget, webhook::WebhookBinding};
+
+use super::{ApiToken, ConfigError, parse_api_token, parse_bind_addr};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppMode {
+    Legacy,
+    Broker,
+}
+
+impl AppMode {
+    pub(crate) fn from_env() -> Result<Self, ConfigError> {
+        Self::try_from(read_env("SPOOL_MODE")?.as_deref())
+    }
+}
+
+impl TryFrom<Option<&str>> for AppMode {
+    type Error = ConfigError;
+
+    fn try_from(value: Option<&str>) -> Result<Self, Self::Error> {
+        match value {
+            None | Some("legacy") => Ok(Self::Legacy),
+            Some("broker") => Ok(Self::Broker),
+            _ => Err(ConfigError::Invalid {
+                name: "SPOOL_MODE",
+                reason: "expected legacy or broker",
+            }),
+        }
+    }
+}
+
+pub(crate) struct BrokerConfig {
+    pub(crate) bind_addr: SocketAddr,
+    pub(crate) database_path: PathBuf,
+    pub(crate) api_token: ApiToken,
+    pub(crate) webhook: Option<WebhookBinding>,
+}
+
+#[derive(Default)]
+struct RawBrokerConfig {
+    bind_addr: Option<String>,
+    database_path: Option<String>,
+    api_token: Option<String>,
+    webhook_namespace: Option<String>,
+    webhook_target: Option<String>,
+    webhook_url: Option<String>,
+}
+
+impl BrokerConfig {
+    pub(crate) fn from_env() -> Result<Self, ConfigError> {
+        RawBrokerConfig {
+            bind_addr: read_env("SPOOL_BIND_ADDR")?,
+            database_path: read_env("SPOOL_BROKER_DB")?,
+            api_token: read_env("SPOOL_API_TOKEN")?,
+            webhook_namespace: read_env("SPOOL_WEBHOOK_NAMESPACE")?,
+            webhook_target: read_env("SPOOL_WEBHOOK_TARGET")?,
+            webhook_url: read_env("SPOOL_WEBHOOK_URL")?,
+        }
+        .try_into()
+    }
+}
+
+impl TryFrom<RawBrokerConfig> for BrokerConfig {
+    type Error = ConfigError;
+
+    fn try_from(raw: RawBrokerConfig) -> Result<Self, Self::Error> {
+        let bind_addr = parse_bind_addr(raw.bind_addr.as_deref())?;
+        let database_path = raw.database_path.unwrap_or_else(|| "spool.db".into());
+        if database_path.is_empty() {
+            return Err(ConfigError::Invalid {
+                name: "SPOOL_BROKER_DB",
+                reason: "database path must not be empty",
+            });
+        }
+        let api_token = parse_api_token(raw.api_token.as_deref())?;
+        let webhook = match (raw.webhook_namespace, raw.webhook_target, raw.webhook_url) {
+            (None, None, None) => None,
+            (Some(namespace), Some(target), Some(url)) => {
+                let namespace = namespace.parse().map_err(|_| ConfigError::Invalid {
+                    name: "SPOOL_WEBHOOK_NAMESPACE",
+                    reason: "expected a valid namespace name",
+                })?;
+                let target = parse_webhook_target(&target).ok_or(ConfigError::Invalid {
+                    name: "SPOOL_WEBHOOK_TARGET",
+                    reason: "expected queue:<name> or subscription:<topic>/<name>",
+                })?;
+                Some(WebhookBinding::try_new(namespace, target, &url).map_err(|_| ConfigError::Invalid {
+                    name: "SPOOL_WEBHOOK_URL",
+                    reason: "expected an HTTP(S) URL with a host and without credentials or fragments",
+                })?)
+            }
+            _ => {
+                return Err(ConfigError::Invalid {
+                    name: "SPOOL_WEBHOOK_NAMESPACE / SPOOL_WEBHOOK_TARGET / SPOOL_WEBHOOK_URL",
+                    reason: "all three webhook variables must be specified together",
+                });
+            }
+        };
+
+        Ok(Self {
+            bind_addr,
+            database_path: PathBuf::from(database_path),
+            api_token,
+            webhook,
+        })
+    }
+}
+
+fn read_env(name: &'static str) -> Result<Option<String>, ConfigError> {
+    match env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(ConfigError::NonUnicode { name }),
+    }
+}
+
+fn parse_webhook_target(value: &str) -> Option<DeliveryTarget> {
+    match value.split_once(':')? {
+        ("queue", name) => Some(DeliveryTarget::Queue(name.parse().ok()?)),
+        ("subscription", path) => {
+            let (topic, subscription) = path.split_once('/')?;
+            Some(DeliveryTarget::Subscription {
+                topic: topic.parse().ok()?,
+                subscription: subscription.parse().ok()?,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests;

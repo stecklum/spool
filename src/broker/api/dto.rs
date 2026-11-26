@@ -1,0 +1,389 @@
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::http::StatusCode;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+
+use crate::broker::{
+    delivery::{DeadLetter, DeliveryId, DeliveryTarget, Lease, LeaseToken, LeasedDelivery},
+    message::{
+        MAX_PAYLOAD_BYTES, MessageError, MessageHeaders, MessageMetadata, MessageTtl, NewMessage,
+        PublishTarget, StoredMessage,
+    },
+    publish::PublishOutcome,
+    resource::SubscriptionDefinition,
+};
+
+use super::error::ApiError;
+
+const MAX_ENCODED_PAYLOAD: usize = MAX_PAYLOAD_BYTES.div_ceil(3) * 4;
+const MAX_CONSUMER_LIMIT: usize = 16;
+const MAX_WAIT_MS: u64 = 30_000;
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum PublishTargetDto {
+    Queue { name: String },
+    Topic { name: String },
+}
+
+impl TryFrom<PublishTargetDto> for PublishTarget {
+    type Error = MessageError;
+
+    fn try_from(value: PublishTargetDto) -> Result<Self, Self::Error> {
+        match value {
+            PublishTargetDto::Queue { name } => Ok(Self::Queue(name.parse()?)),
+            PublishTargetDto::Topic { name } => Ok(Self::Topic(name.parse()?)),
+        }
+    }
+}
+
+impl From<&PublishTarget> for PublishTargetDto {
+    fn from(value: &PublishTarget) -> Self {
+        match value {
+            PublishTarget::Queue(name) => Self::Queue {
+                name: name.as_str().into(),
+            },
+            PublishTarget::Topic(name) => Self::Topic {
+                name: name.as_str().into(),
+            },
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum DeliveryTargetDto {
+    Queue { name: String },
+    Subscription { topic: String, subscription: String },
+}
+
+impl TryFrom<DeliveryTargetDto> for DeliveryTarget {
+    type Error = MessageError;
+
+    fn try_from(value: DeliveryTargetDto) -> Result<Self, Self::Error> {
+        match value {
+            DeliveryTargetDto::Queue { name } => Ok(Self::Queue(name.parse()?)),
+            DeliveryTargetDto::Subscription {
+                topic,
+                subscription,
+            } => Ok(Self::Subscription {
+                topic: topic.parse()?,
+                subscription: subscription.parse()?,
+            }),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct PublishRequest {
+    target: PublishTargetDto,
+    subject: String,
+    content_type: String,
+    payload_base64: String,
+    #[serde(default)]
+    headers: Vec<(String, String)>,
+    correlation_id: Option<String>,
+    deduplication_key: Option<String>,
+    ttl_ms: Option<u64>,
+}
+
+impl TryFrom<PublishRequest> for NewMessage {
+    type Error = ApiError;
+
+    fn try_from(request: PublishRequest) -> Result<Self, Self::Error> {
+        if request.payload_base64.len() > MAX_ENCODED_PAYLOAD {
+            return Err(ApiError::payload_too_large());
+        }
+        let payload = STANDARD.decode(request.payload_base64).map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_payload_encoding",
+                "The payload must be standard Base64 with padding.",
+            )
+        })?;
+        let target = request.target.try_into()?;
+        let subject = request.subject.parse()?;
+        let content_type = request
+            .content_type
+            .parse()
+            .map_err(|_| ApiError::invalid_request())?;
+        let headers = MessageHeaders::try_from_entries(request.headers)?;
+        let metadata =
+            MessageMetadata::try_new(headers, request.correlation_id, request.deduplication_key)?;
+        let mut message =
+            NewMessage::try_new(target, subject, content_type, payload.into(), metadata)?;
+        if let Some(ttl) = request.ttl_ms {
+            message = message.with_ttl(MessageTtl::try_from(ttl)?);
+        }
+        Ok(message)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum OutcomeDto {
+    Created,
+    Existing,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PublishResponse {
+    outcome: OutcomeDto,
+    message_id: String,
+    accepted_at_unix_ms: i64,
+    delivery_count: usize,
+}
+
+impl PublishResponse {
+    pub(super) fn from_outcome(outcome: PublishOutcome) -> Result<(StatusCode, Self), ApiError> {
+        let (status, outcome, receipt) = match outcome {
+            PublishOutcome::Created(receipt) => (StatusCode::CREATED, OutcomeDto::Created, receipt),
+            PublishOutcome::Existing(receipt) => (StatusCode::OK, OutcomeDto::Existing, receipt),
+        };
+        Ok((
+            status,
+            Self {
+                outcome,
+                message_id: receipt.message_id().as_u64().to_string(),
+                accepted_at_unix_ms: unix_millis(receipt.accepted_at())?,
+                delivery_count: receipt.delivery_count(),
+            },
+        ))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageDto {
+    message_id: String,
+    target: PublishTargetDto,
+    subject: String,
+    content_type: String,
+    payload_base64: String,
+    headers: Vec<(String, String)>,
+    correlation_id: Option<String>,
+    deduplication_key: Option<String>,
+    ttl_ms: Option<u64>,
+    accepted_at_unix_ms: i64,
+}
+
+impl TryFrom<&StoredMessage> for MessageDto {
+    type Error = ApiError;
+
+    fn try_from(stored: &StoredMessage) -> Result<Self, Self::Error> {
+        let message = stored.message();
+        let metadata = message.metadata();
+        Ok(Self {
+            message_id: stored.id().as_u64().to_string(),
+            target: message.target().into(),
+            subject: message.subject().as_str().into(),
+            content_type: message.content_type().to_string(),
+            payload_base64: STANDARD.encode(message.payload()),
+            headers: metadata
+                .headers()
+                .values()
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+            correlation_id: metadata.correlation_id().clone(),
+            deduplication_key: metadata.deduplication_key().clone(),
+            ttl_ms: message.ttl().map(MessageTtl::as_millis),
+            accepted_at_unix_ms: unix_millis(stored.accepted_at())?,
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LeaseDto {
+    token: String,
+    expires_at_unix_ms: i64,
+}
+
+impl TryFrom<Lease> for LeaseDto {
+    type Error = ApiError;
+
+    fn try_from(lease: Lease) -> Result<Self, Self::Error> {
+        Ok(Self {
+            token: lease.token().to_wire_string(),
+            expires_at_unix_ms: unix_millis(lease.expires_at())?,
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LeasedDeliveryDto {
+    delivery_id: String,
+    attempt_count: u64,
+    lease: LeaseDto,
+    message: MessageDto,
+}
+
+impl TryFrom<LeasedDelivery> for LeasedDeliveryDto {
+    type Error = ApiError;
+
+    fn try_from(delivery: LeasedDelivery) -> Result<Self, Self::Error> {
+        Ok(Self {
+            delivery_id: delivery.id().as_u64().to_string(),
+            attempt_count: delivery.attempt_count().get(),
+            lease: delivery.lease().try_into()?,
+            message: delivery.message().try_into()?,
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DeadLetterDto {
+    delivery_id: String,
+    attempt_count: u64,
+    reason: &'static str,
+    dead_lettered_at_unix_ms: i64,
+    message: MessageDto,
+}
+
+impl TryFrom<DeadLetter> for DeadLetterDto {
+    type Error = ApiError;
+
+    fn try_from(letter: DeadLetter) -> Result<Self, Self::Error> {
+        Ok(Self {
+            delivery_id: letter.id().as_u64().to_string(),
+            attempt_count: letter.attempt_count(),
+            reason: letter.reason().as_str(),
+            dead_lettered_at_unix_ms: unix_millis(letter.dead_lettered_at())?,
+            message: letter.message().try_into()?,
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NameDto {
+    pub(super) name: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SubscriptionDto {
+    pub(super) name: String,
+    pub(super) filters: Vec<String>,
+}
+
+impl From<&SubscriptionDefinition> for SubscriptionDto {
+    fn from(subscription: &SubscriptionDefinition) -> Self {
+        Self {
+            name: subscription.key().subscription().as_str().into(),
+            filters: subscription
+                .patterns()
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct SubscriptionsResponse {
+    pub(super) subscriptions: Vec<SubscriptionDto>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct ReceiveRequest {
+    target: DeliveryTargetDto,
+    #[serde(default = "default_receive_limit")]
+    limit: usize,
+    #[serde(default)]
+    wait_ms: u64,
+}
+
+fn default_receive_limit() -> usize {
+    1
+}
+
+impl ReceiveRequest {
+    pub(super) fn into_parameters(self) -> Result<(DeliveryTarget, usize, Duration), ApiError> {
+        validate_consumer_limit(self.limit)?;
+        if self.wait_ms > MAX_WAIT_MS {
+            return Err(ApiError::invalid_request());
+        }
+        Ok((
+            self.target.try_into()?,
+            self.limit,
+            Duration::from_millis(self.wait_ms),
+        ))
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct ReceiveResponse {
+    pub(super) deliveries: Vec<LeasedDeliveryDto>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct SettlementRequest {
+    lease_token: String,
+}
+
+impl SettlementRequest {
+    pub(super) fn into_parameters(self, id: &str) -> Result<(DeliveryId, LeaseToken), ApiError> {
+        let id = id
+            .parse::<u64>()
+            .ok()
+            .filter(|_| id.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|id| DeliveryId::try_from(id).ok())
+            .ok_or_else(ApiError::invalid_request)?;
+        let token = LeaseToken::try_from_wire(&self.lease_token).map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_lease_token",
+                "The lease token must be a canonical UUIDv4.",
+            )
+        })?;
+        Ok((id, token))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DeadLetterRequest {
+    target: DeliveryTargetDto,
+    #[serde(default = "default_dead_letter_limit")]
+    limit: usize,
+}
+
+fn default_dead_letter_limit() -> usize {
+    10
+}
+
+impl DeadLetterRequest {
+    pub(super) fn into_parameters(self) -> Result<(DeliveryTarget, usize), ApiError> {
+        validate_consumer_limit(self.limit)?;
+        Ok((self.target.try_into()?, self.limit))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DeadLetterResponse {
+    pub(super) dead_letters: Vec<DeadLetterDto>,
+}
+
+fn validate_consumer_limit(limit: usize) -> Result<(), ApiError> {
+    if !(1..=MAX_CONSUMER_LIMIT).contains(&limit) {
+        return Err(ApiError::invalid_request());
+    }
+    Ok(())
+}
+
+fn unix_millis(time: SystemTime) -> Result<i64, ApiError> {
+    let elapsed = time
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| ApiError::internal())?;
+    i64::try_from(elapsed.as_millis()).map_err(|_| ApiError::internal())
+}

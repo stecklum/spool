@@ -143,6 +143,7 @@ impl SqliteMessageStore {
         tx.commit().map_err(StoreError::Abandon)
     }
 
+    #[cfg(test)]
     pub(crate) fn receive(
         &mut self,
         namespace: &EntityName,
@@ -151,6 +152,7 @@ impl SqliteMessageStore {
         self.receive_with_clock(namespace, target, SystemTime::now)
     }
 
+    #[cfg(test)]
     fn receive_with_clock(
         &mut self,
         namespace: &EntityName,
@@ -163,6 +165,10 @@ impl SqliteMessageStore {
             .pop())
     }
 
+    #[allow(
+        dead_code,
+        reason = "Synchronous callers can receive without wake-up metadata"
+    )]
     pub(crate) fn receive_batch(
         &mut self,
         namespace: &EntityName,

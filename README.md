@@ -90,3 +90,62 @@ cargo test webhook_example_receiver_smoke_test -- --ignored --nocapture
 ```
 
 Der Test sendet an `http://127.0.0.1:4000/webhook`. `delivery.ok` wird bestätigt. `delivery.slow` überschreitet das HTTP-Zeitbudget von 500 ms und wird vom Broker mit derselben Delivery-ID erneut zugestellt.
+
+## Broker lokal starten und mit .NET verwenden
+
+SPOOL startet standardmäßig im Legacy-Modus. Mit `SPOOL_MODE=broker` startet die versionierte Broker-API auf einer Loopback-Adresse. Die Demo benötigt .NET 10.
+
+Für den Prozess-Shutdown benötigt der bestehende Telemetrieexport einen erreichbaren OTLP/gRPC-Collector. Die Konfiguration für einen lokalen Collector auf Port 4317 liegt in [otel-collector.yml](otel-collector.yml).
+
+```sh
+export SPOOL_MODE=broker
+export SPOOL_BIND_ADDR=127.0.0.1:3000
+export SPOOL_BROKER_DB=spool.db
+export SPOOL_API_TOKEN="$(openssl rand -hex 32)"
+cargo run
+```
+
+Verwende in den weiteren Terminals dieselbe Bind-Adresse und denselben API-Token. Lege einmal die Queue an.
+
+```sh
+curl -i http://127.0.0.1:3000/v1/namespaces/demo/queues \
+  -H "Authorization: Bearer $SPOOL_API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"jobs"}'
+```
+
+Veröffentliche zunächst ohne Consumer.
+
+```sh
+dotnet run --project examples/dotnet/Spool.Demo -- publish
+```
+
+Beende SPOOL danach mit Ctrl+C, starte es mit derselben Datenbank und Konfiguration erneut und rufe den Consumer auf.
+
+```sh
+dotnet run --project examples/dotnet/Spool.Demo -- consume
+```
+
+Beim ersten `publish` meldet die Demo `created`. Der nach dem Neustart gestartete Consumer erhält die Nachricht und bestätigt sie. Bei einer erneuten Veröffentlichung mit derselben Job-ID meldet SPOOL `existing` und liefert die ursprüngliche Message-ID und den ursprünglichen Annahmezeitpunkt. Ein weiterer `consume` liefert eine leere Liste.
+
+Für eine neue Nachricht und einen Consumer-Abbruch vor Complete verwende eine neue Job-ID.
+
+```sh
+dotnet run --project examples/dotnet/Spool.Demo -- publish job-recovery
+dotnet run --project examples/dotnet/Spool.Demo -- consume --leave-leased
+```
+
+Rufe `consume` erneut auf, sobald der 30-Sekunden-Lease und die erste Retry-Verzögerung von einer Sekunde abgelaufen sind. Der Broker liefert dieselbe Delivery-ID mit Attempt 2 und einem neuen LeaseToken. Der normale Consumer bestätigt diese Zustellung. Die Demo gibt Payload und IDs aus und hält den LeaseToken intern.
+
+### Optionaler Webhook im Broker-Modus
+
+Lege zuerst die Queue `webhook-jobs` im Namespace `demo` über den Queue-Endpunkt an. Starte den [lokalen Beispiel-Empfänger](#webhook-adapter-lokal-ausprobieren) und starte den Broker anschließend mit diesen zusätzlichen Variablen neu.
+
+```sh
+export SPOOL_WEBHOOK_NAMESPACE=demo
+export SPOOL_WEBHOOK_TARGET=queue:webhook-jobs
+export SPOOL_WEBHOOK_URL=http://127.0.0.1:4000/webhook
+cargo run
+```
+
+Sende per `POST /v1/namespaces/demo/publish` eine Nachricht an `{"kind":"queue","name":"webhook-jobs"}` mit Subject `delivery.ok`. Verwende denselben Bearer-Token. Die drei Webhook-Variablen werden gemeinsam gesetzt. Für eine Subscription lautet die Target-Syntax `subscription:work/integrations`.

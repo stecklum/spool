@@ -12,7 +12,9 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 use crate::broker::delivery::{
     DeadLetter, DeliveryId, DeliveryTarget, Lease, LeaseToken, LeasedDelivery,
 };
-use crate::broker::message::{EntityName, MessageId, NewMessage, StoredMessage};
+use crate::broker::message::{EntityName, NewMessage};
+#[cfg(test)]
+use crate::broker::message::{MessageId, StoredMessage};
 use crate::broker::publish::PublishOutcome;
 use crate::broker::resource::{EntityKey, SubscriptionDefinition};
 
@@ -28,6 +30,7 @@ const STORE_CHANNEL_CAPACITY: usize = 32;
 const MAX_RECEIVE_WAIT: Duration = Duration::from_secs(30);
 
 enum MessageStoreCommand {
+    #[cfg(test)]
     Insert {
         namespace: EntityName,
         message: Box<NewMessage>,
@@ -68,6 +71,7 @@ enum MessageStoreCommand {
         limit: usize,
         response: oneshot::Sender<Result<Vec<DeadLetter>, StoreError>>,
     },
+    #[cfg(test)]
     Get {
         namespace: EntityName,
         id: MessageId,
@@ -99,6 +103,7 @@ pub(crate) struct MessageStoreHandle {
 }
 
 impl MessageStoreHandle {
+    #[cfg(test)]
     pub(crate) async fn receive(
         &self,
         namespace: EntityName,
@@ -270,6 +275,7 @@ impl MessageStoreHandle {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn insert_message(
         &self,
         namespace: EntityName,
@@ -283,6 +289,7 @@ impl MessageStoreHandle {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn get_message(
         &self,
         namespace: EntityName,
@@ -433,6 +440,7 @@ fn run_commands(
 ) {
     while let Some(command) = receiver.blocking_recv() {
         match command {
+            #[cfg(test)]
             MessageStoreCommand::Insert {
                 namespace,
                 message,
@@ -499,6 +507,7 @@ fn run_commands(
             } => {
                 let _ = response.send(store.list_dead_letters(&namespace, &target, limit));
             }
+            #[cfg(test)]
             MessageStoreCommand::Get {
                 namespace,
                 id,

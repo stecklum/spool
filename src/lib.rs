@@ -1,5 +1,6 @@
 mod api;
 mod app;
+mod auth;
 pub mod broker;
 mod config;
 mod delivery;

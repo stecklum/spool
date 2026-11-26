@@ -1,8 +1,10 @@
 use std::{fmt, num::NonZeroU64, time::SystemTime};
 
-use uuid::Uuid;
+use uuid::{Uuid, Variant};
 
-use crate::broker::message::{EntityName, MessageId, StoredMessage};
+#[cfg(test)]
+use crate::broker::message::MessageId;
+use crate::broker::message::{EntityName, StoredMessage};
 use crate::broker::retry::DeadLetterReason;
 
 #[cfg(test)]
@@ -17,12 +19,14 @@ pub(crate) enum DeliveryTarget {
     },
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct DeliveryKey {
     message_id: MessageId,
     target: DeliveryTarget,
 }
 
+#[cfg(test)]
 impl DeliveryKey {
     pub(crate) fn new(message_id: MessageId, target: DeliveryTarget) -> Self {
         Self { message_id, target }
@@ -79,7 +83,25 @@ impl LeaseToken {
     pub(crate) fn as_bytes(&self) -> &[u8; 16] {
         self.0.as_bytes()
     }
+
+    pub(crate) fn to_wire_string(self) -> String {
+        self.0.hyphenated().to_string()
+    }
+
+    pub(crate) fn try_from_wire(value: &str) -> Result<Self, InvalidLeaseToken> {
+        let uuid = Uuid::parse_str(value).map_err(|_| InvalidLeaseToken)?;
+        if uuid.get_version_num() != 4
+            || uuid.get_variant() != Variant::RFC4122
+            || uuid.hyphenated().encode_lower(&mut Uuid::encode_buffer()) != value
+        {
+            return Err(InvalidLeaseToken);
+        }
+        Ok(Self(uuid))
+    }
 }
+
+#[derive(Debug)]
+pub(crate) struct InvalidLeaseToken;
 
 impl fmt::Debug for LeaseToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -151,10 +173,18 @@ impl DeadLetter {
         self.id
     }
 
+    #[allow(
+        dead_code,
+        reason = "Keeps the original consumer scope for in-process callers"
+    )]
     pub(crate) fn namespace(&self) -> &EntityName {
         &self.namespace
     }
 
+    #[allow(
+        dead_code,
+        reason = "Keeps the original consumer scope for in-process callers"
+    )]
     pub(crate) fn target(&self) -> &DeliveryTarget {
         &self.target
     }
@@ -203,6 +233,10 @@ impl LeasedDelivery {
         &self.namespace
     }
 
+    #[allow(
+        dead_code,
+        reason = "Keeps the original consumer scope for in-process callers"
+    )]
     pub(crate) fn target(&self) -> &DeliveryTarget {
         &self.target
     }
