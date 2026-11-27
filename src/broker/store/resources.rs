@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::broker::{
+    delivery::DeliveryTarget,
     message::{EntityName, PublishTarget},
     resource::{EntityKey, ResourceError, SubscriptionDefinition, SubscriptionKey},
 };
@@ -43,8 +44,17 @@ impl SqliteMessageStore {
         tx.commit().map_err(StoreError::WriteResource)
     }
 
+    #[cfg(test)]
     pub(crate) fn entity_exists(&self, key: &EntityKey) -> Result<bool, StoreError> {
         entity_exists_on(&self.connection, key)
+    }
+
+    pub(super) fn require_delivery_target(
+        &self,
+        namespace: &EntityName,
+        target: &DeliveryTarget,
+    ) -> Result<(), StoreError> {
+        require_delivery_target(&self.connection, namespace, target)
     }
 
     pub(crate) fn create_subscription(
@@ -112,6 +122,33 @@ impl SqliteMessageStore {
     }
 }
 
+pub(super) fn require_delivery_target(
+    connection: &Connection,
+    namespace: &EntityName,
+    target: &DeliveryTarget,
+) -> Result<(), StoreError> {
+    let exists = match target {
+        DeliveryTarget::Queue(queue) => {
+            resource_exists_on(connection, QUEUE_EXISTS, namespace, queue.as_str())?
+        }
+        DeliveryTarget::Subscription {
+            topic,
+            subscription,
+        } => connection
+            .query_row(
+                SUBSCRIPTION_EXISTS,
+                params![namespace.as_str(), topic.as_str(), subscription.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::ReadResource)?,
+    };
+    if exists {
+        Ok(())
+    } else {
+        Err(StoreError::TargetNotFound)
+    }
+}
+
 pub(super) fn entity_exists_on(
     connection: &Connection,
     key: &EntityKey,
@@ -121,23 +158,6 @@ pub(super) fn entity_exists_on(
         PublishTarget::Topic(_) => TOPIC_EXISTS,
     };
     resource_exists_on(connection, sql, key.namespace(), key.target().entity_name())
-}
-
-pub(super) fn subscription_exists_on(
-    connection: &Connection,
-    key: &SubscriptionKey,
-) -> Result<bool, StoreError> {
-    connection
-        .query_row(
-            SUBSCRIPTION_EXISTS,
-            params![
-                key.namespace().as_str(),
-                key.topic().as_str(),
-                key.subscription().as_str()
-            ],
-            |row| row.get(0),
-        )
-        .map_err(StoreError::ReadResource)
 }
 
 fn resource_exists_on(

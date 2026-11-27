@@ -1,19 +1,18 @@
 use std::{num::NonZeroU64, time::SystemTime};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::broker::{
     delivery::{DeliveryId, DeliveryTarget, Lease, LeaseToken, LeasedDelivery},
-    message::{EntityName, PublishTarget},
-    resource::{EntityKey, SubscriptionKey},
+    message::EntityName,
     retry::MAX_ATTEMPTS,
 };
 
 use super::{
-    ReceiveBatchResult, SqliteMessageStore, StoreError, delivery_id_from_sql,
-    delivery_target_params, get_delivery_message_on,
+    RawStoredMessage, ReceiveBatchResult, SqliteMessageStore, StoreError, delivery_id_from_sql,
+    delivery_target_params, message_id_from_sql,
     recovery::{abandon_on, dead_letter_exhausted_on, expire_deliveries_on, recover_expired_on},
-    resources::{entity_exists_on, subscription_exists_on},
+    resources::require_delivery_target,
     system_time_to_unix_ms, unix_ms_to_system_time,
 };
 
@@ -233,46 +232,27 @@ pub(super) fn validate_receive_limit(limit: usize) -> Result<(), StoreError> {
 
 struct ReceiveCandidate {
     id: i64,
-    message_id: i64,
     attempt_count: i64,
-    stored_message_id: Option<i64>,
+    message: Option<Result<RawStoredMessage, StoreError>>,
     message_expires_at_unix_ms: Option<i64>,
 }
 
 impl ReceiveCandidate {
     fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let message_id: Option<i64> = row.get("id")?;
+        // Preserve message read errors separately from errors selecting deliveries.
+        let message = message_id.map(|id| {
+            message_id_from_sql(id).map_err(|error| {
+                StoreError::invalid_stored_data("deliveries.message_id", Some(error))
+            })?;
+            RawStoredMessage::from_row(row).map_err(StoreError::Read)
+        });
         Ok(Self {
-            id: row.get(0)?,
-            message_id: row.get(1)?,
-            attempt_count: row.get(2)?,
-            stored_message_id: row.get(3)?,
-            message_expires_at_unix_ms: row.get(4)?,
+            id: row.get("delivery_id")?,
+            attempt_count: row.get("attempt_count")?,
+            message,
+            message_expires_at_unix_ms: row.get("expires_at_unix_ms")?,
         })
-    }
-}
-
-pub(super) fn require_delivery_target(
-    connection: &Connection,
-    namespace: &EntityName,
-    target: &DeliveryTarget,
-) -> Result<(), StoreError> {
-    let exists = match target {
-        DeliveryTarget::Queue(queue) => {
-            let key = EntityKey::new(namespace.clone(), PublishTarget::Queue(queue.clone()));
-            entity_exists_on(connection, &key)?
-        }
-        DeliveryTarget::Subscription {
-            topic,
-            subscription,
-        } => {
-            let key = SubscriptionKey::new(namespace.clone(), topic.clone(), subscription.clone());
-            subscription_exists_on(connection, &key)?
-        }
-    };
-    if exists {
-        Ok(())
-    } else {
-        Err(StoreError::TargetNotFound)
     }
 }
 
@@ -339,12 +319,9 @@ fn reserve_delivery(
     now_ms: i64,
 ) -> Result<LeasedDelivery, StoreError> {
     let id = delivery_id_from_sql(candidate.id)?;
-    if candidate.stored_message_id.is_none() {
-        return Err(StoreError::invalid_stored_data(
-            "deliveries.message_id",
-            None,
-        ));
-    }
+    let message = candidate
+        .message
+        .ok_or_else(|| StoreError::invalid_stored_data("deliveries.message_id", None))?;
     let invalid_attempt = || StoreError::invalid_stored_data("deliveries.attempt_count", None);
     if !(0..MAX_ATTEMPTS as i64).contains(&candidate.attempt_count) {
         return Err(invalid_attempt());
@@ -394,8 +371,7 @@ fn reserve_delivery(
         ));
     }
 
-    let message = get_delivery_message_on(tx, namespace, target, candidate.message_id)?;
-
+    let message = message?.try_into()?;
     Ok(LeasedDelivery::new(
         id,
         namespace.clone(),

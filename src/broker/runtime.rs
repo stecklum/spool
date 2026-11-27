@@ -10,9 +10,6 @@ use crate::config::{ApiToken, BrokerConfig};
 
 use super::{
     api,
-    delivery::DeliveryTarget,
-    message::PublishTarget,
-    resource::EntityKey,
     store::{
         StoreError,
         actor::{MessageStoreHandle, start_message_store},
@@ -99,29 +96,15 @@ async fn prepare_webhook(
     store: &MessageStoreHandle,
     binding: WebhookBinding,
 ) -> Result<WebhookAdapter, ComponentError> {
-    let namespace = binding.namespace().clone();
-    let exists = match binding.target() {
-        DeliveryTarget::Queue(queue) => {
-            store
-                .entity_exists(EntityKey::new(
-                    namespace,
-                    PublishTarget::Queue(queue.clone()),
-                ))
-                .await?
+    match store
+        .require_delivery_target(binding.namespace().clone(), binding.target().clone())
+        .await
+    {
+        Ok(()) => {}
+        Err(StoreError::TargetNotFound) => {
+            return Err(io::Error::other("configured webhook target does not exist").into());
         }
-        DeliveryTarget::Subscription {
-            topic,
-            subscription,
-        } => match store.list_subscriptions(namespace, topic.clone()).await {
-            Ok(definitions) => definitions
-                .iter()
-                .any(|definition| definition.key().subscription() == subscription),
-            Err(StoreError::TopicNotFound) => false,
-            Err(error) => return Err(error.into()),
-        },
-    };
-    if !exists {
-        return Err(io::Error::other("configured webhook target does not exist").into());
+        Err(error) => return Err(error.into()),
     }
     Ok(WebhookAdapter::new(
         store.clone(),

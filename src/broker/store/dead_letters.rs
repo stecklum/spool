@@ -9,8 +9,8 @@ use crate::broker::{
 };
 
 use super::{
-    SqliteMessageStore, StoreError, consume::require_delivery_target, delivery_id_from_sql,
-    delivery_target_params, get_delivery_message_on, unix_ms_to_system_time,
+    SqliteMessageStore, StoreError, delivery_id_from_sql, delivery_target_params,
+    get_delivery_message_on, resources::require_delivery_target, unix_ms_to_system_time,
 };
 
 const LIST_DEAD_LETTERS: &str = include_str!("scripts/list_dead_letters.sql");

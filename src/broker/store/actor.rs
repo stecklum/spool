@@ -81,9 +81,15 @@ enum MessageStoreCommand {
         key: EntityKey,
         response: oneshot::Sender<Result<(), StoreError>>,
     },
+    #[cfg(test)]
     EntityExists {
         key: EntityKey,
         response: oneshot::Sender<Result<bool, StoreError>>,
+    },
+    RequireDeliveryTarget {
+        namespace: EntityName,
+        target: DeliveryTarget,
+        response: oneshot::Sender<Result<(), StoreError>>,
     },
     CreateSubscription {
         definition: SubscriptionDefinition,
@@ -308,9 +314,23 @@ impl MessageStoreHandle {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn entity_exists(&self, key: EntityKey) -> Result<bool, StoreError> {
         self.request(|response| MessageStoreCommand::EntityExists { key, response })
             .await
+    }
+
+    pub(crate) async fn require_delivery_target(
+        &self,
+        namespace: EntityName,
+        target: DeliveryTarget,
+    ) -> Result<(), StoreError> {
+        self.request(|response| MessageStoreCommand::RequireDeliveryTarget {
+            namespace,
+            target,
+            response,
+        })
+        .await
     }
 
     pub(crate) async fn create_subscription(
@@ -518,8 +538,16 @@ fn run_commands(
             MessageStoreCommand::CreateEntity { key, response } => {
                 let _ = response.send(store.create_entity(&key));
             }
+            #[cfg(test)]
             MessageStoreCommand::EntityExists { key, response } => {
                 let _ = response.send(store.entity_exists(&key));
+            }
+            MessageStoreCommand::RequireDeliveryTarget {
+                namespace,
+                target,
+                response,
+            } => {
+                let _ = response.send(store.require_delivery_target(&namespace, &target));
             }
             MessageStoreCommand::CreateSubscription {
                 definition,

@@ -1,4 +1,18 @@
-SELECT d.id, d.message_id, d.attempt_count, m.id, m.expires_at_unix_ms
+SELECT
+    d.id AS delivery_id,
+    d.attempt_count,
+    m.id,
+    m.target_kind,
+    m.target_name,
+    m.subject,
+    m.content_type,
+    m.payload,
+    m.headers_json,
+    m.correlation_id,
+    m.deduplication_key,
+    m.accepted_at_unix_ms,
+    m.ttl_ms,
+    m.expires_at_unix_ms
 FROM deliveries AS d
 LEFT JOIN messages AS m
     ON m.id = d.message_id

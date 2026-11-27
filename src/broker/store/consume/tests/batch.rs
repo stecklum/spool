@@ -178,3 +178,43 @@ fn receive_batch_rolls_back_all_reservations_on_failure() {
         [1, 2, 1]
     );
 }
+
+#[test]
+fn receive_batch_rolls_back_when_a_delivery_message_is_missing() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
+    let namespace = "veyra".parse().unwrap();
+    let (target, queue) = create_queue(&mut store, &namespace, "jobs");
+    let (valid, _, _) = publish_queue_at(&mut store, &namespace, &target, b"valid", 90_000);
+    let (orphaned, message_id, _) =
+        publish_queue_at(&mut store, &namespace, &target, b"missing", 95_000);
+
+    store
+        .connection
+        .pragma_update(None, "foreign_keys", false)
+        .unwrap();
+    assert_eq!(
+        store
+            .connection
+            .execute(
+                "DELETE FROM messages WHERE id = ?1",
+                [message_id_to_sql(message_id).unwrap()],
+            )
+            .unwrap(),
+        1
+    );
+    store
+        .connection
+        .pragma_update(None, "foreign_keys", true)
+        .unwrap();
+
+    assert!(matches!(
+        store.receive_batch_with_clock(&namespace, &queue, 2, || time(100_000)),
+        Err(StoreError::InvalidStoredData {
+            field: "deliveries.message_id",
+            ..
+        })
+    ));
+    assert_available(&store.connection, valid, 0);
+    assert_available(&store.connection, orphaned, 0);
+}

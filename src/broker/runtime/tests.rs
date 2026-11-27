@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::timeout;
 
-use crate::test_support::TestServer;
+use crate::{broker::delivery::DeliveryTarget, test_support::TestServer};
 
 use super::*;
 
@@ -239,4 +239,79 @@ async fn broker_runtime_starts_serves_and_shuts_down_cleanly() {
     assert_eq!(persisted(&db, &published["messageId"]).0, "leased");
     assert_database_released(&db);
     timeout(WAIT, receiver.shutdown()).await.unwrap();
+}
+
+#[tokio::test]
+async fn broker_runtime_checks_webhook_subscription_without_loading_filters() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("spool.db");
+    let runtime = Runtime::start(&db, None).await;
+    assert_eq!(
+        runtime
+            .post("topics", json!({"name":"work"}))
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    for name in ["webhook", "other"] {
+        assert_eq!(
+            runtime
+                .post(
+                    "topics/work/subscriptions",
+                    json!({"name":name,"filters":["work.*"]}),
+                )
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+    }
+    runtime.shutdown.cancel();
+    timeout(WAIT, runtime.task).await.unwrap().unwrap().unwrap();
+
+    // A gap in the sibling subscription's filter positions makes listing the topic fail.
+    let updated = rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE subscription_filters SET position = 1
+             WHERE namespace = 'demo' AND topic_name = 'work' AND subscription_name = 'other'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(updated, 1);
+
+    let binding = |subscription: &str| {
+        WebhookBinding::try_new(
+            "demo".parse().unwrap(),
+            DeliveryTarget::Subscription {
+                topic: "work".parse().unwrap(),
+                subscription: subscription.parse().unwrap(),
+            },
+            "http://127.0.0.1:1/deliver",
+        )
+        .unwrap()
+    };
+    let missing = Runtime::start(&db, Some(binding("missing"))).await;
+    let error = timeout(WAIT, missing.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "configured webhook target does not exist"
+    );
+
+    let runtime = Runtime::start(&db, Some(binding("webhook"))).await;
+    assert_eq!(
+        runtime
+            .client
+            .get(runtime.url.join("livez").unwrap())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    runtime.shutdown.cancel();
+    timeout(WAIT, runtime.task).await.unwrap().unwrap().unwrap();
 }

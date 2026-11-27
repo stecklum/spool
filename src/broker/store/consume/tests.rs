@@ -5,8 +5,9 @@ use rusqlite::Connection;
 use tokio::time::timeout;
 
 use crate::broker::{
-    message::{MessageId, NewMessage},
+    message::{MessageId, NewMessage, PublishTarget},
     publish::{PublishOutcome, PublishReceipt},
+    resource::EntityKey,
 };
 
 use super::super::{
