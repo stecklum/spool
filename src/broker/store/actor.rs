@@ -16,7 +16,7 @@ use crate::broker::message::{EntityName, NewMessage};
 #[cfg(test)]
 use crate::broker::message::{MessageId, StoredMessage};
 use crate::broker::publish::PublishOutcome;
-use crate::broker::resource::{EntityKey, SubscriptionDefinition};
+use crate::broker::resource::{EntityKey, Page, SubscriptionDefinition};
 
 use super::{
     ReceiveBatchResult, SqliteMessageStore, StoreError, consume::validate_receive_limit,
@@ -76,6 +76,31 @@ enum MessageStoreCommand {
         namespace: EntityName,
         id: MessageId,
         response: oneshot::Sender<Result<Option<StoredMessage>, StoreError>>,
+    },
+    CreateNamespace {
+        namespace: EntityName,
+        response: oneshot::Sender<Result<(), StoreError>>,
+    },
+    GetNamespace {
+        namespace: EntityName,
+        response: oneshot::Sender<Result<EntityName, StoreError>>,
+    },
+    ListNamespaces {
+        after: Option<EntityName>,
+        limit: usize,
+        response: oneshot::Sender<Result<Page<EntityName>, StoreError>>,
+    },
+    ListQueues {
+        namespace: EntityName,
+        after: Option<EntityName>,
+        limit: usize,
+        response: oneshot::Sender<Result<Page<EntityName>, StoreError>>,
+    },
+    ListTopics {
+        namespace: EntityName,
+        after: Option<EntityName>,
+        limit: usize,
+        response: oneshot::Sender<Result<Page<EntityName>, StoreError>>,
     },
     CreateEntity {
         key: EntityKey,
@@ -309,6 +334,68 @@ impl MessageStoreHandle {
         .await
     }
 
+    pub(crate) async fn create_namespace(&self, namespace: EntityName) -> Result<(), StoreError> {
+        self.request(|response| MessageStoreCommand::CreateNamespace {
+            namespace,
+            response,
+        })
+        .await
+    }
+
+    pub(crate) async fn get_namespace(
+        &self,
+        namespace: EntityName,
+    ) -> Result<EntityName, StoreError> {
+        self.request(|response| MessageStoreCommand::GetNamespace {
+            namespace,
+            response,
+        })
+        .await
+    }
+
+    pub(crate) async fn list_namespaces(
+        &self,
+        after: Option<EntityName>,
+        limit: usize,
+    ) -> Result<Page<EntityName>, StoreError> {
+        self.request(|response| MessageStoreCommand::ListNamespaces {
+            after,
+            limit,
+            response,
+        })
+        .await
+    }
+
+    pub(crate) async fn list_queues(
+        &self,
+        namespace: EntityName,
+        after: Option<EntityName>,
+        limit: usize,
+    ) -> Result<Page<EntityName>, StoreError> {
+        self.request(|response| MessageStoreCommand::ListQueues {
+            namespace,
+            after,
+            limit,
+            response,
+        })
+        .await
+    }
+
+    pub(crate) async fn list_topics(
+        &self,
+        namespace: EntityName,
+        after: Option<EntityName>,
+        limit: usize,
+    ) -> Result<Page<EntityName>, StoreError> {
+        self.request(|response| MessageStoreCommand::ListTopics {
+            namespace,
+            after,
+            limit,
+            response,
+        })
+        .await
+    }
+
     pub(crate) async fn create_entity(&self, key: EntityKey) -> Result<(), StoreError> {
         self.request(|response| MessageStoreCommand::CreateEntity { key, response })
             .await
@@ -534,6 +621,41 @@ fn run_commands(
                 response,
             } => {
                 let _ = response.send(store.get_message(&namespace, id));
+            }
+            MessageStoreCommand::CreateNamespace {
+                namespace,
+                response,
+            } => {
+                let _ = response.send(store.create_namespace(&namespace));
+            }
+            MessageStoreCommand::GetNamespace {
+                namespace,
+                response,
+            } => {
+                let _ = response.send(store.get_namespace(&namespace));
+            }
+            MessageStoreCommand::ListNamespaces {
+                after,
+                limit,
+                response,
+            } => {
+                let _ = response.send(store.list_namespaces(after.as_ref(), limit));
+            }
+            MessageStoreCommand::ListQueues {
+                namespace,
+                after,
+                limit,
+                response,
+            } => {
+                let _ = response.send(store.list_queues(&namespace, after.as_ref(), limit));
+            }
+            MessageStoreCommand::ListTopics {
+                namespace,
+                after,
+                limit,
+                response,
+            } => {
+                let _ = response.send(store.list_topics(&namespace, after.as_ref(), limit));
             }
             MessageStoreCommand::CreateEntity { key, response } => {
                 let _ = response.send(store.create_entity(&key));

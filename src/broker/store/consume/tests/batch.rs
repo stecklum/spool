@@ -7,6 +7,7 @@ fn receive_batch_respects_limit_and_order() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
     let namespace = "veyra".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
     let (target, queue) = create_queue(&mut store, &namespace, "jobs");
     let ids = [95_000, 90_000, 95_000, 80_000, 100_000].map(|available_at| {
         publish_queue_at(&mut store, &namespace, &target, b"job", available_at).0
@@ -57,6 +58,7 @@ fn receive_batch_preserves_target_isolation() {
         ("quantabudget", 101_500, 103_000),
     ] {
         let ns = namespace.parse().unwrap();
+        store.create_namespace(&ns).unwrap();
         let (queue_target, _) = create_queue(&mut store, &ns, "work");
         publish_queue_at(&mut store, &ns, &queue_target, namespace.as_bytes(), 95_000);
 
@@ -126,6 +128,7 @@ fn receive_batch_rolls_back_all_reservations_on_failure() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
     let namespace = "veyra".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
     let (target, queue) = create_queue(&mut store, &namespace, "jobs");
     let (expired, _, _) = publish_queue_at(&mut store, &namespace, &target, b"leased", 90_000);
     assert_eq!(
@@ -184,6 +187,7 @@ fn receive_batch_rolls_back_when_a_delivery_message_is_missing() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
     let namespace = "veyra".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
     let (target, queue) = create_queue(&mut store, &namespace, "jobs");
     let (valid, _, _) = publish_queue_at(&mut store, &namespace, &target, b"valid", 90_000);
     let (orphaned, message_id, _) =

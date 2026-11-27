@@ -56,7 +56,7 @@ fn store_initializes_wal_and_schema_version() {
         ("synchronous", 2_i64),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
-        ("user_version", 6),
+        ("user_version", 7),
     ] {
         let actual: i64 = connection.pragma_query_one(None, setting).unwrap();
         assert_eq!(actual, expected, "{setting}");
@@ -76,7 +76,7 @@ fn store_initializes_wal_and_schema_version() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     drop(store);
 
     let connection = Connection::open(&path).unwrap();
@@ -139,8 +139,143 @@ fn failed_migration_rolls_back_schema_changes_and_keeps_version() {
     assert_eq!(marker, "keep");
 }
 
+fn version_six_database(path: &Path) -> Connection {
+    let mut connection = Connection::open(path).unwrap();
+    connection
+        .pragma_update(None, "foreign_keys", true)
+        .unwrap();
+    let tx = connection.transaction().unwrap();
+    for schema in [
+        INITIAL_SCHEMA,
+        RESOURCE_SCHEMA,
+        PUBLISHING_SCHEMA,
+        CONSUMPTION_SCHEMA,
+        LEASE_RECOVERY_SCHEMA,
+        include_str!("migrations/006_retry_and_ttl.sql"),
+    ] {
+        tx.execute_batch(schema).unwrap();
+    }
+    tx.pragma_update(None, "user_version", 6).unwrap();
+    tx.commit().unwrap();
+    connection
+}
+
 #[test]
-fn store_migrates_v1_to_v6_without_losing_messages() {
+fn store_migrates_v6_to_v7_registering_existing_namespaces() {
+    use rusqlite::types::Value;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.db");
+    let connection = version_six_database(&path);
+    connection.execute_batch(
+        "INSERT INTO queues VALUES ('veyra', 'work'), ('quantabudget', 'exports');
+         INSERT INTO topics VALUES ('veyra', 'work'), ('integrations', 'events');
+         INSERT INTO messages (
+             id, namespace, target_kind, target_name, subject, content_type, payload,
+             headers_json, accepted_at_unix_ms, deduplication_key, ttl_ms, expires_at_unix_ms
+         ) VALUES
+             (11, 'quantabudget', 'queue', 'exports', 'work.started', 'text/plain', X'01', '[]', 1000, 'export-11', 60000, 61000),
+             (12, 'quantabudget', 'queue', 'exports', 'work.started', 'text/plain', X'02', '[]', 2000, NULL, NULL, NULL),
+             (13, 'quantabudget', 'queue', 'exports', 'work.started', 'text/plain', X'03', '[]', 3000, NULL, NULL, NULL),
+             (14, 'quantabudget', 'queue', 'exports', 'work.started', 'text/plain', X'04', '[]', 4000, NULL, NULL, NULL),
+             (15, 'historical', 'topic', 'archive', 'work.started', 'text/plain', X'05', '[]', 5000, NULL, NULL, NULL);
+         INSERT INTO deliveries (
+             id, namespace, message_id, target_kind, target_name, state, attempt_count,
+             available_at_unix_ms, lease_token, lease_expires_at_unix_ms, completed_at_unix_ms,
+             dead_letter_reason, dead_lettered_at_unix_ms
+         ) VALUES
+             (21, 'quantabudget', 11, 'queue', 'exports', 'leased', 2, 1000, X'00112233445546778899AABBCCDDEEFF', 31000, NULL, NULL, NULL),
+             (22, 'quantabudget', 12, 'queue', 'exports', 'available', 0, 2000, NULL, NULL, NULL, NULL, NULL),
+             (23, 'quantabudget', 13, 'queue', 'exports', 'completed', 1, 3000, NULL, NULL, 3500, NULL, NULL),
+             (24, 'quantabudget', 14, 'queue', 'exports', 'dead_lettered', 5, 4000, NULL, NULL, NULL, 'max_attempts', 4500);
+         INSERT INTO publish_deduplication VALUES ('quantabudget', 'queue', 'exports', 'export-11', 11);",
+    ).unwrap();
+
+    let snapshot = |connection: &Connection| {
+        [
+            "SELECT * FROM queues ORDER BY namespace, name",
+            "SELECT * FROM topics ORDER BY namespace, name",
+            "SELECT * FROM messages ORDER BY id",
+            "SELECT * FROM deliveries ORDER BY id",
+            "SELECT * FROM publish_deduplication ORDER BY namespace, target_kind, target_name, deduplication_key",
+        ]
+        .map(|sql| {
+            let mut statement = connection.prepare(sql).unwrap();
+            let columns = statement.column_count();
+            statement
+                .query_map([], |row| (0..columns).map(|index| row.get::<_, Value>(index)).collect())
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<Vec<Value>>>>()
+                .unwrap()
+        })
+    };
+    let before = snapshot(&connection);
+    drop(connection);
+
+    for _ in 0..2 {
+        let store = SqliteMessageStore::open(&path).unwrap();
+        let connection = &store.connection;
+        assert_eq!(
+            connection
+                .pragma_query_one::<i64>(None, "user_version")
+                .unwrap(),
+            7
+        );
+        let names = connection
+            .prepare("SELECT name FROM namespaces ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            names,
+            ["historical", "integrations", "quantabudget", "veyra"]
+        );
+        assert_eq!(snapshot(connection), before);
+    }
+}
+
+#[test]
+fn namespace_migration_rolls_back_invalid_historical_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.db");
+    let connection = version_six_database(&path);
+    connection
+        .execute_batch("INSERT INTO queues VALUES ('veyra', 'jobs'), ('InvalidNamespace', 'jobs');")
+        .unwrap();
+    drop(connection);
+
+    assert!(matches!(
+        SqliteMessageStore::open(&path),
+        Err(StoreError::Migration(_))
+    ));
+
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(
+        connection
+            .pragma_query_one::<i64>(None, "user_version")
+            .unwrap(),
+        6
+    );
+    let queue_exists: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM queues WHERE namespace = 'InvalidNamespace' AND name = 'jobs')",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert!(queue_exists);
+    let new_objects: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'namespaces' OR type = 'trigger'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(new_objects, 0);
+}
+
+#[test]
+fn store_migrates_v1_to_v7_without_losing_messages() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -177,7 +312,7 @@ fn store_migrates_v1_to_v6_without_losing_messages() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     for table in [
         "messages",
         "queues",
@@ -215,7 +350,7 @@ fn store_migrates_v1_to_v6_without_losing_messages() {
 }
 
 #[test]
-fn store_migrates_v2_to_v6_without_losing_existing_data() {
+fn store_migrates_v2_to_v7_without_losing_existing_data() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -265,7 +400,7 @@ fn store_migrates_v2_to_v6_without_losing_existing_data() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     for sql in [
         "SELECT COUNT(*) FROM deliveries",
         "SELECT COUNT(*) FROM publish_deduplication",
@@ -328,6 +463,8 @@ fn broker_resources_are_unique_within_their_scope() {
     let veyra: EntityName = "veyra".parse().unwrap();
     let quantabudget: EntityName = "quantabudget".parse().unwrap();
     let jobs: EntityName = "jobs".parse().unwrap();
+    store.create_namespace(&veyra).unwrap();
+    store.create_namespace(&quantabudget).unwrap();
     let veyra_queue = EntityKey::new(veyra.clone(), PublishTarget::Queue(jobs.clone()));
     let veyra_topic = EntityKey::new(veyra.clone(), PublishTarget::Topic(jobs.clone()));
     let quantabudget_queue =
@@ -390,6 +527,7 @@ fn subscription_creation_is_atomic_and_invalid_data_is_rejected() {
     );
     let namespace = definition.key().namespace();
     let topic = definition.key().topic();
+    store.create_namespace(namespace).unwrap();
     store
         .create_entity(&EntityKey::new(
             namespace.clone(),
@@ -457,6 +595,10 @@ fn stored_message_survives_database_reopen() {
     let namespace = "veyra".parse().unwrap();
     let other_namespace = "quantabudget".parse().unwrap();
     let mut previous_id = 0;
+    SqliteMessageStore::open(&path)
+        .unwrap()
+        .create_namespace(&namespace)
+        .unwrap();
 
     for target in [
         PublishTarget::Topic("work".parse().unwrap()),
@@ -497,6 +639,7 @@ fn store_rejects_invalid_persisted_message_data() {
     let namespace = "veyra".parse().unwrap();
     let message = message(PublishTarget::Topic("work".parse().unwrap()), Bytes::new());
     let mut store = SqliteMessageStore::open(&path).unwrap();
+    store.create_namespace(&namespace).unwrap();
     let stored = store.insert_message(&namespace, message).unwrap();
     let id = stored.id();
     let sql_id = i64::try_from(id.as_u64()).unwrap();
@@ -604,6 +747,7 @@ fn message_store_actor_handles_concurrent_commands_and_shuts_down() {
         .expect("startup timed out")
         .unwrap();
         let namespace: EntityName = "veyra".parse().unwrap();
+        handle.create_namespace(namespace.clone()).await.unwrap();
         let topic = message(
             PublishTarget::Topic("work".parse().unwrap()),
             Bytes::from_static(b"topic"),
@@ -688,6 +832,7 @@ fn message_store_actor_serializes_resource_creation() {
             let key = EntityKey::new(namespace.clone(), PublishTarget::Topic(topic.clone()));
 
             timeout(deadline, async {
+                handle.create_namespace(namespace.clone()).await.unwrap();
                 assert!(!handle.entity_exists(key.clone()).await.unwrap());
                 handle.create_entity(key.clone()).await.unwrap();
                 assert!(handle.entity_exists(key).await.unwrap());
@@ -734,6 +879,7 @@ fn benchmark_single_message_commits() {
     let path = directory.path().join("spool.db");
     let mut store = SqliteMessageStore::open(&path).unwrap();
     let namespace = "veyra".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
     let message = message(
         PublishTarget::Queue("exports".parse().unwrap()),
         Bytes::from(vec![0_u8; PAYLOAD_BYTES]),

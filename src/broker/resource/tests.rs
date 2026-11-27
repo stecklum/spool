@@ -69,6 +69,7 @@ fn subscriptions_preserve_filters_and_match_subjects() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let mut store = SqliteMessageStore::open(&path).unwrap();
+    store.create_namespace(&namespace).unwrap();
     store
         .create_entity(&EntityKey::new(
             namespace.clone(),

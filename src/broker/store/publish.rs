@@ -10,6 +10,7 @@ use crate::broker::{
 use super::{
     InsertedMessage, SqliteMessageStore, StoreError, get_message_on, insert_message_on,
     message_id_from_sql, message_id_to_sql,
+    namespaces::require_namespace,
     resources::{entity_exists_on, load_subscriptions},
 };
 
@@ -31,6 +32,7 @@ impl SqliteMessageStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(StoreError::Publish)?;
+        require_namespace(&tx, namespace)?;
         let key = message.metadata().deduplication_key().as_deref();
         if let Some(key) = key
             && let Some(receipt) = existing_receipt(&tx, namespace, &message, key)?

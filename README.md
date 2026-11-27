@@ -105,13 +105,25 @@ export SPOOL_API_TOKEN="$(openssl rand -hex 32)"
 cargo run
 ```
 
-Verwende in den weiteren Terminals dieselbe Bind-Adresse und denselben API-Token. Lege einmal die Queue an.
+Verwende in den weiteren Terminals dieselbe Bind-Adresse und denselben API-Token. Registriere bei einer neuen Datenbank zuerst den Namespace `demo` und lege darin die Queue `jobs` an.
 
 ```sh
+curl -i http://127.0.0.1:3000/v1/namespaces \
+  -H "Authorization: Bearer $SPOOL_API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"demo"}'
+
 curl -i http://127.0.0.1:3000/v1/namespaces/demo/queues \
   -H "Authorization: Bearer $SPOOL_API_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"name":"jobs"}'
+```
+
+Die Queues im Namespace kannst du paginiert abfragen.
+
+```sh
+curl -s 'http://127.0.0.1:3000/v1/namespaces/demo/queues?limit=10' \
+  -H "Authorization: Bearer $SPOOL_API_TOKEN"
 ```
 
 Veröffentliche zunächst ohne Consumer.

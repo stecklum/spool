@@ -71,6 +71,7 @@ fn publishing_to_queue_creates_exactly_one_delivery() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
     let namespace: EntityName = "quantabudget".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
     let target = PublishTarget::Queue("exports".parse().unwrap());
     store
         .create_entity(&EntityKey::new(namespace.clone(), target.clone()))
@@ -141,6 +142,7 @@ fn topic_publish_creates_deliveries_only_for_matching_subscriptions() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
     let namespace: EntityName = "veyra".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
     let target = create_topic(
         &mut store,
         &namespace,
@@ -251,6 +253,7 @@ fn publish_deduplication_survives_reopen_and_subscription_changes() {
     let path = directory.path().join("spool.db");
     let mut store = SqliteMessageStore::open(&path).unwrap();
     let namespace: EntityName = "veyra".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
     let target = create_topic(&mut store, &namespace, "work", &[("audit", &["*"])]);
     let key = Some("work-check-123");
     let original = message(target.clone(), b"\0work", key);
@@ -299,6 +302,7 @@ fn publish_deduplication_survives_reopen_and_subscription_changes() {
 
     let other_target = create_topic(&mut store, &namespace, "goals", &[("audit", &["*"])]);
     let other_namespace = "quantabudget".parse().unwrap();
+    store.create_namespace(&other_namespace).unwrap();
     let other_namespace_target =
         create_topic(&mut store, &other_namespace, "work", &[("audit", &["*"])]);
     let same_named_queue = PublishTarget::Queue("work".parse().unwrap());
@@ -343,6 +347,7 @@ fn publish_rolls_back_message_deliveries_and_deduplication() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
     let namespace: EntityName = "veyra".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
     let target = create_topic(
         &mut store,
         &namespace,
@@ -417,6 +422,7 @@ fn message_store_actor_deduplicates_concurrent_publishes() {
             .expect("storage worker startup timed out")
             .unwrap();
         let receipt = timeout(deadline, async {
+            handle.create_namespace(namespace.clone()).await.unwrap();
             handle
                 .create_entity(EntityKey::new(namespace.clone(), target))
                 .await
@@ -501,6 +507,7 @@ fn benchmark_transactional_publishing() {
     for (index, (label, delivery_count, unique_key)) in workloads.into_iter().enumerate() {
         let path = directory.path().join(format!("workload-{index}.db"));
         let mut store = SqliteMessageStore::open(&path).unwrap();
+        store.create_namespace(&namespace).unwrap();
         let mode: String = store
             .connection
             .pragma_query_one(None, "journal_mode")
@@ -595,6 +602,7 @@ fn publish_preserves_original_ttl_across_deduplication_and_restart() {
     let path = directory.path().join("spool.db");
     let mut store = SqliteMessageStore::open(&path).unwrap();
     let namespace: EntityName = "veyra".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
     let target = PublishTarget::Queue("jobs".parse().unwrap());
     store
         .create_entity(&EntityKey::new(namespace.clone(), target.clone()))

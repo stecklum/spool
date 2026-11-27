@@ -7,11 +7,11 @@ use serde::{Deserialize, Serialize};
 use crate::broker::{
     delivery::{DeadLetter, DeliveryId, DeliveryTarget, Lease, LeaseToken, LeasedDelivery},
     message::{
-        MAX_PAYLOAD_BYTES, MessageError, MessageHeaders, MessageMetadata, MessageTtl, NewMessage,
-        PublishTarget, StoredMessage,
+        EntityName, MAX_PAYLOAD_BYTES, MessageError, MessageHeaders, MessageMetadata, MessageTtl,
+        NewMessage, PublishTarget, StoredMessage,
     },
     publish::PublishOutcome,
-    resource::SubscriptionDefinition,
+    resource::{Page, SubscriptionDefinition},
 };
 
 use super::error::ApiError;
@@ -264,6 +264,50 @@ impl TryFrom<DeadLetter> for DeadLetterDto {
 #[serde(deny_unknown_fields)]
 pub(super) struct NameDto {
     pub(super) name: String,
+}
+
+impl From<EntityName> for NameDto {
+    fn from(name: EntityName) -> Self {
+        Self {
+            name: name.as_str().to_owned(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PageQuery {
+    #[serde(default = "default_page_limit")]
+    limit: usize,
+    after: Option<String>,
+}
+
+fn default_page_limit() -> usize {
+    50
+}
+
+impl PageQuery {
+    pub(super) fn into_parameters(self) -> Result<(Option<EntityName>, usize), ApiError> {
+        let after = self.after.as_deref().map(str::parse).transpose()?;
+        Ok((after, self.limit))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct NamePageResponse {
+    items: Vec<NameDto>,
+    next_after: Option<String>,
+}
+
+impl From<Page<EntityName>> for NamePageResponse {
+    fn from(page: Page<EntityName>) -> Self {
+        let (items, next_after) = page.into_parts();
+        Self {
+            items: items.into_iter().map(NameDto::from).collect(),
+            next_after: next_after.map(|name| name.as_str().to_owned()),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]

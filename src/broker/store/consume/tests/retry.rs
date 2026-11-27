@@ -83,7 +83,7 @@ fn assert_empty(store: &mut SqliteMessageStore, ns: &EntityName, target: &Delive
 }
 
 #[test]
-fn store_migrates_v5_to_v6_preserving_existing_deliveries() {
+fn store_migrates_v5_to_v7_preserving_existing_deliveries() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -158,7 +158,7 @@ fn store_migrates_v5_to_v6_preserving_existing_deliveries() {
             .connection
             .pragma_query_one::<i64>(None, "user_version")
             .unwrap(),
-        6
+        7
     );
     for (id, sql_id, previous) in &fixtures {
         assert!(delivery_state(&store.connection, *id).as_ref() == Some(previous));
@@ -212,6 +212,7 @@ fn abandon_schedules_exponential_retries_until_dead_lettered() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
     let namespace: EntityName = "veyra".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
     let (target, delivery_target) = create_queue(&mut store, &namespace, "jobs");
     for (payload, complete_final) in [(&b"poison"[..], false), (&b"works"[..], true)] {
         let (id, message_id, _) =
@@ -269,6 +270,7 @@ fn expired_leases_follow_retry_policy_across_restart() {
     let path = directory.path().join("spool.db");
     let mut store = SqliteMessageStore::open(&path).unwrap();
     let namespace: EntityName = "veyra".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
     let (target, delivery_target) = create_queue(&mut store, &namespace, "jobs");
     let (id, _, _) = publish_queue_at(&mut store, &namespace, &target, b"lease", 90_000);
     let first = receive_at(&mut store, &namespace, &delivery_target, 100_000);
@@ -375,6 +377,7 @@ fn message_ttl_prevents_delivery_and_caps_lease_expiration() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
     let namespace: EntityName = "veyra".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
     let target = create_topic(
         &mut store,
         &namespace,
@@ -508,6 +511,7 @@ fn receive_rolls_back_retry_and_ttl_changes_on_failure() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
     let namespace: EntityName = "veyra".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
     let (target, delivery_target) = create_queue(&mut store, &namespace, "jobs");
 
     let (b, _, _) = publish_queue_at(&mut store, &namespace, &target, b"lease expired", 90_000);
@@ -579,6 +583,8 @@ fn message_store_actor_lists_dead_letters_in_target_scope() {
     let mut store = SqliteMessageStore::open(&path).unwrap();
     let namespace: EntityName = "veyra".parse().unwrap();
     let foreign: EntityName = "quantabudget".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
+    store.create_namespace(&foreign).unwrap();
     let (target, queue) = create_queue(&mut store, &namespace, "jobs");
     let (other_target, other_queue) = create_queue(&mut store, &namespace, "exports");
     create_queue(&mut store, &foreign, "jobs");

@@ -130,6 +130,16 @@ impl From<ResourceError> for ApiError {
 impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
         match error {
+            StoreError::NamespaceNotFound => Self::new(
+                StatusCode::NOT_FOUND,
+                "namespace_not_found",
+                "The namespace does not exist.",
+            ),
+            StoreError::NamespaceAlreadyExists => Self::new(
+                StatusCode::CONFLICT,
+                "namespace_already_exists",
+                "The namespace already exists.",
+            ),
             StoreError::TargetNotFound => Self::new(
                 StatusCode::NOT_FOUND,
                 "target_not_found",
@@ -162,7 +172,8 @@ impl From<StoreError> for ApiError {
             ),
             StoreError::InvalidReceiveLimit
             | StoreError::InvalidReceiveWait
-            | StoreError::InvalidDeadLetterLimit => Self::invalid_request(),
+            | StoreError::InvalidDeadLetterLimit
+            | StoreError::InvalidPageLimit => Self::invalid_request(),
             StoreError::WorkerStopped | StoreError::WorkerPanicked => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "broker_unavailable",

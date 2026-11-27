@@ -5,10 +5,13 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use crate::broker::{
     delivery::DeliveryTarget,
     message::{EntityName, PublishTarget},
-    resource::{EntityKey, ResourceError, SubscriptionDefinition, SubscriptionKey},
+    resource::{EntityKey, Page, ResourceError, SubscriptionDefinition, SubscriptionKey},
 };
 
-use super::{SqliteMessageStore, StoreError};
+use super::{
+    SqliteMessageStore, StoreError,
+    namespaces::{page_fetch_limit, query_name_page, require_namespace},
+};
 
 const INSERT_QUEUE: &str = include_str!("scripts/insert_queue.sql");
 const INSERT_TOPIC: &str = include_str!("scripts/insert_topic.sql");
@@ -18,8 +21,56 @@ const SUBSCRIPTION_EXISTS: &str = include_str!("scripts/subscription_exists.sql"
 const INSERT_SUBSCRIPTION: &str = include_str!("scripts/insert_subscription.sql");
 const INSERT_FILTER: &str = include_str!("scripts/insert_subscription_filter.sql");
 const LIST_SUBSCRIPTIONS: &str = include_str!("scripts/list_subscriptions.sql");
+const LIST_QUEUES: &str = include_str!("scripts/list_queues.sql");
+const LIST_TOPICS: &str = include_str!("scripts/list_topics.sql");
 
 impl SqliteMessageStore {
+    pub(crate) fn list_queues(
+        &mut self,
+        namespace: &EntityName,
+        after: Option<&EntityName>,
+        limit: usize,
+    ) -> Result<Page<EntityName>, StoreError> {
+        self.list_entities(LIST_QUEUES, namespace, after, limit)
+    }
+
+    pub(crate) fn list_topics(
+        &mut self,
+        namespace: &EntityName,
+        after: Option<&EntityName>,
+        limit: usize,
+    ) -> Result<Page<EntityName>, StoreError> {
+        self.list_entities(LIST_TOPICS, namespace, after, limit)
+    }
+
+    fn list_entities(
+        &mut self,
+        sql: &str,
+        namespace: &EntityName,
+        after: Option<&EntityName>,
+        limit: usize,
+    ) -> Result<Page<EntityName>, StoreError> {
+        let fetch_limit = page_fetch_limit(limit)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(StoreError::ReadResource)?;
+        require_namespace(&tx, namespace)?;
+        let page = query_name_page(
+            &tx,
+            sql,
+            params![
+                namespace.as_str(),
+                after.map_or("", EntityName::as_str),
+                fetch_limit
+            ],
+            limit,
+            StoreError::ReadResource,
+        )?;
+        tx.commit().map_err(StoreError::ReadResource)?;
+        Ok(page)
+    }
+
     pub(crate) fn create_entity(&mut self, key: &EntityKey) -> Result<(), StoreError> {
         let sql = match key.target() {
             PublishTarget::Queue(_) => INSERT_QUEUE,
@@ -29,6 +80,7 @@ impl SqliteMessageStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(StoreError::WriteResource)?;
+        require_namespace(&tx, key.namespace())?;
 
         let inserted = tx
             .execute(
@@ -71,6 +123,7 @@ impl SqliteMessageStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(StoreError::WriteResource)?;
 
+        require_namespace(&tx, key.namespace())?;
         require_topic(&tx, key.namespace(), key.topic())?;
 
         let inserted = tx
@@ -115,6 +168,7 @@ impl SqliteMessageStore {
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(StoreError::ReadResource)?;
 
+        require_namespace(&tx, namespace)?;
         let subscriptions = load_subscriptions(&tx, namespace, topic)?;
         tx.commit().map_err(StoreError::ReadResource)?;
 
@@ -127,6 +181,7 @@ pub(super) fn require_delivery_target(
     namespace: &EntityName,
     target: &DeliveryTarget,
 ) -> Result<(), StoreError> {
+    require_namespace(connection, namespace)?;
     let exists = match target {
         DeliveryTarget::Queue(queue) => {
             resource_exists_on(connection, QUEUE_EXISTS, namespace, queue.as_str())?

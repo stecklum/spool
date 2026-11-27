@@ -108,7 +108,7 @@ fn publish_queue_at(
 }
 
 #[test]
-fn store_migrates_v3_to_v6_preserving_available_deliveries() {
+fn store_migrates_v3_to_v7_preserving_available_deliveries() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -180,7 +180,7 @@ fn store_migrates_v3_to_v6_preserving_available_deliveries() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     let deduplicated_id: i64 = store
         .connection
         .query_row(
@@ -228,6 +228,7 @@ fn receive_reserves_next_available_queue_delivery() {
     let target = PublishTarget::Queue(queue.clone());
     let delivery_target = DeliveryTarget::Queue(queue);
     for ns in [&namespace, &other_namespace] {
+        store.create_namespace(ns).unwrap();
         store
             .create_entity(&EntityKey::new(ns.clone(), target.clone()))
             .unwrap();
@@ -284,7 +285,7 @@ fn receive_reserves_next_available_queue_delivery() {
         store.receive_with_clock(&"unknown".parse().unwrap(), &delivery_target, || time(
             100_000
         )),
-        Err(StoreError::TargetNotFound)
+        Err(StoreError::NamespaceNotFound)
     ));
 }
 
@@ -295,6 +296,7 @@ fn subscription_consumers_settle_deliveries_independently() {
     let namespace: EntityName = "veyra".parse().unwrap();
     let topic: EntityName = "work".parse().unwrap();
     let target = PublishTarget::Topic(topic.clone());
+    store.create_namespace(&namespace).unwrap();
     store
         .create_entity(&EntityKey::new(namespace.clone(), target.clone()))
         .unwrap();
@@ -349,6 +351,7 @@ fn complete_requires_current_unexpired_lease() {
     let queue: EntityName = "exports".parse().unwrap();
     let target = PublishTarget::Queue(queue.clone());
     let delivery_target = DeliveryTarget::Queue(queue);
+    store.create_namespace(&namespace).unwrap();
     store
         .create_entity(&EntityKey::new(namespace.clone(), target.clone()))
         .unwrap();
@@ -424,6 +427,7 @@ fn receive_rolls_back_when_message_reconstruction_fails() {
     let queue: EntityName = "exports".parse().unwrap();
     let target = PublishTarget::Queue(queue.clone());
     let delivery_target = DeliveryTarget::Queue(queue);
+    store.create_namespace(&namespace).unwrap();
     store
         .create_entity(&EntityKey::new(namespace.clone(), target.clone()))
         .unwrap();
@@ -478,6 +482,7 @@ fn message_store_actor_prevents_duplicate_delivery_reservations() {
             .expect("storage startup timed out")
             .unwrap();
         let (id, message_id) = timeout(deadline, async {
+            handle.create_namespace(namespace.clone()).await.unwrap();
             handle
                 .create_entity(EntityKey::new(namespace.clone(), target))
                 .await
@@ -540,7 +545,7 @@ fn create_queue(
 }
 
 #[test]
-fn store_migrates_v4_to_v6_preserving_delivery_states() {
+fn store_migrates_v4_to_v7_preserving_delivery_states() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -619,7 +624,7 @@ fn store_migrates_v4_to_v6_preserving_delivery_states() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     for name in [
         "deliveries_expired_queue",
         "deliveries_expired_subscription",
@@ -652,6 +657,7 @@ fn renew_extends_only_the_current_unexpired_lease() {
     let mut store = SqliteMessageStore::open(&path).unwrap();
     let namespace: EntityName = "veyra".parse().unwrap();
     let foreign: EntityName = "quantabudget".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
     let (target, delivery_target) = create_queue(&mut store, &namespace, "exports");
     let (id, _, _) = publish_queue_at(&mut store, &namespace, &target, b"work", 90_000);
     let (available_id, _, _) =
@@ -712,6 +718,7 @@ fn abandon_releases_delivery_and_fences_previous_lease() {
     let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
     let namespace: EntityName = "veyra".parse().unwrap();
     let foreign: EntityName = "quantabudget".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
     let (target, delivery_target) = create_queue(&mut store, &namespace, "exports");
     let (id, message_id, _) = publish_queue_at(&mut store, &namespace, &target, b"work", 90_000);
     let first = store
@@ -796,8 +803,10 @@ fn receive_recovers_expired_leases_in_target_scope() {
     let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
     let namespace: EntityName = "veyra".parse().unwrap();
     let foreign: EntityName = "quantabudget".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
     let (target, delivery_target) = create_queue(&mut store, &namespace, "exports");
     let (other_target, other_delivery_target) = create_queue(&mut store, &namespace, "other");
+    store.create_namespace(&foreign).unwrap();
     let (foreign_target, foreign_delivery_target) = create_queue(&mut store, &foreign, "exports");
 
     let (id, message_id, _) =
@@ -919,6 +928,7 @@ fn receive_rolls_back_recovery_when_reservation_fails() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
     let namespace: EntityName = "veyra".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
     let (target, delivery_target) = create_queue(&mut store, &namespace, "exports");
     let (id, message_id, original) =
         publish_queue_at(&mut store, &namespace, &target, b"work", 90_000);
@@ -972,6 +982,7 @@ fn concurrent_settlement_preserves_valid_lease_transitions() {
             .expect("storage startup timed out")
             .unwrap();
         let outcomes = timeout(deadline, async {
+            handle.create_namespace(namespace.clone()).await.unwrap();
             let reserve = async |queue: &str| {
                 let name: EntityName = queue.parse().unwrap();
                 let target = PublishTarget::Queue(name.clone());
@@ -1068,6 +1079,7 @@ fn renew_rolls_back_when_sqlite_update_fails() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
     let namespace = "veyra".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
     let (target, delivery_target) = create_queue(&mut store, &namespace, "exports");
     let (id, _, _) = publish_queue_at(&mut store, &namespace, &target, b"work", 90_000);
     let lease = receive_at(&mut store, &namespace, &delivery_target, 100_000).lease();
@@ -1096,6 +1108,7 @@ fn abandon_rolls_back_when_sqlite_update_fails() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = SqliteMessageStore::open(&directory.path().join("spool.db")).unwrap();
     let namespace = "veyra".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
     let (target, delivery_target) = create_queue(&mut store, &namespace, "exports");
     let (id, _, _) = publish_queue_at(&mut store, &namespace, &target, b"work", 90_000);
     let lease = receive_at(&mut store, &namespace, &delivery_target, 100_000).lease();

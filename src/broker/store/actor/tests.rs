@@ -34,9 +34,11 @@ fn worker_drains_queued_inserts_on_channel_close() {
     assert_eq!(receiver.len(), payloads.len());
 
     let worker_path = path.clone();
+    let worker_namespace = namespace.clone();
     let worker = MessageStoreWorker {
         thread: thread::spawn(move || {
-            let store = SqliteMessageStore::open(&worker_path).unwrap();
+            let mut store = SqliteMessageStore::open(&worker_path).unwrap();
+            store.create_namespace(&worker_namespace).unwrap();
             run_commands(store, receiver, &Notify::new());
         }),
     };
@@ -87,6 +89,7 @@ fn abandoned_receive_response_is_recovered_after_restart() {
             .unwrap()
             .unwrap();
         let message_id = timeout(deadline, async {
+            handle.create_namespace(namespace.clone()).await.unwrap();
             handle
                 .create_entity(EntityKey::new(namespace.clone(), target))
                 .await

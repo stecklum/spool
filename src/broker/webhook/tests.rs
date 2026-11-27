@@ -50,6 +50,7 @@ impl Fixture {
         let namespace: EntityName = "veyra".parse().unwrap();
         let queue: EntityName = "integrations".parse().unwrap();
         let publish_target = PublishTarget::Queue(queue.clone());
+        store.create_namespace(namespace.clone()).await.unwrap();
         store
             .create_entity(EntityKey::new(namespace.clone(), publish_target.clone()))
             .await

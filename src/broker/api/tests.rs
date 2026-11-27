@@ -158,6 +158,15 @@ impl HttpBroker {
             .unwrap()
     }
 
+    async fn namespace(&self, name: &str) {
+        assert_eq!(
+            self.post("/v1/namespaces", json!({"name": name}))
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+    }
+
     async fn queue(&self, namespace: &str, name: &str) {
         assert_eq!(
             self.post(
@@ -202,10 +211,122 @@ async fn assert_api_error(response: Response, status: StatusCode, code: &str) ->
 }
 
 #[tokio::test]
+async fn broker_api_manages_namespaces_and_lists_resources() {
+    const NAMESPACES: &str = "/v1/namespaces";
+    const QUEUES: &str = "/v1/namespaces/demo/queues";
+    const TOPICS: &str = "/v1/namespaces/demo/topics";
+
+    let directory = tempfile::tempdir().unwrap();
+    let broker = HttpBroker::start(&directory.path().join("spool.db")).await;
+    assert_api_error(
+        broker
+            .client
+            .get(broker.url(NAMESPACES))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+    )
+    .await;
+    assert_api_error(
+        broker.post(QUEUES, json!({"name": "jobs"})).await,
+        StatusCode::NOT_FOUND,
+        "namespace_not_found",
+    )
+    .await;
+    let demo = json!({"name": "demo"});
+    let created = broker.post(NAMESPACES, demo.clone()).await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    assert_eq!(created.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(created.json::<Value>().await.unwrap(), demo);
+    assert_api_error(
+        broker.post(NAMESPACES, demo.clone()).await,
+        StatusCode::CONFLICT,
+        "namespace_already_exists",
+    )
+    .await;
+    assert_api_error(
+        broker
+            .request(Method::GET, "/v1/namespaces/missing")
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::NOT_FOUND,
+        "namespace_not_found",
+    )
+    .await;
+    assert_api_error(
+        broker
+            .request(Method::GET, "/v1/namespaces/missing/topics")
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::NOT_FOUND,
+        "namespace_not_found",
+    )
+    .await;
+    broker.namespace("analytics").await;
+    broker.queue("demo", "jobs").await;
+    broker.queue("demo", "exports").await;
+    assert_eq!(
+        broker.post(TOPICS, json!({"name": "work"})).await.status(),
+        StatusCode::CREATED
+    );
+
+    for (route, expected) in [
+        ("/v1/namespaces/demo", demo),
+        (
+            "/v1/namespaces?limit=1",
+            json!({"items": [{"name": "analytics"}], "nextAfter": "analytics"}),
+        ),
+        (
+            "/v1/namespaces?after=analytics&limit=1",
+            json!({"items": [{"name": "demo"}], "nextAfter": null}),
+        ),
+        (
+            "/v1/namespaces/demo/queues?limit=1",
+            json!({"items": [{"name": "exports"}], "nextAfter": "exports"}),
+        ),
+        (
+            "/v1/namespaces/demo/queues?after=exports",
+            json!({"items": [{"name": "jobs"}], "nextAfter": null}),
+        ),
+        (
+            TOPICS,
+            json!({"items": [{"name": "work"}], "nextAfter": null}),
+        ),
+    ] {
+        let response = broker.request(Method::GET, route).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.json::<Value>().await.unwrap(), expected);
+    }
+    for query in [
+        "after=Invalid",
+        "after=",
+        "limit=0",
+        "limit=101",
+        "limit=abc",
+        "limit=1&limit=2",
+        "offset=1",
+    ] {
+        let response = broker
+            .request(Method::GET, &format!("{NAMESPACES}?{query}"))
+            .send()
+            .await
+            .unwrap();
+        assert_api_error(response, StatusCode::BAD_REQUEST, "invalid_request").await;
+    }
+    broker.stop().await;
+}
+
+#[tokio::test]
 async fn broker_api_protects_operations_and_bounds_request_bodies() {
     let directory = tempfile::tempdir().unwrap();
     let db = directory.path().join("spool.db");
     let broker = HttpBroker::start(&db).await;
+    broker.namespace("demo").await;
     broker.queue("demo", "jobs").await;
     assert_eq!(
         broker
@@ -304,7 +425,9 @@ async fn broker_api_protects_operations_and_bounds_request_bodies() {
 async fn broker_api_creates_resources_and_rejects_scope_conflicts() {
     let directory = tempfile::tempdir().unwrap();
     let broker = HttpBroker::start(&directory.path().join("spool.db")).await;
+    broker.namespace("demo").await;
     broker.queue("demo", "jobs").await;
+    broker.namespace("other").await;
     broker.queue("other", "jobs").await;
     assert_api_error(
         broker
@@ -384,6 +507,7 @@ async fn broker_api_publishes_binary_messages_and_reuses_receipts() {
     let directory = tempfile::tempdir().unwrap();
     let db = directory.path().join("spool.db");
     let broker = HttpBroker::start(&db).await;
+    broker.namespace("demo").await;
     broker.queue("demo", "jobs").await;
     let mut request = valid_publish();
     request["deduplicationKey"] = json!("stable-key");
@@ -460,6 +584,7 @@ fn settlement_path(namespace: &str, id: &str, operation: &str) -> String {
 async fn broker_api_receives_renews_and_completes_delivery() {
     let directory = tempfile::tempdir().unwrap();
     let broker = HttpBroker::start(&directory.path().join("spool.db")).await;
+    broker.namespace("demo").await;
     broker.queue("demo", "jobs").await;
     let mut message = valid_publish();
     message["ttlMs"] = json!(10_000);
@@ -564,7 +689,9 @@ async fn broker_api_abandons_deliveries_and_lists_dead_letters() {
     let directory = tempfile::tempdir().unwrap();
     let db = directory.path().join("spool.db");
     let broker = HttpBroker::start(&db).await;
+    broker.namespace("demo").await;
     broker.queue("demo", "jobs").await;
+    broker.namespace("other").await;
     broker.queue("other", "jobs").await;
     let publication = ok_json(
         broker.post(DEMO_PUBLISH, valid_publish()).await,
@@ -748,6 +875,7 @@ async fn broker_api_wakes_waiting_consumers_and_releases_capacity() {
 
     let directory = tempfile::tempdir().unwrap();
     let broker = HttpBroker::start(&directory.path().join("spool.db")).await;
+    broker.namespace("demo").await;
     broker.queue("demo", "jobs").await;
     let mut waiters = JoinSet::new();
     let mut query = queue_query();

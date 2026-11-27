@@ -101,6 +101,9 @@ async fn prepare_webhook(
         .await
     {
         Ok(()) => {}
+        Err(StoreError::NamespaceNotFound) => {
+            return Err(io::Error::other("configured webhook namespace does not exist").into());
+        }
         Err(StoreError::TargetNotFound) => {
             return Err(io::Error::other("configured webhook target does not exist").into());
         }

@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Path, Request, State},
+    extract::{
+        DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Path, Query, Request, State,
+    },
     http::{HeaderValue, StatusCode, header::CACHE_CONTROL, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -77,8 +79,16 @@ fn router_with_state(state: BrokerApiState, token: ApiToken) -> Router {
         shutdown: state.shutdown.clone(),
     };
     let protected = Router::new()
-        .route("/namespaces/{namespace}/queues", post(create_queue))
-        .route("/namespaces/{namespace}/topics", post(create_topic))
+        .route("/namespaces", post(create_namespace).get(list_namespaces))
+        .route("/namespaces/{namespace}", get(get_namespace))
+        .route(
+            "/namespaces/{namespace}/queues",
+            post(create_queue).get(list_queues),
+        )
+        .route(
+            "/namespaces/{namespace}/topics",
+            post(create_topic).get(list_topics),
+        )
         .route(
             "/namespaces/{namespace}/topics/{topic}/subscriptions",
             post(create_subscription).get(list_subscriptions),
@@ -168,10 +178,87 @@ impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for ApiPath
     }
 }
 
+struct ApiQuery<T>(T);
+
+impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for ApiQuery<T> {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let Query(value) = Query::<T>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| ApiError::invalid_request())?;
+        Ok(Self(value))
+    }
+}
+
 fn parse_namespace(value: &str) -> Result<EntityName, ApiError> {
     let namespace: EntityName = value.parse()?;
     tracing::Span::current().record("namespace", namespace.as_str());
     Ok(namespace)
+}
+
+async fn create_namespace(
+    State(state): State<BrokerApiState>,
+    ApiJson(request): ApiJson<NameDto>,
+) -> Result<(StatusCode, Json<NameDto>), ApiError> {
+    state
+        .store
+        .create_namespace(parse_namespace(&request.name)?)
+        .await?;
+    Ok((StatusCode::CREATED, Json(request)))
+}
+
+async fn get_namespace(
+    State(state): State<BrokerApiState>,
+    ApiPath(namespace): ApiPath<String>,
+) -> Result<Json<NameDto>, ApiError> {
+    let namespace = state
+        .store
+        .get_namespace(parse_namespace(&namespace)?)
+        .await?;
+    Ok(Json(namespace.into()))
+}
+
+async fn list_namespaces(
+    State(state): State<BrokerApiState>,
+    ApiQuery(query): ApiQuery<PageQuery>,
+) -> Result<Json<NamePageResponse>, ApiError> {
+    let (after, limit) = query.into_parameters()?;
+    Ok(Json(
+        state.store.list_namespaces(after, limit).await?.into(),
+    ))
+}
+
+async fn list_queues(
+    State(state): State<BrokerApiState>,
+    ApiPath(namespace): ApiPath<String>,
+    ApiQuery(query): ApiQuery<PageQuery>,
+) -> Result<Json<NamePageResponse>, ApiError> {
+    let namespace = parse_namespace(&namespace)?;
+    let (after, limit) = query.into_parameters()?;
+    Ok(Json(
+        state
+            .store
+            .list_queues(namespace, after, limit)
+            .await?
+            .into(),
+    ))
+}
+
+async fn list_topics(
+    State(state): State<BrokerApiState>,
+    ApiPath(namespace): ApiPath<String>,
+    ApiQuery(query): ApiQuery<PageQuery>,
+) -> Result<Json<NamePageResponse>, ApiError> {
+    let namespace = parse_namespace(&namespace)?;
+    let (after, limit) = query.into_parameters()?;
+    Ok(Json(
+        state
+            .store
+            .list_topics(namespace, after, limit)
+            .await?
+            .into(),
+    ))
 }
 
 async fn create_queue(

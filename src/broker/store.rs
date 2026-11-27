@@ -18,6 +18,7 @@ pub(crate) mod actor;
 mod consume;
 mod dead_letters;
 mod migrations;
+mod namespaces;
 mod publish;
 mod recovery;
 mod resources;
@@ -49,6 +50,11 @@ pub(crate) enum StoreError {
     WriteResource(Error),
     ReadResource(Error),
     ResourceAlreadyExists,
+    WriteNamespace(Error),
+    ReadNamespace(Error),
+    NamespaceAlreadyExists,
+    NamespaceNotFound,
+    InvalidPageLimit,
     TopicNotFound,
     TargetNotFound,
     NoMatchingSubscriptions,
@@ -110,6 +116,11 @@ impl Display for StoreError {
             Self::WriteResource(error) => write!(f, "failed to create broker resource: {error}"),
             Self::ReadResource(error) => write!(f, "failed to read broker resource: {error}"),
             Self::ResourceAlreadyExists => f.write_str("broker resource already exists"),
+            Self::WriteNamespace(error) => write!(f, "failed to create broker namespace: {error}"),
+            Self::ReadNamespace(error) => write!(f, "failed to read broker namespace: {error}"),
+            Self::NamespaceAlreadyExists => f.write_str("broker namespace already exists"),
+            Self::NamespaceNotFound => f.write_str("broker namespace not found"),
+            Self::InvalidPageLimit => f.write_str("page limit must be in 1..=100"),
             Self::TopicNotFound => f.write_str("topic not found in namespace"),
             Self::TargetNotFound => f.write_str("broker target not found in namespace"),
             Self::NoMatchingSubscriptions => {
@@ -158,6 +169,7 @@ impl std::error::Error for StoreError {
             Self::Open { source, .. } | Self::Configure { source, .. } => Some(source),
             Self::Migration(error) | Self::Insert(error) | Self::Read(error) => Some(error),
             Self::WriteResource(error) | Self::ReadResource(error) => Some(error),
+            Self::WriteNamespace(error) | Self::ReadNamespace(error) => Some(error),
             Self::Publish(error) | Self::Receive(error) | Self::Complete(error) => Some(error),
             Self::Renew(error) | Self::Abandon(error) | Self::ReadDeadLetters(error) => Some(error),
             Self::Retry(error) => Some(error),
@@ -174,6 +186,9 @@ impl std::error::Error for StoreError {
             Self::JournalMode { .. }
             | Self::UnsupportedSchemaVersion { .. }
             | Self::ResourceAlreadyExists
+            | Self::NamespaceAlreadyExists
+            | Self::NamespaceNotFound
+            | Self::InvalidPageLimit
             | Self::TopicNotFound
             | Self::TargetNotFound
             | Self::NoMatchingSubscriptions
@@ -391,6 +406,7 @@ impl SqliteMessageStore {
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(StoreError::Insert)?;
+        namespaces::require_namespace(&tx, namespace)?;
         let inserted = insert_message_on(&tx, namespace, &message)?;
         tx.commit().map_err(StoreError::Insert)?;
 

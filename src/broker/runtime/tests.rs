@@ -56,6 +56,18 @@ impl Runtime {
             .unwrap()
     }
 
+    async fn create_namespace(&self, name: &str) {
+        let response = self
+            .client
+            .post(self.url.join("v1/namespaces").unwrap())
+            .bearer_auth(TOKEN)
+            .json(&json!({"name": name}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
     async fn publish(&self, queue: &str) -> Value {
         let response = self
             .post(
@@ -124,6 +136,7 @@ async fn broker_runtime_starts_serves_and_shuts_down_cleanly() {
             .status(),
         StatusCode::NOT_FOUND
     );
+    runtime.create_namespace("demo").await;
     for queue in ["jobs", "webhook-jobs"] {
         assert_eq!(
             runtime.post("queues", json!({"name":queue})).await.status(),
@@ -246,6 +259,7 @@ async fn broker_runtime_checks_webhook_subscription_without_loading_filters() {
     let directory = tempfile::tempdir().unwrap();
     let db = directory.path().join("spool.db");
     let runtime = Runtime::start(&db, None).await;
+    runtime.create_namespace("demo").await;
     assert_eq!(
         runtime
             .post("topics", json!({"name":"work"}))
@@ -314,4 +328,94 @@ async fn broker_runtime_checks_webhook_subscription_without_loading_filters() {
     );
     runtime.shutdown.cancel();
     timeout(WAIT, runtime.task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn broker_runtime_preserves_namespace_registration_across_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("spool.db");
+    let runtime = Runtime::start(&db, None).await;
+    runtime.create_namespace("demo").await;
+    assert_eq!(
+        runtime
+            .post("queues", json!({"name": "jobs"}))
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    let published = runtime.publish("jobs").await;
+    runtime.shutdown.cancel();
+    timeout(WAIT, runtime.task).await.unwrap().unwrap().unwrap();
+    assert_database_released(&db);
+
+    let runtime = Runtime::start(&db, None).await;
+    for (route, expected) in [
+        ("v1/namespaces/demo", json!({"name": "demo"})),
+        (
+            "v1/namespaces/demo/queues",
+            json!({"items": [{"name": "jobs"}], "nextAfter": null}),
+        ),
+    ] {
+        let response = runtime
+            .client
+            .get(runtime.url.join(route).unwrap())
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<Value>().await.unwrap(), expected);
+    }
+    let response = runtime
+        .post(
+            "receive",
+            json!({"target": {"kind": "queue", "name": "jobs"}}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let batch: Value = response.json().await.unwrap();
+    let delivery = &batch["deliveries"][0];
+    assert_eq!(delivery["message"]["messageId"], published["messageId"]);
+    assert_eq!(delivery["message"]["payloadBase64"], "AAH/gA==");
+    let route = format!(
+        "deliveries/{}/complete",
+        delivery["deliveryId"].as_str().unwrap()
+    );
+    assert_eq!(
+        runtime
+            .post(&route, json!({"leaseToken": delivery["lease"]["token"]}))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    runtime.shutdown.cancel();
+    timeout(WAIT, runtime.task).await.unwrap().unwrap().unwrap();
+    assert_eq!(persisted(&db, &published["messageId"]).0, "completed");
+    assert_database_released(&db);
+
+    let webhook = WebhookBinding::try_new(
+        "unknown".parse().unwrap(),
+        DeliveryTarget::Queue("jobs".parse().unwrap()),
+        "http://127.0.0.1:1/deliver",
+    )
+    .unwrap();
+    let failed = Runtime::start(&db, Some(webhook)).await;
+    let error = timeout(WAIT, failed.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "configured webhook namespace does not exist"
+    );
+    assert!(
+        tokio::net::TcpStream::connect((
+            failed.url.host_str().unwrap(),
+            failed.url.port().unwrap()
+        ))
+        .await
+        .is_err()
+    );
+    assert_database_released(&db);
 }

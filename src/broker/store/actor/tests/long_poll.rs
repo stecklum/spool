@@ -28,6 +28,7 @@ async fn start() -> (
     let namespace: EntityName = "veyra".parse().unwrap();
     let name: EntityName = "jobs".parse().unwrap();
     let target = PublishTarget::Queue(name.clone());
+    handle.create_namespace(namespace.clone()).await.unwrap();
     handle
         .create_entity(EntityKey::new(namespace.clone(), target.clone()))
         .await
