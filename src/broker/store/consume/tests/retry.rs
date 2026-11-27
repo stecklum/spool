@@ -83,7 +83,7 @@ fn assert_empty(store: &mut SqliteMessageStore, ns: &EntityName, target: &Delive
 }
 
 #[test]
-fn store_migrates_v5_to_v7_preserving_existing_deliveries() {
+fn store_migrates_v5_to_v8_preserving_existing_deliveries() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -158,7 +158,7 @@ fn store_migrates_v5_to_v7_preserving_existing_deliveries() {
             .connection
             .pragma_query_one::<i64>(None, "user_version")
             .unwrap(),
-        7
+        8
     );
     for (id, sql_id, previous) in &fixtures {
         assert!(delivery_state(&store.connection, *id).as_ref() == Some(previous));

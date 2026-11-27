@@ -105,7 +105,7 @@ export SPOOL_API_TOKEN="$(openssl rand -hex 32)"
 cargo run
 ```
 
-Verwende in den weiteren Terminals dieselbe Bind-Adresse und denselben API-Token. Registriere bei einer neuen Datenbank zuerst den Namespace `demo` und lege darin die Queue `jobs` an.
+Verwende in den weiteren Terminals dieselbe Bind-Adresse. Registriere bei einer neuen Datenbank mit dem Bootstrap-Token `SPOOL_API_TOKEN` zuerst den Namespace `demo` und lege darin die Queue `jobs` an.
 
 ```sh
 curl -i http://127.0.0.1:3000/v1/namespaces \
@@ -125,6 +125,18 @@ Die Queues im Namespace kannst du paginiert abfragen.
 curl -s 'http://127.0.0.1:3000/v1/namespaces/demo/queues?limit=10' \
   -H "Authorization: Bearer $SPOOL_API_TOKEN"
 ```
+
+Stelle mit dem Bootstrap-Token einen API-Key für die Demo aus. Der vollständige Schlüssel wird einmalig zurückgegeben. Der folgende Befehl speichert ihn für den lokalen Test in `SPOOL_CLIENT_API_KEY`.
+
+```sh
+export SPOOL_CLIENT_API_KEY="$(curl -fsS http://127.0.0.1:3000/v1/namespaces/demo/api-keys \
+  -H "Authorization: Bearer $SPOOL_API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"application":"dotnet-demo"}' \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["apiKey"])')"
+```
+
+Die Demo verwendet bei gesetztem `SPOOL_CLIENT_API_KEY` ausschließlich dieses Credential. Ohne die Variable verwendet sie `SPOOL_API_TOKEN`. Der API-Key erlaubt die Nachrichtenverarbeitung in `demo`. Für administrative Zugriffe verwendest du den Bootstrap-Token.
 
 Veröffentliche zunächst ohne Consumer.
 
@@ -148,6 +160,20 @@ dotnet run --project examples/dotnet/Spool.Demo -- consume --leave-leased
 ```
 
 Rufe `consume` erneut auf, sobald der 30-Sekunden-Lease und die erste Retry-Verzögerung von einer Sekunde abgelaufen sind. Der Broker liefert dieselbe Delivery-ID mit Attempt 2 und einem neuen LeaseToken. Der normale Consumer bestätigt diese Zustellung. Die Demo gibt Payload und IDs aus und hält den LeaseToken intern.
+
+### API-Key rotieren
+
+Stelle für `dotnet-demo` einen weiteren Schlüssel aus, aktualisiere `SPOOL_CLIENT_API_KEY` und prüfe Publish und Consume. Ermittle die öffentliche ID des alten Schlüssels über die administrative Liste und widerrufe ihn mit dem Bootstrap-Token.
+
+```sh
+curl -fsS 'http://127.0.0.1:3000/v1/namespaces/demo/api-keys?limit=50' \
+  -H "Authorization: Bearer $SPOOL_API_TOKEN"
+
+curl -i -X POST "http://127.0.0.1:3000/v1/namespaces/demo/api-keys/$OLD_KEY_ID/revoke" \
+  -H "Authorization: Bearer $SPOOL_API_TOKEN"
+```
+
+Der widerrufene Schlüssel liefert bei neuen Anfragen HTTP 401. Bereits authentifizierte Anfragen können ihre Verarbeitung abschließen.
 
 ### Optionaler Webhook im Broker-Modus
 

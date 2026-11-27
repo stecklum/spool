@@ -62,6 +62,22 @@ impl ApiError {
         )
     }
 
+    pub(super) fn forbidden() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "The authenticated principal cannot perform this operation.",
+        )
+    }
+
+    pub(super) fn authentication_capacity_exhausted() -> Self {
+        Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "authentication_capacity_exhausted",
+            "All authentication request slots are in use.",
+        )
+    }
+
     pub(super) fn shutting_down() -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -139,6 +155,11 @@ impl From<StoreError> for ApiError {
                 StatusCode::CONFLICT,
                 "namespace_already_exists",
                 "The namespace already exists.",
+            ),
+            StoreError::ApiKeyNotFound => Self::new(
+                StatusCode::NOT_FOUND,
+                "api_key_not_found",
+                "The API key does not exist in this namespace.",
             ),
             StoreError::TargetNotFound => Self::new(
                 StatusCode::NOT_FOUND,

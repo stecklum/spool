@@ -140,18 +140,19 @@ impl Display for ResourceError {
 }
 
 impl std::error::Error for ResourceError {}
+
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Page<T> {
+pub(crate) struct Page<T, C = EntityName> {
     items: Vec<T>,
-    next_after: Option<EntityName>,
+    next_after: Option<C>,
 }
 
-impl<T> Page<T> {
-    pub(crate) fn new(items: Vec<T>, next_after: Option<EntityName>) -> Self {
+impl<T, C> Page<T, C> {
+    pub(crate) fn new(items: Vec<T>, next_after: Option<C>) -> Self {
         Self { items, next_after }
     }
 
-    pub(crate) fn into_parts(self) -> (Vec<T>, Option<EntityName>) {
+    pub(crate) fn into_parts(self) -> (Vec<T>, Option<C>) {
         (self.items, self.next_after)
     }
 }

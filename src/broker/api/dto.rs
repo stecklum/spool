@@ -12,6 +12,7 @@ use crate::broker::{
     },
     publish::PublishOutcome,
     resource::{Page, SubscriptionDefinition},
+    security::{ApiKeyId, ApiKeyInfo, IssuedApiKey},
 };
 
 use super::error::ApiError;
@@ -291,6 +292,16 @@ impl PageQuery {
         let after = self.after.as_deref().map(str::parse).transpose()?;
         Ok((after, self.limit))
     }
+
+    pub(super) fn into_api_key_parameters(self) -> Result<(Option<ApiKeyId>, usize), ApiError> {
+        let after = self
+            .after
+            .as_deref()
+            .map(ApiKeyId::try_from_wire)
+            .transpose()
+            .map_err(|_| ApiError::invalid_request())?;
+        Ok((after, self.limit))
+    }
 }
 
 #[derive(Serialize)]
@@ -307,6 +318,77 @@ impl From<Page<EntityName>> for NamePageResponse {
             items: items.into_iter().map(NameDto::from).collect(),
             next_after: next_after.map(|name| name.as_str().to_owned()),
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CreateApiKeyRequest {
+    pub(super) application: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiKeyInfoDto {
+    key_id: String,
+    namespace: String,
+    application: String,
+    created_at_unix_ms: i64,
+    revoked_at_unix_ms: Option<i64>,
+}
+
+impl TryFrom<ApiKeyInfo> for ApiKeyInfoDto {
+    type Error = ApiError;
+
+    fn try_from(info: ApiKeyInfo) -> Result<Self, Self::Error> {
+        Ok(Self {
+            key_id: info.id.to_wire_string(),
+            namespace: info.namespace.as_str().into(),
+            application: info.application.as_str().into(),
+            created_at_unix_ms: unix_millis(info.created_at)?,
+            revoked_at_unix_ms: info.revoked_at.map(unix_millis).transpose()?,
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct IssuedApiKeyDto {
+    #[serde(flatten)]
+    info: ApiKeyInfoDto,
+    api_key: String,
+}
+
+impl TryFrom<IssuedApiKey> for IssuedApiKeyDto {
+    type Error = ApiError;
+
+    fn try_from(issued: IssuedApiKey) -> Result<Self, Self::Error> {
+        Ok(Self {
+            info: issued.info.try_into()?,
+            api_key: issued.credential.to_wire_string(),
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ApiKeyPageResponse {
+    items: Vec<ApiKeyInfoDto>,
+    next_after: Option<String>,
+}
+
+impl TryFrom<Page<ApiKeyInfo, ApiKeyId>> for ApiKeyPageResponse {
+    type Error = ApiError;
+
+    fn try_from(page: Page<ApiKeyInfo, ApiKeyId>) -> Result<Self, Self::Error> {
+        let (items, next_after) = page.into_parts();
+        Ok(Self {
+            items: items
+                .into_iter()
+                .map(ApiKeyInfoDto::try_from)
+                .collect::<Result<_, _>>()?,
+            next_after: next_after.map(ApiKeyId::to_wire_string),
+        })
     }
 }
 

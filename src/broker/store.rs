@@ -13,8 +13,10 @@ use crate::broker::message::{
 };
 use crate::broker::resource::ResourceError;
 use crate::broker::retry::RetryError;
+use crate::broker::security::ApiKeyGenerationError;
 
 pub(crate) mod actor;
+mod api_keys;
 mod consume;
 mod dead_letters;
 mod migrations;
@@ -54,6 +56,11 @@ pub(crate) enum StoreError {
     ReadNamespace(Error),
     NamespaceAlreadyExists,
     NamespaceNotFound,
+    GenerateApiKey(ApiKeyGenerationError),
+    InsertApiKey(Error),
+    ReadApiKey(Error),
+    RevokeApiKey(Error),
+    ApiKeyNotFound,
     InvalidPageLimit,
     TopicNotFound,
     TargetNotFound,
@@ -120,6 +127,11 @@ impl Display for StoreError {
             Self::ReadNamespace(error) => write!(f, "failed to read broker namespace: {error}"),
             Self::NamespaceAlreadyExists => f.write_str("broker namespace already exists"),
             Self::NamespaceNotFound => f.write_str("broker namespace not found"),
+            Self::GenerateApiKey(error) => error.fmt(f),
+            Self::InsertApiKey(error) => write!(f, "failed to store API key: {error}"),
+            Self::ReadApiKey(error) => write!(f, "failed to read API key: {error}"),
+            Self::RevokeApiKey(error) => write!(f, "failed to revoke API key: {error}"),
+            Self::ApiKeyNotFound => f.write_str("API key not found in namespace"),
             Self::InvalidPageLimit => f.write_str("page limit must be in 1..=100"),
             Self::TopicNotFound => f.write_str("topic not found in namespace"),
             Self::TargetNotFound => f.write_str("broker target not found in namespace"),
@@ -170,6 +182,10 @@ impl std::error::Error for StoreError {
             Self::Migration(error) | Self::Insert(error) | Self::Read(error) => Some(error),
             Self::WriteResource(error) | Self::ReadResource(error) => Some(error),
             Self::WriteNamespace(error) | Self::ReadNamespace(error) => Some(error),
+            Self::GenerateApiKey(error) => Some(error),
+            Self::InsertApiKey(error) | Self::ReadApiKey(error) | Self::RevokeApiKey(error) => {
+                Some(error)
+            }
             Self::Publish(error) | Self::Receive(error) | Self::Complete(error) => Some(error),
             Self::Renew(error) | Self::Abandon(error) | Self::ReadDeadLetters(error) => Some(error),
             Self::Retry(error) => Some(error),
@@ -188,6 +204,7 @@ impl std::error::Error for StoreError {
             | Self::ResourceAlreadyExists
             | Self::NamespaceAlreadyExists
             | Self::NamespaceNotFound
+            | Self::ApiKeyNotFound
             | Self::InvalidPageLimit
             | Self::TopicNotFound
             | Self::TargetNotFound

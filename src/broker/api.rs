@@ -1,3 +1,4 @@
+mod authentication;
 mod dto;
 mod error;
 
@@ -7,7 +8,7 @@ mod tests;
 use std::sync::Arc;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{
         DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Path, Query, Request, State,
     },
@@ -24,22 +25,25 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-use crate::{auth::is_authorized, config::ApiToken};
+use crate::config::ApiToken;
 
-use self::{dto::*, error::ApiError};
+use self::{authentication::authenticate, dto::*, error::ApiError};
 use super::{
     message::{EntityName, PublishTarget},
     resource::{EntityKey, SubscriptionDefinition, SubscriptionKey},
+    security::{ApiKeyId, Principal},
     store::actor::MessageStoreHandle,
 };
 
 const BODY_LIMIT: usize = 512 * 1024;
 const CONSUMER_SLOTS: usize = 8;
+const AUTHENTICATION_SLOTS: usize = 16;
 
 #[derive(Clone)]
 struct BrokerApiState {
     store: MessageStoreHandle,
     consumer_slots: Arc<Semaphore>,
+    authentication_slots: Arc<Semaphore>,
     shutdown: CancellationToken,
 }
 
@@ -48,6 +52,7 @@ impl BrokerApiState {
         Self {
             store,
             consumer_slots: Arc::new(Semaphore::new(CONSUMER_SLOTS)),
+            authentication_slots: Arc::new(Semaphore::new(AUTHENTICATION_SLOTS)),
             shutdown,
         }
     }
@@ -62,6 +67,8 @@ impl BrokerApiState {
 #[derive(Clone)]
 struct RequestPolicy {
     token: ApiToken,
+    store: MessageStoreHandle,
+    authentication_slots: Arc<Semaphore>,
     shutdown: CancellationToken,
 }
 
@@ -76,9 +83,11 @@ pub(super) fn router(
 fn router_with_state(state: BrokerApiState, token: ApiToken) -> Router {
     let policy = RequestPolicy {
         token,
+        store: state.store.clone(),
+        authentication_slots: state.authentication_slots.clone(),
         shutdown: state.shutdown.clone(),
     };
-    let protected = Router::new()
+    let administrative = Router::new()
         .route("/namespaces", post(create_namespace).get(list_namespaces))
         .route("/namespaces/{namespace}", get(get_namespace))
         .route(
@@ -93,6 +102,20 @@ fn router_with_state(state: BrokerApiState, token: ApiToken) -> Router {
             "/namespaces/{namespace}/topics/{topic}/subscriptions",
             post(create_subscription).get(list_subscriptions),
         )
+        .route(
+            "/namespaces/{namespace}/dead-letters/query",
+            post(list_dead_letters),
+        )
+        .route(
+            "/namespaces/{namespace}/api-keys",
+            post(create_api_key).get(list_api_keys),
+        )
+        .route(
+            "/namespaces/{namespace}/api-keys/{key_id}/revoke",
+            post(revoke_api_key),
+        )
+        .route_layer(middleware::from_fn(protect_administration));
+    let operational = Router::new()
         .route("/namespaces/{namespace}/publish", post(publish))
         .route("/namespaces/{namespace}/receive", post(receive))
         .route(
@@ -103,11 +126,9 @@ fn router_with_state(state: BrokerApiState, token: ApiToken) -> Router {
         .route(
             "/namespaces/{namespace}/deliveries/{id}/abandon",
             post(abandon),
-        )
-        .route(
-            "/namespaces/{namespace}/dead-letters/query",
-            post(list_dead_letters),
-        )
+        );
+    let protected = administrative
+        .merge(operational)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(policy, protect_request));
 
@@ -119,7 +140,7 @@ fn router_with_state(state: BrokerApiState, token: ApiToken) -> Router {
 
 async fn protect_request(
     State(policy): State<RequestPolicy>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let route = request
@@ -131,6 +152,9 @@ async fn protect_request(
         otel.kind = "server",
         http.route = route,
         namespace = tracing::field::Empty,
+        auth_method = tracing::field::Empty,
+        application = tracing::field::Empty,
+        credential_id = tracing::field::Empty,
     );
     let context = global::get_text_map_propagator(|propagator| {
         propagator.extract(&HeaderExtractor(request.headers()))
@@ -138,12 +162,27 @@ async fn protect_request(
     let _ = span.set_parent(context);
 
     async move {
-        let mut response = if !is_authorized(request.headers(), &policy.token) {
-            ApiError::unauthorized().into_response()
-        } else if policy.shutdown.is_cancelled() {
-            ApiError::shutting_down().into_response()
-        } else {
-            next.run(request).await
+        let mut response = match authenticate(&policy, request.headers()).await {
+            Err(error) => error.into_response(),
+            Ok(principal) => {
+                let span = tracing::Span::current();
+                match &principal {
+                    Principal::Bootstrap => {
+                        span.record("auth_method", "bootstrap");
+                    }
+                    Principal::ApiKey(identity) => {
+                        span.record("auth_method", "api_key");
+                        span.record("application", identity.application.as_str());
+                        span.record("credential_id", identity.key_id.to_wire_string());
+                    }
+                }
+                if policy.shutdown.is_cancelled() {
+                    ApiError::shutting_down().into_response()
+                } else {
+                    request.extensions_mut().insert(principal);
+                    next.run(request).await
+                }
+            }
         };
         response
             .headers_mut()
@@ -152,6 +191,30 @@ async fn protect_request(
     }
     .instrument(span)
     .await
+}
+
+fn require_bootstrap(principal: &Principal) -> Result<(), ApiError> {
+    match principal {
+        Principal::Bootstrap => Ok(()),
+        Principal::ApiKey(_) => Err(ApiError::forbidden()),
+    }
+}
+
+fn require_namespace_access(principal: &Principal, namespace: &EntityName) -> Result<(), ApiError> {
+    match principal {
+        Principal::Bootstrap => Ok(()),
+        Principal::ApiKey(identity) if &identity.namespace == namespace => Ok(()),
+        Principal::ApiKey(_) => Err(ApiError::forbidden()),
+    }
+}
+
+async fn protect_administration(
+    Extension(principal): Extension<Principal>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    require_bootstrap(&principal)?;
+    Ok(next.run(request).await)
 }
 
 struct ApiJson<T>(T);
@@ -333,23 +396,25 @@ async fn list_subscriptions(
 
 async fn publish(
     State(state): State<BrokerApiState>,
+    Extension(principal): Extension<Principal>,
     ApiPath(namespace): ApiPath<String>,
     ApiJson(request): ApiJson<PublishRequest>,
 ) -> Result<(StatusCode, Json<PublishResponse>), ApiError> {
-    let outcome = state
-        .store
-        .publish(parse_namespace(&namespace)?, request.try_into()?)
-        .await?;
+    let namespace = parse_namespace(&namespace)?;
+    require_namespace_access(&principal, &namespace)?;
+    let outcome = state.store.publish(namespace, request.try_into()?).await?;
     let (status, response) = PublishResponse::from_outcome(outcome)?;
     Ok((status, Json(response)))
 }
 
 async fn receive(
     State(state): State<BrokerApiState>,
+    Extension(principal): Extension<Principal>,
     ApiPath(namespace): ApiPath<String>,
     ApiJson(request): ApiJson<ReceiveRequest>,
 ) -> Result<Response, ApiError> {
     let namespace = parse_namespace(&namespace)?;
+    require_namespace_access(&principal, &namespace)?;
     let (target, limit, wait) = request.into_parameters()?;
     let _permit = state.consumer_permit()?;
     let deliveries = state
@@ -364,10 +429,12 @@ async fn receive(
 
 async fn complete(
     State(state): State<BrokerApiState>,
+    Extension(principal): Extension<Principal>,
     ApiPath((namespace, id)): ApiPath<(String, String)>,
     ApiJson(request): ApiJson<SettlementRequest>,
 ) -> Result<StatusCode, ApiError> {
     let namespace = parse_namespace(&namespace)?;
+    require_namespace_access(&principal, &namespace)?;
     let (id, token) = request.into_parameters(&id)?;
     state.store.complete(namespace, id, token).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -375,10 +442,12 @@ async fn complete(
 
 async fn renew(
     State(state): State<BrokerApiState>,
+    Extension(principal): Extension<Principal>,
     ApiPath((namespace, id)): ApiPath<(String, String)>,
     ApiJson(request): ApiJson<SettlementRequest>,
 ) -> Result<Json<LeaseDto>, ApiError> {
     let namespace = parse_namespace(&namespace)?;
+    require_namespace_access(&principal, &namespace)?;
     let (id, token) = request.into_parameters(&id)?;
     Ok(Json(
         state.store.renew(namespace, id, token).await?.try_into()?,
@@ -387,10 +456,12 @@ async fn renew(
 
 async fn abandon(
     State(state): State<BrokerApiState>,
+    Extension(principal): Extension<Principal>,
     ApiPath((namespace, id)): ApiPath<(String, String)>,
     ApiJson(request): ApiJson<SettlementRequest>,
 ) -> Result<StatusCode, ApiError> {
     let namespace = parse_namespace(&namespace)?;
+    require_namespace_access(&principal, &namespace)?;
     let (id, token) = request.into_parameters(&id)?;
     state.store.abandon(namespace, id, token).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -412,4 +483,38 @@ async fn list_dead_letters(
         .map(DeadLetterDto::try_from)
         .collect::<Result<_, _>>()?;
     Ok(Json(DeadLetterResponse { dead_letters }).into_response())
+}
+
+async fn create_api_key(
+    State(state): State<BrokerApiState>,
+    ApiPath(namespace): ApiPath<String>,
+    ApiJson(request): ApiJson<CreateApiKeyRequest>,
+) -> Result<(StatusCode, Json<IssuedApiKeyDto>), ApiError> {
+    let namespace = parse_namespace(&namespace)?;
+    let issued = state
+        .store
+        .create_api_key(namespace, request.application.parse()?)
+        .await?;
+    Ok((StatusCode::CREATED, Json(issued.try_into()?)))
+}
+
+async fn list_api_keys(
+    State(state): State<BrokerApiState>,
+    ApiPath(namespace): ApiPath<String>,
+    ApiQuery(query): ApiQuery<PageQuery>,
+) -> Result<Json<ApiKeyPageResponse>, ApiError> {
+    let namespace = parse_namespace(&namespace)?;
+    let (after, limit) = query.into_api_key_parameters()?;
+    let page = state.store.list_api_keys(namespace, after, limit).await?;
+    Ok(Json(page.try_into()?))
+}
+
+async fn revoke_api_key(
+    State(state): State<BrokerApiState>,
+    ApiPath((namespace, key_id)): ApiPath<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let namespace = parse_namespace(&namespace)?;
+    let id = ApiKeyId::try_from_wire(&key_id).map_err(|_| ApiError::invalid_request())?;
+    state.store.revoke_api_key(namespace, id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

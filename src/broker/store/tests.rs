@@ -56,7 +56,7 @@ fn store_initializes_wal_and_schema_version() {
         ("synchronous", 2_i64),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
-        ("user_version", 7),
+        ("user_version", 8),
     ] {
         let actual: i64 = connection.pragma_query_one(None, setting).unwrap();
         assert_eq!(actual, expected, "{setting}");
@@ -76,7 +76,7 @@ fn store_initializes_wal_and_schema_version() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     drop(store);
 
     let connection = Connection::open(&path).unwrap();
@@ -162,8 +162,6 @@ fn version_six_database(path: &Path) -> Connection {
 
 #[test]
 fn store_migrates_v6_to_v7_registering_existing_namespaces() {
-    use rusqlite::types::Value;
-
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let connection = version_six_database(&path);
@@ -191,25 +189,7 @@ fn store_migrates_v6_to_v7_registering_existing_namespaces() {
          INSERT INTO publish_deduplication VALUES ('quantabudget', 'queue', 'exports', 'export-11', 11);",
     ).unwrap();
 
-    let snapshot = |connection: &Connection| {
-        [
-            "SELECT * FROM queues ORDER BY namespace, name",
-            "SELECT * FROM topics ORDER BY namespace, name",
-            "SELECT * FROM messages ORDER BY id",
-            "SELECT * FROM deliveries ORDER BY id",
-            "SELECT * FROM publish_deduplication ORDER BY namespace, target_kind, target_name, deduplication_key",
-        ]
-        .map(|sql| {
-            let mut statement = connection.prepare(sql).unwrap();
-            let columns = statement.column_count();
-            statement
-                .query_map([], |row| (0..columns).map(|index| row.get::<_, Value>(index)).collect())
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<Vec<Value>>>>()
-                .unwrap()
-        })
-    };
-    let before = snapshot(&connection);
+    let before = broker_data_snapshot(&connection);
     drop(connection);
 
     for _ in 0..2 {
@@ -219,7 +199,7 @@ fn store_migrates_v6_to_v7_registering_existing_namespaces() {
             connection
                 .pragma_query_one::<i64>(None, "user_version")
                 .unwrap(),
-            7
+            8
         );
         let names = connection
             .prepare("SELECT name FROM namespaces ORDER BY name")
@@ -232,8 +212,94 @@ fn store_migrates_v6_to_v7_registering_existing_namespaces() {
             names,
             ["historical", "integrations", "quantabudget", "veyra"]
         );
-        assert_eq!(snapshot(connection), before);
+        assert_eq!(broker_data_snapshot(connection), before);
     }
+}
+
+fn broker_data_snapshot(connection: &Connection) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
+    [
+        "SELECT * FROM queues ORDER BY namespace, name",
+        "SELECT * FROM topics ORDER BY namespace, name",
+        "SELECT * FROM subscriptions ORDER BY namespace, topic_name, name",
+        "SELECT * FROM subscription_filters ORDER BY namespace, topic_name, subscription_name, position",
+        "SELECT * FROM messages ORDER BY id",
+        "SELECT * FROM deliveries ORDER BY id",
+        "SELECT * FROM publish_deduplication ORDER BY namespace, target_kind, target_name, deduplication_key",
+    ]
+    .into_iter()
+    .map(|sql| snapshot_rows(connection, sql))
+    .collect()
+}
+
+fn snapshot_rows(connection: &Connection, sql: &str) -> Vec<Vec<rusqlite::types::Value>> {
+    let mut statement = connection.prepare(sql).unwrap();
+    let columns = statement.column_count();
+    statement
+        .query_map([], |row| (0..columns).map(|index| row.get(index)).collect())
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn store_migrates_v7_to_v8_without_changing_broker_data() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.db");
+    let mut connection = version_six_database(&path);
+    let tx = connection.transaction().unwrap();
+    tx.execute_batch(include_str!("migrations/007_namespaces.sql"))
+        .unwrap();
+    tx.pragma_update(None, "user_version", 7).unwrap();
+    tx.execute_batch(
+        "INSERT INTO namespaces VALUES ('demo');
+         INSERT INTO queues VALUES ('demo', 'jobs');
+         INSERT INTO topics VALUES ('demo', 'work');
+         INSERT INTO subscriptions VALUES ('demo', 'work', 'audit');
+         INSERT INTO subscription_filters VALUES ('demo', 'work', 'audit', 0, 'work.*');
+         INSERT INTO messages (id, namespace, target_kind, target_name, subject, content_type, payload,
+            headers_json, accepted_at_unix_ms, deduplication_key, ttl_ms, expires_at_unix_ms)
+         VALUES (11, 'demo', 'queue', 'jobs', 'work.started', 'text/plain', X'0102', '[]', 1000, 'stable', 60000, 61000);
+         INSERT INTO deliveries (id, namespace, message_id, target_kind, target_name, state, attempt_count,
+            available_at_unix_ms, lease_token, lease_expires_at_unix_ms)
+         VALUES (21, 'demo', 11, 'queue', 'jobs', 'leased', 2, 1000, zeroblob(16), 31000);
+         INSERT INTO publish_deduplication VALUES ('demo', 'queue', 'jobs', 'stable', 11);",
+    ).unwrap();
+    tx.commit().unwrap();
+    let before = broker_data_snapshot(&connection);
+    let namespaces_sql = "SELECT * FROM namespaces ORDER BY name";
+    let namespaces = snapshot_rows(&connection, namespaces_sql);
+    drop(connection);
+
+    let store = SqliteMessageStore::open(&path).unwrap();
+    let connection = &store.connection;
+    assert_eq!(
+        connection
+            .pragma_query_one::<i64>(None, "user_version")
+            .unwrap(),
+        8
+    );
+    assert_eq!(broker_data_snapshot(connection), before);
+    assert_eq!(snapshot_rows(connection, namespaces_sql), namespaces);
+    assert!(snapshot_rows(connection, "SELECT * FROM api_keys").is_empty());
+
+    let insert =
+        "INSERT INTO api_keys (id, namespace, application, secret_digest, created_at_unix_ms)
+                  VALUES (?1, ?2, ?3, zeroblob(?4), 1000)";
+    for (id, namespace, application, bytes) in [
+        ("AAAAAAAAAAAAAAAAAAAAAA", "unknown", "worker", 32),
+        ("AAAAAAAAAAAAAAAAAAAAAA", "demo", "worker", 31),
+        ("AAAAAAAAAAAAAAAAAAAAAB", "demo", "worker", 32),
+        ("AAAAAAAAAAAAAAAAAAAAAA", "demo", "invalid..worker", 32),
+    ] {
+        let error = connection
+            .execute(insert, rusqlite::params![id, namespace, application, bytes])
+            .unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation)
+        );
+    }
+    assert!(snapshot_rows(connection, "SELECT * FROM api_keys").is_empty());
 }
 
 #[test]
@@ -275,7 +341,7 @@ fn namespace_migration_rolls_back_invalid_historical_names() {
 }
 
 #[test]
-fn store_migrates_v1_to_v7_without_losing_messages() {
+fn store_migrates_v1_to_v8_without_losing_messages() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -312,7 +378,7 @@ fn store_migrates_v1_to_v7_without_losing_messages() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     for table in [
         "messages",
         "queues",
@@ -350,7 +416,7 @@ fn store_migrates_v1_to_v7_without_losing_messages() {
 }
 
 #[test]
-fn store_migrates_v2_to_v7_without_losing_existing_data() {
+fn store_migrates_v2_to_v8_without_losing_existing_data() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -400,7 +466,7 @@ fn store_migrates_v2_to_v7_without_losing_existing_data() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     for sql in [
         "SELECT COUNT(*) FROM deliveries",
         "SELECT COUNT(*) FROM publish_deduplication",

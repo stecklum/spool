@@ -5,5 +5,6 @@ pub mod publish;
 pub mod resource;
 pub(crate) mod retry;
 pub(crate) mod runtime;
+pub(crate) mod security;
 pub mod store;
 pub(crate) mod webhook;

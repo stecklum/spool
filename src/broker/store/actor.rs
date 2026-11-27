@@ -17,6 +17,7 @@ use crate::broker::message::{EntityName, NewMessage};
 use crate::broker::message::{MessageId, StoredMessage};
 use crate::broker::publish::PublishOutcome;
 use crate::broker::resource::{EntityKey, Page, SubscriptionDefinition};
+use crate::broker::security::{ApiKeyId, ApiKeyIdentity, ApiKeyInfo, IssuedApiKey, SecretDigest};
 
 use super::{
     ReceiveBatchResult, SqliteMessageStore, StoreError, consume::validate_receive_limit,
@@ -125,6 +126,27 @@ enum MessageStoreCommand {
         topic: EntityName,
         response: oneshot::Sender<Result<Vec<SubscriptionDefinition>, StoreError>>,
     },
+    CreateApiKey {
+        namespace: EntityName,
+        application: EntityName,
+        response: oneshot::Sender<Result<IssuedApiKey, StoreError>>,
+    },
+    ListApiKeys {
+        namespace: EntityName,
+        after: Option<ApiKeyId>,
+        limit: usize,
+        response: oneshot::Sender<Result<Page<ApiKeyInfo, ApiKeyId>, StoreError>>,
+    },
+    RevokeApiKey {
+        namespace: EntityName,
+        id: ApiKeyId,
+        response: oneshot::Sender<Result<(), StoreError>>,
+    },
+    AuthenticateApiKey {
+        id: ApiKeyId,
+        digest: SecretDigest,
+        response: oneshot::Sender<Result<Option<ApiKeyIdentity>, StoreError>>,
+    },
 }
 
 #[derive(Clone)]
@@ -134,6 +156,16 @@ pub(crate) struct MessageStoreHandle {
 }
 
 impl MessageStoreHandle {
+    #[cfg(test)]
+    pub(crate) fn stopped_for_test() -> Self {
+        let (sender, receiver) = mpsc::channel(STORE_CHANNEL_CAPACITY);
+        drop(receiver);
+        Self {
+            sender,
+            availability: Arc::new(Notify::new()),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) async fn receive(
         &self,
@@ -444,6 +476,60 @@ impl MessageStoreHandle {
         .await
     }
 
+    pub(crate) async fn create_api_key(
+        &self,
+        namespace: EntityName,
+        application: EntityName,
+    ) -> Result<IssuedApiKey, StoreError> {
+        self.request(|response| MessageStoreCommand::CreateApiKey {
+            namespace,
+            application,
+            response,
+        })
+        .await
+    }
+
+    pub(crate) async fn list_api_keys(
+        &self,
+        namespace: EntityName,
+        after: Option<ApiKeyId>,
+        limit: usize,
+    ) -> Result<Page<ApiKeyInfo, ApiKeyId>, StoreError> {
+        self.request(|response| MessageStoreCommand::ListApiKeys {
+            namespace,
+            after,
+            limit,
+            response,
+        })
+        .await
+    }
+
+    pub(crate) async fn revoke_api_key(
+        &self,
+        namespace: EntityName,
+        id: ApiKeyId,
+    ) -> Result<(), StoreError> {
+        self.request(|response| MessageStoreCommand::RevokeApiKey {
+            namespace,
+            id,
+            response,
+        })
+        .await
+    }
+
+    pub(crate) async fn authenticate_api_key(
+        &self,
+        id: ApiKeyId,
+        digest: SecretDigest,
+    ) -> Result<Option<ApiKeyIdentity>, StoreError> {
+        self.request(|response| MessageStoreCommand::AuthenticateApiKey {
+            id,
+            digest,
+            response,
+        })
+        .await
+    }
+
     async fn request<T>(
         &self,
         command: impl FnOnce(oneshot::Sender<Result<T, StoreError>>) -> MessageStoreCommand,
@@ -683,6 +769,35 @@ fn run_commands(
                 response,
             } => {
                 let _ = response.send(store.list_subscriptions(&namespace, &topic));
+            }
+            MessageStoreCommand::CreateApiKey {
+                namespace,
+                application,
+                response,
+            } => {
+                let _ = response.send(store.create_api_key(&namespace, application));
+            }
+            MessageStoreCommand::ListApiKeys {
+                namespace,
+                after,
+                limit,
+                response,
+            } => {
+                let _ = response.send(store.list_api_keys(&namespace, after, limit));
+            }
+            MessageStoreCommand::RevokeApiKey {
+                namespace,
+                id,
+                response,
+            } => {
+                let _ = response.send(store.revoke_api_key(&namespace, id));
+            }
+            MessageStoreCommand::AuthenticateApiKey {
+                id,
+                digest,
+                response,
+            } => {
+                let _ = response.send(store.authenticate_api_key(id, &digest));
             }
         }
     }

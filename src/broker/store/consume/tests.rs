@@ -108,7 +108,7 @@ fn publish_queue_at(
 }
 
 #[test]
-fn store_migrates_v3_to_v7_preserving_available_deliveries() {
+fn store_migrates_v3_to_v8_preserving_available_deliveries() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -180,7 +180,7 @@ fn store_migrates_v3_to_v7_preserving_available_deliveries() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     let deduplicated_id: i64 = store
         .connection
         .query_row(
@@ -545,7 +545,7 @@ fn create_queue(
 }
 
 #[test]
-fn store_migrates_v4_to_v7_preserving_delivery_states() {
+fn store_migrates_v4_to_v8_preserving_delivery_states() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -624,7 +624,7 @@ fn store_migrates_v4_to_v7_preserving_delivery_states() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     for name in [
         "deliveries_expired_queue",
         "deliveries_expired_subscription",

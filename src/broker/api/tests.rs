@@ -11,6 +11,8 @@ use super::{
     error::ApiError,
 };
 
+mod api_keys;
+
 fn valid_publish() -> Value {
     json!({"target":{"kind":"queue","name":"jobs"}, "subject":"jobs.requested",
            "contentType":"application/octet-stream","payloadBase64":"AAH/gA=="})
