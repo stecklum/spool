@@ -26,7 +26,7 @@ oauth2.toml.*
 *.p12
 *.pfx
 
-# Synthetic RSA keys committed with the OAuth2 tests
+# Synthetic RSA fixtures for the OAuth2 tests
 !/src/broker/security/oauth2/fixtures/key-a.pem
 !/src/broker/security/oauth2/fixtures/key-a-public.pem
 !/src/broker/security/oauth2/fixtures/key-b.pem

@@ -51,7 +51,7 @@ if (( IGNORE_STATUS > 1 )); then
 fi
 
 FILES=()
-while IFS= read -r -d '' source && IFS= read -r -d '' line \
+while IFS= read -r -d '' _source && IFS= read -r -d '' _line \
     && IFS= read -r -d '' pattern && IFS= read -r -d '' path; do
     if [[ -n "$pattern" && "$pattern" != '!'* ]] || [[ ! -f "$path" || -L "$path" ]]; then
         continue
