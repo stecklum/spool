@@ -31,3 +31,6 @@ oauth2.toml.*
 !/src/broker/security/oauth2/fixtures/key-a-public.pem
 !/src/broker/security/oauth2/fixtures/key-b.pem
 !/src/broker/security/oauth2/fixtures/key-b-public.pem
+
+# Local SDK package output
+/artifacts/nuget/

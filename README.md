@@ -155,7 +155,7 @@ export SPOOL_AUTHORIZATION_CONFIG=./authorization.toml
 cargo run
 ```
 
-Die Demo verwendet die erste gesetzte Variable in dieser Reihenfolge: `SPOOL_CLIENT_ACCESS_TOKEN`, `SPOOL_CLIENT_API_KEY`, `SPOOL_API_TOKEN`. Bei einem Authentifizierungsfehler beendet sie den Aufruf. Die Policy erlaubt der Anwendung, aus `demo/jobs` zu lesen und Nachrichten dorthin zu veröffentlichen. Für administrative Zugriffe verwendest du den Bootstrap-Token.
+Die Demo wählt beim Start in dieser Reihenfolge: vorhandenes `SPOOL_CLIENT_ACCESS_TOKEN`, konfigurierter OAuth2-Token-Endpunkt, `SPOOL_CLIENT_API_KEY`, `SPOOL_API_TOKEN`. Ein Authentifizierungsfehler beendet den Aufruf mit dem ausgewählten Credential. Die Policy erlaubt der Anwendung, aus `demo/jobs` zu lesen und Nachrichten dorthin zu veröffentlichen. Für administrative Zugriffe verwendest du den Bootstrap-Token.
 
 Veröffentliche zunächst ohne Consumer.
 
@@ -179,6 +179,19 @@ dotnet run --project examples/dotnet/Spool.Demo -- consume --leave-leased
 ```
 
 Rufe `consume` erneut auf, sobald der 30-Sekunden-Lease und die erste Retry-Verzögerung von einer Sekunde abgelaufen sind. Der Broker liefert dieselbe Delivery-ID mit Attempt 2 und einem neuen LeaseToken. Der normale Consumer bestätigt diese Zustellung. Die Demo gibt Payload und IDs aus und hält den LeaseToken intern.
+
+### Automatisierten SDK-Worker ausprobieren
+
+Die Demo verwendet `Spool.Client`. `consume` reserviert und bestätigt wie zuvor einen einzelnen Auftrag. `worker` startet einen gehosteten Consumer mit automatischer Lease-Erneuerung und eigenem DI-Scope pro Delivery.
+
+```sh
+dotnet run --project examples/dotnet/Spool.Demo -- publish job-54
+dotnet run --project examples/dotnet/Spool.Demo -- worker --slow
+```
+
+`--slow` verarbeitet eine JSON-Message 70 Sekunden lang. Die Demo veröffentlicht mit fünf Minuten TTL. Ctrl+C beendet die Annahme neuer Arbeit. Der aktuelle Batch darf innerhalb des Drain-Budgets von 45 Sekunden abschließen. Starte den Worker mit `--fail-first`, um beim ersten Verarbeitungsversuch ein Abandon und anschließend eine erneute Zustellung zu beobachten.
+
+Für die binäre Variante verwende `publish --binary job-54-bin` und anschließend `consume`. Eine erneute Veröffentlichung mit derselben Job-ID gibt das ursprüngliche Receipt zurück.
 
 ### API-Key rotieren
 
@@ -216,6 +229,8 @@ Beziehe ein Access-Token vom Authorization Server und stelle es der Demo in `SPO
 
 SPOOL speichert öffentliche Prüfschlüssel bis zu fünf Minuten im Cache und aktualisiert den Schlüsselbestand bei Bedarf. Ein Ausfall des Authorization Servers verhindert JWT-Prüfungen, sobald dafür ein Refresh nötig ist. Bootstrap und lokale API-Keys bleiben verfügbar.
 
+Für automatische Beschaffung und Erneuerung setze `SPOOL_CLIENT_OAUTH2_TOKEN_ENDPOINT` (HTTPS), `SPOOL_CLIENT_OAUTH2_CLIENT_ID` und `SPOOL_CLIENT_OAUTH2_CLIENT_SECRET`. Optional ist `SPOOL_CLIENT_OAUTH2_SCOPE`. Ohne ein vorgegebenes `SPOOL_CLIENT_ACCESS_TOKEN` verwendet die Demo diesen Client-Credentials-Provider. Der Authorization Server muss Client-ID und Secret als Formularfelder akzeptieren.
+
 ### Betrieb und Upgrade von Schema-Version 8
 
 - Anwendungsberechtigungen gelten für API-Keys und zugeordnete OAuth2-Identitäten derselben Anwendung. Ohne Policy oder passenden Eintrag liefern operative Anfragen dieser Anwendungen HTTP 403. Verwalte Namespaces, Ressourcen und Credentials weiterhin mit dem Bootstrap-Token.
@@ -237,3 +252,37 @@ cargo run
 ```
 
 Sende per `POST /v1/namespaces/demo/publish` eine Nachricht an `{"kind":"queue","name":"webhook-jobs"}` mit Subject `delivery.ok`. Verwende denselben Bearer-Token. Die drei Webhook-Variablen werden gemeinsam gesetzt. Für eine Subscription lautet die Target-Syntax `subscription:work/integrations`.
+
+## Spool.Client in .NET einbinden
+
+Das SDK zielt auf .NET 10. `SpoolClient` bietet die operativen Broker-Methoden. `SpoolAdministrationClient` bekommt einen separat konfigurierten `BootstrapCredentialProvider`.
+
+```csharp
+builder.Services
+    .AddSpool(options =>
+    {
+        options.BaseAddress = new Uri("http://127.0.0.1:3000");
+        options.Namespace = "demo";
+    })
+    .UseApiKey(apiKey)
+    .AddConsumer<ExportRequested, ExportHandler>(DeliveryTarget.Queue("jobs"));
+```
+
+`ExportHandler` implementiert `IMessageHandler<ExportRequested>`. `MessagePublisher` kann als Dienst bezogen werden. Für OAuth2 ersetzt `UseOAuth2(options)` den API-Key. Bei einem Drain-Budget von 45 Sekunden sollte die Shutdown-Frist des Hosts mindestens 60 Sekunden betragen. Der Handler beendet sich kooperativ über seinen CancellationToken.
+
+Ein stabiles fachliches `DeduplicationKey` erlaubt sichere Publish-Wiederholungen mit demselben Request. Nach einem Netzwerkfehler, einer verlorenen Antwort oder Abbruch kann `Outcome == SpoolFailureOutcome.Unknown` bedeuten, dass der Broker die Operation bereits ausgeführt hat. Die automatische Lease-Verwaltung überlässt unsichere Zustellungen der Broker-Recovery. SPOOL liefert At-least-once. Fachliche Idempotenz kann über eine Inbox mit Broker-Identität, Namespace und Delivery-ID abgesichert werden. Eine Outbox kann ihre stabile Eintrags-ID als Deduplizierungsschlüssel verwenden.
+
+Das lokale Vorabpaket entsteht unter `artifacts/nuget`. Der Prozessintegrationstest startet auf macOS oder Linux einen Broker mit temporärer SQLite-Datei und eigenem OTLP-Testendpunkt.
+
+```sh
+dotnet build sdk/dotnet/Spool.Client --configuration Release
+dotnet test sdk/dotnet/Spool.Client.Tests
+dotnet build examples/dotnet/Spool.Demo
+cargo test
+
+cargo build
+SPOOL_INTEGRATION_BINARY="$PWD/target/debug/spool" \
+  dotnet test sdk/dotnet/Spool.Client.Tests --filter Category=Integration
+
+dotnet pack sdk/dotnet/Spool.Client --configuration Release --output artifacts/nuget
+```

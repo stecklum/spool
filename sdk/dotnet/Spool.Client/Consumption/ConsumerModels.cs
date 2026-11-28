@@ -1,0 +1,64 @@
+namespace Spool.Client;
+
+public sealed class ConsumerOptions
+{
+    public int MaxConcurrency { get; set; } = 4;
+    public TimeSpan LongPollWait { get; set; } = TimeSpan.FromSeconds(10);
+    public TimeSpan LeaseRenewalInterval { get; set; } = TimeSpan.FromSeconds(10);
+    public TimeSpan SettlementBuffer { get; set; } = TimeSpan.FromSeconds(1);
+    public TimeSpan MaxProcessingDuration { get; set; } = TimeSpan.FromMinutes(2);
+    public TimeSpan DrainTimeout { get; set; } = TimeSpan.FromSeconds(45);
+
+    internal ConsumerOptions ValidatedCopy()
+    {
+        BrokerValue.Limit(MaxConcurrency, 16, nameof(MaxConcurrency));
+        BrokerValue.Milliseconds(LongPollWait, 0, 30_000, nameof(LongPollWait));
+        if (LeaseRenewalInterval < TimeSpan.FromSeconds(1)
+            || SettlementBuffer <= TimeSpan.Zero || SettlementBuffer >= TimeSpan.FromSeconds(30)
+            || MaxProcessingDuration <= SettlementBuffer || DrainTimeout <= TimeSpan.Zero
+            || MaxProcessingDuration > MaxTimer || DrainTimeout > MaxTimer)
+            throw new ArgumentOutOfRangeException(nameof(ConsumerOptions), "Consumer deadlines or renewal interval are invalid.");
+        return (ConsumerOptions)MemberwiseClone();
+    }
+
+    private static readonly TimeSpan MaxTimer = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+}
+
+public interface IMessageHandler<T>
+{
+    Task HandleAsync(MessageContext<T> context, CancellationToken cancellationToken);
+}
+
+public sealed class MessageContext<T>
+{
+    internal MessageContext(string @namespace, LeasedMessage delivery, T payload)
+    {
+        Namespace = @namespace;
+        MessageId = delivery.Message.MessageId;
+        DeliveryId = delivery.DeliveryId;
+        Target = delivery.Target;
+        Subject = delivery.Message.Subject;
+        AttemptCount = delivery.AttemptCount;
+        Payload = payload;
+        ContentType = delivery.Message.ContentType;
+        Headers = delivery.Message.Headers;
+        CorrelationId = delivery.Message.CorrelationId;
+        DeduplicationKey = delivery.Message.DeduplicationKey;
+        TimeToLive = delivery.Message.TimeToLive;
+        AcceptedAt = delivery.Message.AcceptedAt;
+    }
+
+    public string Namespace { get; }
+    public string MessageId { get; }
+    public string DeliveryId { get; }
+    public DeliveryTarget Target { get; }
+    public string Subject { get; }
+    public ulong AttemptCount { get; }
+    public T Payload { get; }
+    public string ContentType { get; }
+    public IReadOnlyList<MessageHeader> Headers { get; }
+    public string? CorrelationId { get; }
+    public string? DeduplicationKey { get; }
+    public TimeSpan? TimeToLive { get; }
+    public DateTimeOffset AcceptedAt { get; }
+}
