@@ -136,7 +136,7 @@ export SPOOL_CLIENT_API_KEY="$(curl -fsS http://127.0.0.1:3000/v1/namespaces/dem
   | python3 -c 'import json, sys; print(json.load(sys.stdin)["apiKey"])')"
 ```
 
-Die Demo verwendet bei gesetztem `SPOOL_CLIENT_API_KEY` ausschließlich dieses Credential. Ohne die Variable verwendet sie `SPOOL_API_TOKEN`. Der API-Key erlaubt die Nachrichtenverarbeitung in `demo`. Für administrative Zugriffe verwendest du den Bootstrap-Token.
+Die Demo verwendet die erste gesetzte Variable in dieser Reihenfolge: `SPOOL_CLIENT_ACCESS_TOKEN`, `SPOOL_CLIENT_API_KEY`, `SPOOL_API_TOKEN`. Bei einem Authentifizierungsfehler beendet sie den Aufruf. Der API-Key erlaubt die Nachrichtenverarbeitung in `demo`. Für administrative Zugriffe verwendest du den Bootstrap-Token.
 
 Veröffentliche zunächst ohne Consumer.
 
@@ -174,6 +174,28 @@ curl -i -X POST "http://127.0.0.1:3000/v1/namespaces/demo/api-keys/$OLD_KEY_ID/r
 ```
 
 Der widerrufene Schlüssel liefert bei neuen Anfragen HTTP 401. Bereits authentifizierte Anfragen können ihre Verarbeitung abschließen.
+
+### Externes OAuth2-Access-Token verwenden
+
+Lege Namespace `demo` und Queue `jobs` mit dem Bootstrap-Token an, bevor du OAuth2 für diese Datenbank aktivierst. Speichere die Zuordnung deiner externen Anwendungsidentität in `oauth2.toml`. Ersetze die Beispielwerte durch die Angaben deines Authorization Servers.
+
+```toml
+issuer = "https://identity.example.org"
+audience = "spool"
+jwks_url = "https://identity.example.org/keys"
+
+[[bindings]]
+subject = "demo-service-account"
+client_id = "dotnet-demo"
+namespace = "demo"
+application = "dotnet-demo"
+```
+
+Setze `SPOOL_OAUTH2_CONFIG` auf den Pfad zu dieser Datei und starte den Broker mit derselben Datenbank neu. Der Broker prüft beim Start die Ziel-Namespaces und lädt die öffentlichen Schlüssel über HTTPS. Er erwartet RS256-Access-Tokens mit `typ` gleich `at+jwt` oder `application/at+jwt`, passendem Issuer und passender Audience sowie höchstens einer Stunde Gültigkeit.
+
+Beziehe ein Access-Token vom Authorization Server und stelle es der Demo in `SPOOL_CLIENT_ACCESS_TOKEN` bereit. `publish` und `consume` verwenden dann die konfigurierte Zuordnung. Die Ausstellung und Erneuerung des Tokens erfolgen beim Authorization Server. Admin-Endpunkte benötigen weiterhin den Bootstrap-Token.
+
+SPOOL speichert öffentliche Prüfschlüssel bis zu fünf Minuten im Cache und aktualisiert den Schlüsselbestand bei Bedarf. Ein Ausfall des Authorization Servers verhindert JWT-Prüfungen, sobald dafür ein Refresh nötig ist. Bootstrap und lokale API-Keys bleiben verfügbar.
 
 ### Optionaler Webhook im Broker-Modus
 

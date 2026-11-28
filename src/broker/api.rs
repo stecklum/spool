@@ -31,7 +31,7 @@ use self::{authentication::authenticate, dto::*, error::ApiError};
 use super::{
     message::{EntityName, PublishTarget},
     resource::{EntityKey, SubscriptionDefinition, SubscriptionKey},
-    security::{ApiKeyId, Principal},
+    security::{ApiKeyId, Principal, oauth2::OAuth2Verifier},
     store::actor::MessageStoreHandle,
 };
 
@@ -70,22 +70,29 @@ struct RequestPolicy {
     store: MessageStoreHandle,
     authentication_slots: Arc<Semaphore>,
     shutdown: CancellationToken,
+    oauth2: Option<Arc<OAuth2Verifier>>,
 }
 
 pub(super) fn router(
     store: MessageStoreHandle,
     token: ApiToken,
     shutdown: CancellationToken,
+    oauth2: Option<Arc<OAuth2Verifier>>,
 ) -> Router {
-    router_with_state(BrokerApiState::new(store, shutdown), token)
+    router_with_state(BrokerApiState::new(store, shutdown), token, oauth2)
 }
 
-fn router_with_state(state: BrokerApiState, token: ApiToken) -> Router {
+fn router_with_state(
+    state: BrokerApiState,
+    token: ApiToken,
+    oauth2: Option<Arc<OAuth2Verifier>>,
+) -> Router {
     let policy = RequestPolicy {
         token,
         store: state.store.clone(),
         authentication_slots: state.authentication_slots.clone(),
         shutdown: state.shutdown.clone(),
+        oauth2,
     };
     let administrative = Router::new()
         .route("/namespaces", post(create_namespace).get(list_namespaces))
@@ -175,6 +182,10 @@ async fn protect_request(
                         span.record("application", identity.application.as_str());
                         span.record("credential_id", identity.key_id.to_wire_string());
                     }
+                    Principal::OAuth2(identity) => {
+                        span.record("auth_method", "oauth2");
+                        span.record("application", identity.application.as_str());
+                    }
                 }
                 if policy.shutdown.is_cancelled() {
                     ApiError::shutting_down().into_response()
@@ -196,7 +207,7 @@ async fn protect_request(
 fn require_bootstrap(principal: &Principal) -> Result<(), ApiError> {
     match principal {
         Principal::Bootstrap => Ok(()),
-        Principal::ApiKey(_) => Err(ApiError::forbidden()),
+        Principal::ApiKey(_) | Principal::OAuth2(_) => Err(ApiError::forbidden()),
     }
 }
 
@@ -204,7 +215,8 @@ fn require_namespace_access(principal: &Principal, namespace: &EntityName) -> Re
     match principal {
         Principal::Bootstrap => Ok(()),
         Principal::ApiKey(identity) if &identity.namespace == namespace => Ok(()),
-        Principal::ApiKey(_) => Err(ApiError::forbidden()),
+        Principal::OAuth2(identity) if &identity.namespace == namespace => Ok(()),
+        Principal::ApiKey(_) | Principal::OAuth2(_) => Err(ApiError::forbidden()),
     }
 }
 

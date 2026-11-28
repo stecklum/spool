@@ -12,6 +12,7 @@ use super::{
 };
 
 mod api_keys;
+mod oauth2;
 
 fn valid_publish() -> Value {
     json!({"target":{"kind":"queue","name":"jobs"}, "subject":"jobs.requested",
@@ -122,12 +123,24 @@ struct HttpBroker {
 
 impl HttpBroker {
     async fn start(path: &Path) -> Self {
+        Self::start_with_oauth2(path, None).await
+    }
+
+    async fn start_with_oauth2(
+        path: &Path,
+        oauth2: Option<std::sync::Arc<super::OAuth2Verifier>>,
+    ) -> Self {
         let (store, worker) = timeout(TEST_TIMEOUT, start_message_store(path.to_owned()))
             .await
             .unwrap()
             .unwrap();
         let state = super::BrokerApiState::new(store.clone(), CancellationToken::new());
-        let server = TestServer::start(super::router_with_state(state.clone(), test_token())).await;
+        let server = TestServer::start(super::router_with_state(
+            state.clone(),
+            test_token(),
+            oauth2,
+        ))
+        .await;
         let client = Client::builder()
             .no_proxy()
             .timeout(TEST_TIMEOUT)

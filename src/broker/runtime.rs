@@ -1,4 +1,4 @@
-use std::{error::Error, io};
+use std::{collections::HashSet, error::Error, io, sync::Arc};
 
 use tokio::{
     net::TcpListener,
@@ -10,6 +10,7 @@ use crate::config::{ApiToken, BrokerConfig};
 
 use super::{
     api,
+    security::oauth2::{OAuth2Config, OAuth2Verifier},
     store::{
         StoreError,
         actor::{MessageStoreHandle, start_message_store},
@@ -47,7 +48,15 @@ pub(crate) async fn run_broker_on(
         return Err(io::Error::other("broker listener must use a loopback address").into());
     }
     let (store, worker) = start_message_store(config.database_path).await?;
-    let result = serve_broker(listener, &store, config.api_token, config.webhook, shutdown).await;
+    let result = serve_broker(
+        listener,
+        &store,
+        config.api_token,
+        config.webhook,
+        config.oauth2,
+        shutdown,
+    )
+    .await;
 
     drop(store);
     let joined = worker.join().await.map_err(ComponentError::from);
@@ -59,13 +68,26 @@ async fn serve_broker(
     store: &MessageStoreHandle,
     token: ApiToken,
     webhook: Option<WebhookBinding>,
+    oauth2: Option<OAuth2Config>,
     shutdown: CancellationToken,
 ) -> Result<(), ComponentError> {
+    let oauth2 = match oauth2 {
+        Some(config) => {
+            let mut checked = HashSet::new();
+            for namespace in config.namespaces() {
+                if checked.insert(namespace) {
+                    store.get_namespace(namespace.clone()).await?;
+                }
+            }
+            Some(Arc::new(OAuth2Verifier::load(config).await?))
+        }
+        None => None,
+    };
     let adapter = match webhook {
         Some(binding) => Some(prepare_webhook(store, binding).await?),
         None => None,
     };
-    let router = api::router(store.clone(), token, shutdown.clone());
+    let router = api::router(store.clone(), token, shutdown.clone(), oauth2);
     tracing::info!(bind_addr = %listener.local_addr()?, "broker listening");
 
     let mut components = JoinSet::new();

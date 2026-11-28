@@ -30,6 +30,7 @@ impl Runtime {
             database_path: database_path.to_owned(),
             api_token: TOKEN.parse().unwrap(),
             webhook,
+            oauth2: None,
         };
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(run_broker_on(listener, config, shutdown.clone()));

@@ -36,10 +36,42 @@ done
 
 mkdir -p "$ARCHIVE_DIR"
 
-# Vorhandenes Archiv entfernen
-rm -f "$ARCHIVE"
+WORK_DIR="$(mktemp -d "$ARCHIVE_DIR/.archive.XXXXXX")"
+trap 'rm -f -- "$WORK_DIR/paths" "$WORK_DIR/checked" "$WORK_DIR/content.zip"; rmdir -- "$WORK_DIR"' EXIT
 
-# Dateien und Ordner archivieren
-zip -r "$ARCHIVE" "${INCLUDE[@]}"
+# Lokale Änderungen und neue, sichtbare Dateien aufnehmen.
+git ls-files --cached --others --exclude-standard --deduplicate -z -- "${INCLUDE[@]}" > "$WORK_DIR/paths"
 
+# Ignore-Regeln gelten beim Export auch für Dateien, die bereits im Index stehen.
+IGNORE_STATUS=0
+git check-ignore --no-index --verbose --non-matching -z --stdin \
+    < "$WORK_DIR/paths" > "$WORK_DIR/checked" || IGNORE_STATUS=$?
+if (( IGNORE_STATUS > 1 )); then
+    exit "$IGNORE_STATUS"
+fi
+
+FILES=()
+while IFS= read -r -d '' source && IFS= read -r -d '' line \
+    && IFS= read -r -d '' pattern && IFS= read -r -d '' path; do
+    if [[ -n "$pattern" && "$pattern" != '!'* ]] || [[ ! -f "$path" || -L "$path" ]]; then
+        continue
+    fi
+    parent="$path"
+    while [[ "$parent" == */* ]]; do
+        parent="${parent%/*}"
+        if [[ -L "$parent" ]]; then
+            continue 2
+        fi
+    done
+    FILES+=("$path")
+done < "$WORK_DIR/checked"
+
+if (( ${#FILES[@]} == 0 )) || [[ -d "$ARCHIVE" ]]; then
+    echo 'Fehler: Keine archivierbaren Dateien oder ungültiges ZIP-Ziel.' >&2
+    exit 1
+fi
+
+# Als separate Datei schreiben, bis das neue ZIP vollständig ist.
+zip -q -y "$WORK_DIR/content.zip" -- "${FILES[@]}"
+mv -f -- "$WORK_DIR/content.zip" "$ARCHIVE"
 echo "Archiv erfolgreich erstellt: $ARCHIVE"

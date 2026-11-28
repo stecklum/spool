@@ -38,6 +38,7 @@ uuid = { version = "1", features = ["v4"] }
 base64 = "0.22.1"
 getrandom = "0.4.3"
 sha2 = "0.10.9"
+jsonwebtoken = { version = "11.1", features = ["aws_lc_rs"] }
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }

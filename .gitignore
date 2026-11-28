@@ -1,3 +1,33 @@
 /archives
 /target
-events.jsonl
+
+# Local broker databases, SQLite sidecars, and event journal copies
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.jsonl
+*.jsonl.*
+*.jsonl-*
+
+# Local credentials and operator configuration
+/.spool-local/
+.env
+.env.*
+.envrc
+.envrc.*
+oauth2.toml
+oauth2.local.toml
+oauth2.toml.*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Synthetic RSA keys committed with the OAuth2 tests
+!/src/broker/security/oauth2/fixtures/key-a.pem
+!/src/broker/security/oauth2/fixtures/key-a-public.pem
+!/src/broker/security/oauth2/fixtures/key-b.pem
+!/src/broker/security/oauth2/fixtures/key-b-public.pem

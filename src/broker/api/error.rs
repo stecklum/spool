@@ -13,6 +13,7 @@ pub(super) struct ApiError {
     status: StatusCode,
     pub(super) code: &'static str,
     message: &'static str,
+    invalid_access_token: bool,
 }
 
 #[derive(Serialize)]
@@ -27,6 +28,7 @@ impl ApiError {
             status,
             code,
             message,
+            invalid_access_token: false,
         }
     }
 
@@ -59,6 +61,21 @@ impl ApiError {
             StatusCode::UNAUTHORIZED,
             "unauthorized",
             "A valid Bearer token is required.",
+        )
+    }
+
+    pub(super) fn invalid_access_token() -> Self {
+        Self {
+            invalid_access_token: true,
+            ..Self::unauthorized()
+        }
+    }
+
+    pub(super) fn identity_provider_unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "identity_provider_unavailable",
+            "The identity provider is unavailable.",
         )
     }
 
@@ -106,9 +123,14 @@ impl IntoResponse for ApiError {
         )
             .into_response();
         if self.status == StatusCode::UNAUTHORIZED {
+            let challenge = if self.invalid_access_token {
+                "Bearer error=\"invalid_token\""
+            } else {
+                "Bearer"
+            };
             response
                 .headers_mut()
-                .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+                .insert(WWW_AUTHENTICATE, HeaderValue::from_static(challenge));
         }
         response
     }

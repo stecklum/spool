@@ -12,11 +12,12 @@ if (args is not (["publish"] or ["publish", _] or ["consume"] or ["consume", "--
 
 try
 {
-    var token = Environment.GetEnvironmentVariable("SPOOL_CLIENT_API_KEY")
+    var token = Environment.GetEnvironmentVariable("SPOOL_CLIENT_ACCESS_TOKEN")
+        ?? Environment.GetEnvironmentVariable("SPOOL_CLIENT_API_KEY")
         ?? Environment.GetEnvironmentVariable("SPOOL_API_TOKEN");
     if (string.IsNullOrWhiteSpace(token))
     {
-        throw new InvalidOperationException("Set SPOOL_CLIENT_API_KEY or SPOOL_API_TOKEN to a valid credential.");
+        throw new InvalidOperationException("Set SPOOL_CLIENT_ACCESS_TOKEN, SPOOL_CLIENT_API_KEY or SPOOL_API_TOKEN to a valid credential.");
     }
 
     var bindAddress = Environment.GetEnvironmentVariable("SPOOL_BIND_ADDR") ?? "127.0.0.1:3000";

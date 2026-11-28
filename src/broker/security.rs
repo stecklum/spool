@@ -6,6 +6,8 @@ use subtle::ConstantTimeEq;
 
 use super::message::EntityName;
 
+pub(crate) mod oauth2;
+
 #[cfg(test)]
 mod tests;
 
@@ -168,9 +170,19 @@ pub(crate) struct ApiKeyIdentity {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OAuth2Identity {
+    pub(crate) issuer: String,
+    pub(crate) subject: String,
+    pub(crate) client_id: String,
+    pub(crate) namespace: EntityName,
+    pub(crate) application: EntityName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Principal {
     Bootstrap,
     ApiKey(ApiKeyIdentity),
+    OAuth2(OAuth2Identity),
 }
 
 #[derive(Debug)]

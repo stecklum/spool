@@ -1,6 +1,12 @@
-use std::{env, net::SocketAddr, path::PathBuf};
+use std::{
+    env,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
 
-use crate::broker::{delivery::DeliveryTarget, webhook::WebhookBinding};
+use crate::broker::{
+    delivery::DeliveryTarget, security::oauth2::OAuth2Config, webhook::WebhookBinding,
+};
 
 use super::{ApiToken, ConfigError, parse_api_token, parse_bind_addr};
 
@@ -36,6 +42,7 @@ pub(crate) struct BrokerConfig {
     pub(crate) database_path: PathBuf,
     pub(crate) api_token: ApiToken,
     pub(crate) webhook: Option<WebhookBinding>,
+    pub(crate) oauth2: Option<OAuth2Config>,
 }
 
 #[derive(Default)]
@@ -46,6 +53,7 @@ struct RawBrokerConfig {
     webhook_namespace: Option<String>,
     webhook_target: Option<String>,
     webhook_url: Option<String>,
+    oauth2_path: Option<String>,
 }
 
 impl BrokerConfig {
@@ -57,6 +65,7 @@ impl BrokerConfig {
             webhook_namespace: read_env("SPOOL_WEBHOOK_NAMESPACE")?,
             webhook_target: read_env("SPOOL_WEBHOOK_TARGET")?,
             webhook_url: read_env("SPOOL_WEBHOOK_URL")?,
+            oauth2_path: read_env("SPOOL_OAUTH2_CONFIG")?,
         }
         .try_into()
     }
@@ -99,11 +108,23 @@ impl TryFrom<RawBrokerConfig> for BrokerConfig {
             }
         };
 
+        let oauth2 = raw
+            .oauth2_path
+            .as_deref()
+            .map(|path| {
+                OAuth2Config::load(Path::new(path)).map_err(|reason| ConfigError::Invalid {
+                    name: "SPOOL_OAUTH2_CONFIG",
+                    reason,
+                })
+            })
+            .transpose()?;
+
         Ok(Self {
             bind_addr,
             database_path: PathBuf::from(database_path),
             api_token,
             webhook,
+            oauth2,
         })
     }
 }

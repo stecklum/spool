@@ -489,6 +489,7 @@ async fn broker_api_fails_closed_when_authentication_is_unavailable() {
         MessageStoreHandle::stopped_for_test(),
         test_token(),
         CancellationToken::new(),
+        None,
     ))
     .await;
     let response = broker
