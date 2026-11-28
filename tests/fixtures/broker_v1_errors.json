@@ -1,0 +1,239 @@
+[
+  {
+    "status": 400,
+    "body": {
+      "code": "invalid_lease_token",
+      "message": "The lease token must be a canonical UUIDv4."
+    },
+    "sdkException": "SpoolApiException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 400,
+    "body": {
+      "code": "invalid_payload_encoding",
+      "message": "The payload must be standard Base64 with padding."
+    },
+    "sdkException": "SpoolApiException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 400,
+    "body": {
+      "code": "invalid_request",
+      "message": "The request contains invalid data."
+    },
+    "sdkException": "SpoolApiException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 401,
+    "body": {
+      "code": "unauthorized",
+      "message": "A valid Bearer token is required."
+    },
+    "wwwAuthenticate": "Bearer",
+    "sdkException": "SpoolAuthenticationException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 401,
+    "body": {
+      "code": "unauthorized",
+      "message": "A valid Bearer token is required."
+    },
+    "wwwAuthenticate": "Bearer error=\"invalid_token\"",
+    "sdkException": "SpoolAuthenticationException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 403,
+    "body": {
+      "code": "forbidden",
+      "message": "The authenticated principal cannot perform this operation."
+    },
+    "sdkException": "SpoolForbiddenException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 404,
+    "body": {
+      "code": "api_key_not_found",
+      "message": "The API key does not exist in this namespace."
+    },
+    "sdkException": "SpoolApiException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 404,
+    "body": {
+      "code": "namespace_not_found",
+      "message": "The namespace does not exist."
+    },
+    "sdkException": "SpoolApiException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 404,
+    "body": {
+      "code": "target_not_found",
+      "message": "The delivery target does not exist."
+    },
+    "sdkException": "SpoolApiException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 404,
+    "body": {
+      "code": "topic_not_found",
+      "message": "The topic does not exist."
+    },
+    "sdkException": "SpoolApiException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 408,
+    "body": {
+      "code": "request_body_timeout",
+      "message": "The request body did not arrive in time."
+    },
+    "sdkException": "SpoolApiException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 409,
+    "body": {
+      "code": "deduplication_conflict",
+      "message": "The deduplication key already identifies a different message."
+    },
+    "sdkException": "SpoolDeduplicationConflictException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 409,
+    "body": {
+      "code": "lease_lost",
+      "message": "The delivery lease is no longer valid."
+    },
+    "sdkException": "SpoolLeaseLostException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 409,
+    "body": {
+      "code": "namespace_already_exists",
+      "message": "The namespace already exists."
+    },
+    "sdkException": "SpoolApiException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 409,
+    "body": {
+      "code": "no_matching_subscriptions",
+      "message": "No subscription matches the message subject."
+    },
+    "sdkException": "SpoolApiException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 409,
+    "body": {
+      "code": "resource_already_exists",
+      "message": "The resource already exists."
+    },
+    "sdkException": "SpoolApiException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 413,
+    "body": {
+      "code": "payload_too_large",
+      "message": "The request body or message payload is too large."
+    },
+    "sdkException": "SpoolApiException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 415,
+    "body": {
+      "code": "unsupported_media_type",
+      "message": "The request must contain JSON."
+    },
+    "sdkException": "SpoolApiException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 429,
+    "body": {
+      "code": "authentication_capacity_exhausted",
+      "message": "All authentication request slots are in use."
+    },
+    "sdkException": "SpoolRateLimitedException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 429,
+    "body": {
+      "code": "consumer_capacity_exhausted",
+      "message": "All consumer request slots are in use."
+    },
+    "sdkException": "SpoolRateLimitedException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 429,
+    "body": {
+      "code": "rate_limited",
+      "message": "The request rate limit was reached."
+    },
+    "retryAfter": 1,
+    "sdkException": "SpoolRateLimitedException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 429,
+    "body": {
+      "code": "request_capacity_exhausted",
+      "message": "All request slots are in use."
+    },
+    "sdkException": "SpoolRateLimitedException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 500,
+    "body": {
+      "code": "internal_error",
+      "message": "An internal broker error occurred."
+    },
+    "sdkException": "SpoolApiException",
+    "mutationOutcome": "Unknown"
+  },
+  {
+    "status": 503,
+    "body": {
+      "code": "broker_shutting_down",
+      "message": "The broker is shutting down."
+    },
+    "sdkException": "SpoolApiException",
+    "mutationOutcome": "Rejected"
+  },
+  {
+    "status": 503,
+    "body": {
+      "code": "broker_unavailable",
+      "message": "The broker storage worker is unavailable."
+    },
+    "sdkException": "SpoolApiException",
+    "mutationOutcome": "Unknown"
+  },
+  {
+    "status": 503,
+    "body": {
+      "code": "identity_provider_unavailable",
+      "message": "The identity provider is unavailable."
+    },
+    "sdkException": "SpoolApiException",
+    "mutationOutcome": "Rejected"
+  }
+]

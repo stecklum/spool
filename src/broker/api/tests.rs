@@ -61,7 +61,7 @@ fn broker_api_validates_wire_contract_and_domain_conversions() {
     ] {
         let mut request = valid_publish();
         request[field] = value;
-        assert_eq!(publish_message(request).err().unwrap().code, code);
+        assert_eq!(publish_message(request).err().unwrap().code(), code);
     }
     let mut request = valid_publish();
     request["namespace"] = json!("other");

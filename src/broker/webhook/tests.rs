@@ -607,9 +607,7 @@ async fn webhook_respects_attempt_timeout_and_handles_lost_leases() {
             second_consumer
                 .abandon(
                     ConsumerAccess::Trusted,
-                    fixture.namespace.clone(),
-                    id,
-                    token,
+                    LeaseSettlement::new(fixture.namespace.clone(), id, token),
                 )
                 .await
                 .unwrap();

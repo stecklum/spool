@@ -170,9 +170,7 @@ fn abandoned_receive_response_is_recovered_after_restart() {
     store
         .complete(
             &ConsumerAccess::Trusted,
-            &namespace,
-            recovered.id(),
-            recovered.lease().token(),
+            &LeaseSettlement::new(namespace.clone(), recovered.id(), recovered.lease().token()),
         )
         .unwrap();
     let completed: (String, i64, bool) = store

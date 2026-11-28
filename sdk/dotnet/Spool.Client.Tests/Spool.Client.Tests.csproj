@@ -14,5 +14,6 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" PrivateAssets="all" />
     <ProjectReference Include="../Spool.Client/Spool.Client.csproj" />
     <Using Include="Xunit" />
+    <EmbeddedResource Include="../../../tests/fixtures/broker_v1_errors.json" LogicalName="broker_v1_errors.json" />
   </ItemGroup>
 </Project>

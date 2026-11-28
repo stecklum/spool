@@ -287,34 +287,81 @@ public sealed class ClientTests
     }
 
     [Fact]
-    public async Task Client_maps_errors_and_enforces_transport_limits()
+    public async Task Client_requires_the_expected_response_for_each_settlement_operation()
     {
         var time = new TestClock();
-        foreach (var (status, code, expected) in new[]
+        var lease = Lease(time);
+        var jsonLease = Make(Factory.From(_ => Json(new
         {
-            (HttpStatusCode.Unauthorized, "unauthorized", typeof(SpoolAuthenticationException)),
-            (HttpStatusCode.Forbidden, "forbidden", typeof(SpoolForbiddenException)),
-            (HttpStatusCode.Conflict, "lease_lost", typeof(SpoolLeaseLostException)),
-            (HttpStatusCode.Conflict, "deduplication_conflict", typeof(SpoolDeduplicationConflictException)),
-            (HttpStatusCode.TooManyRequests, "rate_limited", typeof(SpoolRateLimitedException)),
-            (HttpStatusCode.ServiceUnavailable, "broker_unavailable", typeof(SpoolApiException))
-        })
+            token = LeaseToken,
+            expiresAtUnixMs = lease.ExpiresAt.ToUnixTimeMilliseconds()
+        })), time);
+
+        await Assert.ThrowsAsync<SpoolProtocolException>(() => jsonLease.CompleteAsync(lease));
+        await Assert.ThrowsAsync<SpoolProtocolException>(() => jsonLease.AbandonAsync(lease));
+
+        var noContent = Make(Factory.From(_ => new HttpResponseMessage(HttpStatusCode.NoContent)), time);
+        await Assert.ThrowsAsync<SpoolProtocolException>(() => noContent.RenewAsync(lease));
+
+        var differentToken = Make(Factory.From(_ => Json(new
         {
+            token = "550e8400-e29b-41d4-a716-446655440001",
+            expiresAtUnixMs = lease.ExpiresAt.AddSeconds(10).ToUnixTimeMilliseconds()
+        })), time);
+        var failure = await Assert.ThrowsAsync<SpoolProtocolException>(() => differentToken.RenewAsync(lease));
+        Assert.Equal(SpoolFailureOutcome.Unknown, failure.Outcome);
+    }
+
+    [Fact]
+    public async Task Client_classifies_shared_broker_error_responses()
+    {
+        using var fixture = typeof(ClientTests).Assembly.GetManifestResourceStream("broker_v1_errors.json")
+            ?? throw new InvalidOperationException("The broker error fixture was not embedded.");
+        using var contract = await JsonDocument.ParseAsync(fixture);
+        var time = new TestClock();
+
+        foreach (var entry in contract.RootElement.EnumerateArray())
+        {
+            var status = (HttpStatusCode)entry.GetProperty("status").GetInt32();
+            var body = entry.GetProperty("body");
+            var expectedCode = body.GetProperty("code").GetString();
+            var expectedException = entry.GetProperty("sdkException").GetString();
+            var expectedOutcome = Enum.Parse<SpoolFailureOutcome>(entry.GetProperty("mutationOutcome").GetString()!);
+            var retryAfter = entry.TryGetProperty("retryAfter", out var delay)
+                ? TimeSpan.FromSeconds(delay.GetInt32()) : (TimeSpan?)null;
+
             var client = Make(Factory.From(_ =>
             {
-                var response = Error(status, code);
-                response.Headers.RetryAfter = new RetryConditionHeaderValue(Now.AddSeconds(2));
+                var response = Json(body, status);
+                if (retryAfter is { } delta)
+                    response.Headers.RetryAfter = new RetryConditionHeaderValue(delta);
+                if (entry.TryGetProperty("wwwAuthenticate", out var challenge))
+                    response.Headers.WwwAuthenticate.ParseAdd(challenge.GetString()!);
                 return response;
             }), time);
-            var error = Assert.IsAssignableFrom<SpoolApiException>(
-                await Record.ExceptionAsync(() => client.CompleteAsync(Lease(time))));
-            Assert.IsType(expected, error);
-            Assert.Equal(status, error.StatusCode);
-            Assert.Equal(code, error.ErrorCode);
-            Assert.DoesNotContain(Secret, error.ToString());
-            if (error is SpoolRateLimitedException rate)
-                Assert.Equal(TimeSpan.FromSeconds(2), rate.RetryAfter);
+
+            var error = await Assert.ThrowsAnyAsync<SpoolApiException>(() => client.CompleteAsync(Lease(time)));
+            Assert.Equal((status, expectedCode, expectedException, expectedOutcome, retryAfter),
+                (error.StatusCode, error.ErrorCode, error.GetType().Name, error.Outcome,
+                    (error as SpoolRateLimitedException)?.RetryAfter));
+            Assert.DoesNotContain(body.GetProperty("message").GetString()!, error.ToString());
         }
+    }
+
+    [Fact]
+    public async Task Client_enforces_transport_limits()
+    {
+        var time = new TestClock();
+        var dateLimited = Make(Factory.From(_ =>
+        {
+            var response = Error(HttpStatusCode.TooManyRequests, "rate_limited");
+            response.Headers.RetryAfter = new RetryConditionHeaderValue(Now.AddSeconds(2));
+            return response;
+        }), time);
+        var rate = await Assert.ThrowsAsync<SpoolRateLimitedException>(() => dateLimited.CompleteAsync(Lease(time)));
+        Assert.Equal(TimeSpan.FromSeconds(2), rate.RetryAfter);
+        Assert.DoesNotContain(Secret, rate.ToString());
+
         var garbage = Make(Factory.From(_ => new HttpResponseMessage(HttpStatusCode.Created)
         {
             Content = new StringContent("{" + Secret, Encoding.UTF8, "application/json")
@@ -450,15 +497,28 @@ public sealed class ClientTests
             Assert.DoesNotContain(Secret, error.ToString());
             Assert.Equal(before + 1, requests);
         }
-        var unverified = Make(Factory.From(_ =>
+        foreach (var response in new Func<HttpResponseMessage>[]
         {
-            requests++;
-            return Error(HttpStatusCode.TooManyRequests, Secret);
-        }), time);
-        var apiError = await Assert.ThrowsAsync<SpoolApiException>(() => unverified.PublishAsync(Publication()));
-        Assert.Equal("unknown_error", apiError.ErrorCode);
-        Assert.Equal(SpoolFailureOutcome.Unknown, apiError.Outcome);
-        Assert.Equal(9, requests);
+            () => Error(HttpStatusCode.TooManyRequests, Secret),
+            () => Error(HttpStatusCode.TooManyRequests, "forbidden"),
+            () => Error(HttpStatusCode.Forbidden, "rate_limited"),
+            () => new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+            {
+                Content = new StringContent("""{"code":"rate_limited"}""", Encoding.UTF8, "application/json")
+            }
+        })
+        {
+            int before = requests;
+            var unverified = Make(Factory.From(_ =>
+            {
+                requests++;
+                return response();
+            }), time);
+            var apiError = await Assert.ThrowsAsync<SpoolApiException>(() => Await(unverified.PublishAsync(Publication())));
+            Assert.Equal("unknown_error", apiError.ErrorCode);
+            Assert.Equal(SpoolFailureOutcome.Unknown, apiError.Outcome);
+            Assert.Equal(before + 1, requests);
+        }
 
         int cappedAttempts = 0;
         var confirmed = new SpoolAdministrationClient(Address, new BootstrapCredentialProvider(Bootstrap),
@@ -484,6 +544,31 @@ public sealed class ClientTests
         Assert.Equal(SpoolFailureOutcome.Unknown, rejected.Outcome);
         Assert.Equal(2, uncertainAttempts);
 
+    }
+
+    [Fact]
+    public async Task Client_retries_a_mutation_after_a_confirmed_broker_rate_limit()
+    {
+        var time = new TestClock();
+        int attempts = 0;
+        var client = Make(Factory.From(_ =>
+        {
+            if (++attempts == 1)
+            {
+                var rejection = Error(HttpStatusCode.TooManyRequests, "rate_limited");
+                rejection.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(1));
+                return rejection;
+            }
+            return Receipt();
+        }), time);
+
+        var publish = client.PublishAsync(Publication());
+        await time.WaitForTimerAsync(delay => delay == TimeSpan.FromSeconds(1));
+        time.Advance(0.5);
+        Assert.Equal(1, attempts);
+        time.Advance(0.5);
+        Assert.Equal(PublishOutcome.Created, (await Await(publish)).Outcome);
+        Assert.Equal(2, attempts);
     }
 
     private sealed class UnresponsiveProvider(Task<string> pending) : ICredentialProvider

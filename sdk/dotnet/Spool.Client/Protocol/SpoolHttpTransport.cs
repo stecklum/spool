@@ -49,7 +49,7 @@ internal sealed class SpoolHttpTransport(
                 var data = await HttpJson.ReadAsync(response.Content, limit, token).ConfigureAwait(false);
 
                 if (!response.IsSuccessStatusCode)
-                    throw ApiError(response, data, Outcome());
+                    throw BrokerErrorResponse.Translate(response, data, Outcome(), timeProvider);
                 if (status != HttpStatusCode.NoContent && !HttpJson.IsJson(response.Content))
                     throw new JsonException();
                 var result = parse(response.StatusCode, data);
@@ -119,59 +119,5 @@ internal sealed class SpoolHttpTransport(
         {
             throw new SpoolCredentialException("The credential provider could not supply a bearer token.");
         }
-    }
-
-    private SpoolException ApiError(HttpResponseMessage response, ReadOnlyMemory<byte> body, SpoolFailureOutcome outcome)
-    {
-        var status = response.StatusCode;
-        if ((int)status < 400)
-            return new SpoolProtocolException("The broker returned an unexpected HTTP status.", outcome, status);
-        if (!HttpJson.IsJson(response.Content))
-            return new SpoolApiException(status, "unknown_error", outcome);
-
-        string code;
-        try
-        {
-            code = HttpJson.Decode<ErrorDto>(body).Code;
-        }
-        catch (JsonException)
-        {
-            return new SpoolApiException(status, "unknown_error", outcome);
-        }
-
-        return (status, code) switch
-        {
-            (HttpStatusCode.Unauthorized, "unauthorized") => new SpoolAuthenticationException(),
-            (HttpStatusCode.Forbidden, "forbidden") => new SpoolForbiddenException(),
-            (HttpStatusCode.Conflict, "lease_lost") => new SpoolLeaseLostException(),
-            (HttpStatusCode.Conflict, "deduplication_conflict") => new SpoolDeduplicationConflictException(),
-            (HttpStatusCode.TooManyRequests, "rate_limited" or "request_capacity_exhausted"
-                or "consumer_capacity_exhausted" or "authentication_capacity_exhausted") =>
-                new SpoolRateLimitedException(code, GetRetryAfter(response)),
-            (HttpStatusCode.BadRequest, "invalid_request" or "invalid_payload_encoding" or "invalid_lease_token")
-            or (HttpStatusCode.UnsupportedMediaType, "unsupported_media_type")
-            or (HttpStatusCode.RequestTimeout, "request_body_timeout")
-            or (HttpStatusCode.RequestEntityTooLarge, "payload_too_large")
-            or (HttpStatusCode.NotFound, "namespace_not_found" or "target_not_found" or "topic_not_found" or "api_key_not_found")
-            or (HttpStatusCode.Conflict, "namespace_already_exists" or "resource_already_exists" or "no_matching_subscriptions")
-            or (HttpStatusCode.ServiceUnavailable, "broker_shutting_down" or "identity_provider_unavailable") =>
-                new SpoolApiException(status, code, SpoolFailureOutcome.Rejected),
-            (HttpStatusCode.ServiceUnavailable, "broker_unavailable") or (HttpStatusCode.InternalServerError, "internal_error") =>
-                new SpoolApiException(status, code, outcome),
-            _ => new SpoolApiException(status, "unknown_error", outcome)
-        };
-    }
-
-    private TimeSpan? GetRetryAfter(HttpResponseMessage response)
-    {
-        var value = response.Headers.RetryAfter;
-        if (value?.Delta is { } delta)
-            return delta;
-        if (value?.Date is { } date)
-        {
-            var difference = date - timeProvider.GetUtcNow();
-            return difference > TimeSpan.Zero ? difference : TimeSpan.Zero;
-        }
-        return null;
     }
 }

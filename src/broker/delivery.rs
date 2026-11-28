@@ -125,6 +125,22 @@ impl fmt::Debug for LeaseToken {
     }
 }
 
+pub(crate) struct LeaseSettlement {
+    pub(crate) namespace: EntityName,
+    pub(crate) delivery_id: DeliveryId,
+    pub(crate) token: LeaseToken,
+}
+
+impl LeaseSettlement {
+    pub(crate) fn new(namespace: EntityName, delivery_id: DeliveryId, token: LeaseToken) -> Self {
+        Self {
+            namespace,
+            delivery_id,
+            token,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Lease {
     token: LeaseToken,

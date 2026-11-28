@@ -3,7 +3,10 @@ use std::time::Instant;
 use bytes::Bytes;
 use tokio::time::timeout;
 
-use crate::broker::resource::{EntityKey, SubscriptionDefinition, SubscriptionKey};
+use crate::broker::{
+    delivery::LeaseSettlement,
+    resource::{EntityKey, SubscriptionDefinition, SubscriptionKey},
+};
 
 use super::actor::start_message_store;
 use super::*;
@@ -1082,7 +1085,11 @@ fn store_migrates_v8_to_v9_preserving_existing_deliveries() {
     let id = delivery_id_from_sql(2).unwrap();
     let at = |ms| UNIX_EPOCH + Duration::from_millis(ms);
     assert!(matches!(
-        store.complete_with_clock(&access, &namespace, id, token, || at(2000)),
+        store.complete_with_clock(
+            &access,
+            &LeaseSettlement::new(namespace.clone(), id, token),
+            || at(2000)
+        ),
         Err(StoreError::LeaseLost)
     ));
     assert_eq!(broker_data_snapshot(&store.connection), before);

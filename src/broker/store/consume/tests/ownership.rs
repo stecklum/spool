@@ -90,24 +90,40 @@ fn delivery_ownership_is_preserved_and_cleared_across_transitions() {
     }
     let token = |i: usize| batch.deliveries[i].lease().token();
     store
-        .renew_with_clock(&a, &ns, jobs[0].0, token(0), || time(101_000))
+        .renew_with_clock(
+            &a,
+            &LeaseSettlement::new(ns.clone(), jobs[0].0, token(0)),
+            || time(101_000),
+        )
         .unwrap();
     assert_eq!(
         owner(&store.connection, jobs[0].0).as_deref(),
         Some("worker-a")
     );
     store
-        .complete_with_clock(&a, &ns, jobs[0].0, token(0), || time(102_000))
+        .complete_with_clock(
+            &a,
+            &LeaseSettlement::new(ns.clone(), jobs[0].0, token(0)),
+            || time(102_000),
+        )
         .unwrap();
     assert_completed(&store.connection, jobs[0].0, 1);
     assert_eq!(owner(&store.connection, jobs[0].0), None);
     store
-        .abandon_with_clock(&a, &ns, jobs[1].0, token(1), || time(103_000))
+        .abandon_with_clock(
+            &a,
+            &LeaseSettlement::new(ns.clone(), jobs[1].0, token(1)),
+            || time(103_000),
+        )
         .unwrap();
     assert_available(&store.connection, jobs[1].0, 1);
     assert_eq!(owner(&store.connection, jobs[1].0), None);
     store
-        .abandon_with_clock(&a, &ns, jobs[4].0, token(4), || time(103_000))
+        .abandon_with_clock(
+            &a,
+            &LeaseSettlement::new(ns.clone(), jobs[4].0, token(4)),
+            || time(103_000),
+        )
         .unwrap();
     assert_eq!(
         delivery_state(&store.connection, jobs[4].0).unwrap().state,

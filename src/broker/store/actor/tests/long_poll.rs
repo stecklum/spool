@@ -187,7 +187,7 @@ async fn long_poll_wakes_for_scheduled_delivery() {
         tokio::select! {
             biased;
             _ = &mut waiting => panic!("leased delivery returned before abandon"),
-            result = handle.abandon(ConsumerAccess::Trusted, namespace.clone(), original.id(), original.lease().token()) => result.unwrap(),
+            result = handle.abandon(ConsumerAccess::Trusted, LeaseSettlement::new(namespace.clone(), original.id(), original.lease().token())) => result.unwrap(),
         }
         let retry_at: i64 = Connection::open(directory.path().join("spool.db")).unwrap().query_row(
             "SELECT available_at_unix_ms FROM deliveries WHERE id = ?1",
@@ -206,9 +206,11 @@ async fn long_poll_wakes_for_scheduled_delivery() {
     handle
         .complete(
             ConsumerAccess::Trusted,
-            namespace.clone(),
-            after_abandon.id(),
-            after_abandon.lease().token(),
+            LeaseSettlement::new(
+                namespace.clone(),
+                after_abandon.id(),
+                after_abandon.lease().token(),
+            ),
         )
         .await
         .unwrap();

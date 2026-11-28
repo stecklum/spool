@@ -11,7 +11,7 @@ use tracing::Instrument;
 use crate::config::parse_delivery_url;
 
 use super::{
-    delivery::{DeliveryTarget, LeasedDelivery},
+    delivery::{DeliveryTarget, LeaseSettlement, LeasedDelivery},
     message::EntityName,
     store::{StoreError, actor::MessageStoreHandle},
 };
@@ -242,18 +242,17 @@ impl WebhookAdapter {
                     false
                 }
             };
-            let namespace = delivery.namespace().clone();
-            let id = delivery.id();
-            let token = lease.token();
+            let settlement =
+                LeaseSettlement::new(delivery.namespace().clone(), delivery.id(), lease.token());
             let result = if success {
                 span.record("settlement", "complete");
                 self.store
-                    .complete(ConsumerAccess::Trusted, namespace, id, token)
+                    .complete(ConsumerAccess::Trusted, settlement)
                     .await
             } else {
                 span.record("settlement", "abandon");
                 self.store
-                    .abandon(ConsumerAccess::Trusted, namespace, id, token)
+                    .abandon(ConsumerAccess::Trusted, settlement)
                     .await
             };
             match result {

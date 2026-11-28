@@ -3,7 +3,7 @@ use std::{num::NonZeroU64, time::SystemTime};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::broker::{
-    delivery::{DeliveryId, DeliveryTarget, Lease, LeaseToken, LeasedDelivery},
+    delivery::{DeliveryId, DeliveryTarget, Lease, LeaseSettlement, LeaseToken, LeasedDelivery},
     message::EntityName,
     retry::MAX_ATTEMPTS,
     security::authorization::ConsumerAccess,
@@ -34,33 +34,24 @@ impl SqliteMessageStore {
     pub(crate) fn complete(
         &mut self,
         access: &ConsumerAccess,
-        namespace: &EntityName,
-        id: DeliveryId,
-        token: LeaseToken,
+        settlement: &LeaseSettlement,
     ) -> Result<(), StoreError> {
-        self.complete_with_clock(access, namespace, id, token, SystemTime::now)
+        self.complete_with_clock(access, settlement, SystemTime::now)
     }
 
     pub(super) fn complete_with_clock(
         &mut self,
         access: &ConsumerAccess,
-        namespace: &EntityName,
-        id: DeliveryId,
-        token: LeaseToken,
+        settlement: &LeaseSettlement,
         now: impl FnOnce() -> SystemTime,
     ) -> Result<(), StoreError> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(StoreError::Complete)?;
-        let now_ms = system_time_to_unix_ms(now())?;
-        let id = delivery_id_to_sql(id).map_err(StoreError::Complete)?;
-        require_settlement_access(&tx, namespace, id, token, now_ms, access)?;
-        let token_bytes: &[u8] = token.as_bytes();
+        let (tx, now_ms) = self.begin_settlement(now, StoreError::Complete)?;
+        let id = authorized_settlement_id(&tx, settlement, now_ms, access, StoreError::Complete)?;
+        let token_bytes: &[u8] = settlement.token.as_bytes();
         let affected = tx
             .execute(
                 COMPLETE_DELIVERY,
-                params![now_ms, namespace.as_str(), id, token_bytes],
+                params![now_ms, settlement.namespace.as_str(), id, token_bytes],
             )
             .map_err(StoreError::Complete)?;
         match affected {
@@ -73,41 +64,31 @@ impl SqliteMessageStore {
     pub(crate) fn renew(
         &mut self,
         access: &ConsumerAccess,
-        namespace: &EntityName,
-        id: DeliveryId,
-        token: LeaseToken,
+        settlement: &LeaseSettlement,
     ) -> Result<Lease, StoreError> {
-        self.renew_with_clock(access, namespace, id, token, SystemTime::now)
+        self.renew_with_clock(access, settlement, SystemTime::now)
     }
 
     fn renew_with_clock(
         &mut self,
         access: &ConsumerAccess,
-        namespace: &EntityName,
-        id: DeliveryId,
-        token: LeaseToken,
+        settlement: &LeaseSettlement,
         now: impl FnOnce() -> SystemTime,
     ) -> Result<Lease, StoreError> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(StoreError::Renew)?;
-
-        let now_ms = system_time_to_unix_ms(now())?;
+        let (tx, now_ms) = self.begin_settlement(now, StoreError::Renew)?;
         let minimum_expiration = now_ms
             .checked_add(LEASE_DURATION_MS)
             .ok_or(StoreError::TimestampOutOfRange)?;
-        let id = delivery_id_to_sql(id).map_err(StoreError::Renew)?;
-        require_settlement_access(&tx, namespace, id, token, now_ms, access)?;
+        let id = authorized_settlement_id(&tx, settlement, now_ms, access, StoreError::Renew)?;
 
         let expires_at_ms = tx
             .query_row(
                 RENEW_DELIVERY,
                 params![
                     minimum_expiration,
-                    namespace.as_str(),
+                    settlement.namespace.as_str(),
                     id,
-                    token.as_bytes().as_slice(),
+                    settlement.token.as_bytes().as_slice(),
                     now_ms
                 ],
                 |row| row.get(0),
@@ -116,7 +97,7 @@ impl SqliteMessageStore {
             .map_err(StoreError::Renew)?
             .ok_or(StoreError::LeaseLost)?;
 
-        let lease = Lease::new(token, unix_ms_to_system_time(expires_at_ms)?);
+        let lease = Lease::new(settlement.token, unix_ms_to_system_time(expires_at_ms)?);
 
         tx.commit().map_err(StoreError::Renew)?;
         Ok(lease)
@@ -125,31 +106,34 @@ impl SqliteMessageStore {
     pub(crate) fn abandon(
         &mut self,
         access: &ConsumerAccess,
-        namespace: &EntityName,
-        id: DeliveryId,
-        token: LeaseToken,
+        settlement: &LeaseSettlement,
     ) -> Result<(), StoreError> {
-        self.abandon_with_clock(access, namespace, id, token, SystemTime::now)
+        self.abandon_with_clock(access, settlement, SystemTime::now)
     }
 
     fn abandon_with_clock(
         &mut self,
         access: &ConsumerAccess,
-        namespace: &EntityName,
-        id: DeliveryId,
-        token: LeaseToken,
+        settlement: &LeaseSettlement,
         now: impl FnOnce() -> SystemTime,
     ) -> Result<(), StoreError> {
+        let (tx, now_ms) = self.begin_settlement(now, StoreError::Abandon)?;
+        let id = authorized_settlement_id(&tx, settlement, now_ms, access, StoreError::Abandon)?;
+        abandon_on(&tx, &settlement.namespace, id, settlement.token, now_ms)?;
+        tx.commit().map_err(StoreError::Abandon)
+    }
+
+    fn begin_settlement(
+        &mut self,
+        now: impl FnOnce() -> SystemTime,
+        map_error: fn(rusqlite::Error) -> StoreError,
+    ) -> Result<(Transaction<'_>, i64), StoreError> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(StoreError::Abandon)?;
-
+            .map_err(map_error)?;
         let now_ms = system_time_to_unix_ms(now())?;
-        let id = delivery_id_to_sql(id).map_err(StoreError::Abandon)?;
-        require_settlement_access(&tx, namespace, id, token, now_ms, access)?;
-        abandon_on(&tx, namespace, id, token, now_ms)?;
-        tx.commit().map_err(StoreError::Abandon)
+        Ok((tx, now_ms))
     }
 
     #[cfg(test)]
@@ -414,17 +398,18 @@ fn delivery_id_to_sql(id: DeliveryId) -> rusqlite::Result<i64> {
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
 
-fn require_settlement_access(
+fn authorized_settlement_id(
     tx: &Transaction<'_>,
-    namespace: &EntityName,
-    id: i64,
-    token: LeaseToken,
+    settlement: &LeaseSettlement,
     now_ms: i64,
     access: &ConsumerAccess,
-) -> Result<(), StoreError> {
+    map_error: fn(rusqlite::Error) -> StoreError,
+) -> Result<i64, StoreError> {
+    let id = delivery_id_to_sql(settlement.delivery_id).map_err(map_error)?;
     let ConsumerAccess::Application { identity, .. } = access else {
-        return Ok(());
+        return Ok(id);
     };
+    let namespace = &settlement.namespace;
     if identity.namespace() != namespace {
         return Err(StoreError::LeaseLost);
     }
@@ -434,7 +419,7 @@ fn require_settlement_access(
             params![
                 namespace.as_str(),
                 id,
-                token.as_bytes().as_slice(),
+                settlement.token.as_bytes().as_slice(),
                 now_ms,
                 identity.application().as_str()
             ],
@@ -458,5 +443,6 @@ fn require_settlement_access(
     };
     access
         .authorize(namespace, &target)
-        .map_err(|_| StoreError::LeaseLost)
+        .map_err(|_| StoreError::LeaseLost)?;
+    Ok(id)
 }

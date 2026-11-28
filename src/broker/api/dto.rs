@@ -5,7 +5,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
 use crate::broker::{
-    delivery::{DeadLetter, DeliveryId, DeliveryTarget, Lease, LeaseToken, LeasedDelivery},
+    delivery::{
+        DeadLetter, DeliveryId, DeliveryTarget, Lease, LeaseSettlement, LeaseToken, LeasedDelivery,
+    },
     message::{
         EntityName, MAX_PAYLOAD_BYTES, MessageError, MessageHeaders, MessageMetadata, MessageTtl,
         NewMessage, PublishTarget, StoredMessage,
@@ -95,21 +97,17 @@ impl TryFrom<PublishRequest> for NewMessage {
 
     fn try_from(request: PublishRequest) -> Result<Self, Self::Error> {
         if request.payload_base64.len() > MAX_ENCODED_PAYLOAD {
-            return Err(ApiError::payload_too_large());
+            return Err(ApiError::PayloadTooLarge);
         }
-        let payload = STANDARD.decode(request.payload_base64).map_err(|_| {
-            ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_payload_encoding",
-                "The payload must be standard Base64 with padding.",
-            )
-        })?;
+        let payload = STANDARD
+            .decode(request.payload_base64)
+            .map_err(|_| ApiError::InvalidPayloadEncoding)?;
         let target = request.target.try_into()?;
         let subject = request.subject.parse()?;
         let content_type = request
             .content_type
             .parse()
-            .map_err(|_| ApiError::invalid_request())?;
+            .map_err(|_| ApiError::InvalidRequest)?;
         let headers = MessageHeaders::try_from_entries(request.headers)?;
         let metadata =
             MessageMetadata::try_new(headers, request.correlation_id, request.deduplication_key)?;
@@ -299,7 +297,7 @@ impl PageQuery {
             .as_deref()
             .map(ApiKeyId::try_from_wire)
             .transpose()
-            .map_err(|_| ApiError::invalid_request())?;
+            .map_err(|_| ApiError::InvalidRequest)?;
         Ok((after, self.limit))
     }
 }
@@ -435,7 +433,7 @@ impl ReceiveRequest {
     pub(super) fn into_parameters(self) -> Result<(DeliveryTarget, usize, Duration), ApiError> {
         validate_consumer_limit(self.limit)?;
         if self.wait_ms > MAX_WAIT_MS {
-            return Err(ApiError::invalid_request());
+            return Err(ApiError::InvalidRequest);
         }
         Ok((
             self.target.try_into()?,
@@ -457,21 +455,20 @@ pub(super) struct SettlementRequest {
 }
 
 impl SettlementRequest {
-    pub(super) fn into_parameters(self, id: &str) -> Result<(DeliveryId, LeaseToken), ApiError> {
+    pub(super) fn into_settlement(
+        self,
+        namespace: EntityName,
+        id: &str,
+    ) -> Result<LeaseSettlement, ApiError> {
         let id = id
             .parse::<u64>()
             .ok()
             .filter(|_| id.bytes().all(|byte| byte.is_ascii_digit()))
             .and_then(|id| DeliveryId::try_from(id).ok())
-            .ok_or_else(ApiError::invalid_request)?;
-        let token = LeaseToken::try_from_wire(&self.lease_token).map_err(|_| {
-            ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_lease_token",
-                "The lease token must be a canonical UUIDv4.",
-            )
-        })?;
-        Ok((id, token))
+            .ok_or(ApiError::InvalidRequest)?;
+        let token = LeaseToken::try_from_wire(&self.lease_token)
+            .map_err(|_| ApiError::InvalidLeaseToken)?;
+        Ok(LeaseSettlement::new(namespace, id, token))
     }
 }
 
@@ -502,7 +499,7 @@ pub(super) struct DeadLetterResponse {
 
 fn validate_consumer_limit(limit: usize) -> Result<(), ApiError> {
     if !(1..=MAX_CONSUMER_LIMIT).contains(&limit) {
-        return Err(ApiError::invalid_request());
+        return Err(ApiError::InvalidRequest);
     }
     Ok(())
 }
@@ -510,6 +507,6 @@ fn validate_consumer_limit(limit: usize) -> Result<(), ApiError> {
 fn unix_millis(time: SystemTime) -> Result<i64, ApiError> {
     let elapsed = time
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| ApiError::internal())?;
-    i64::try_from(elapsed.as_millis()).map_err(|_| ApiError::internal())
+        .map_err(|_| ApiError::Internal)?;
+    i64::try_from(elapsed.as_millis()).map_err(|_| ApiError::Internal)
 }

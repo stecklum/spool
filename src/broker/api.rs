@@ -33,6 +33,7 @@ use crate::config::ApiToken;
 
 use self::{authentication::authenticate, dto::*, error::ApiError};
 use super::{
+    delivery::LeaseSettlement,
     message::{EntityName, NewMessage, PublishTarget},
     resource::{EntityKey, SubscriptionDefinition, SubscriptionKey},
     security::{
@@ -84,7 +85,7 @@ impl BrokerApiState {
     fn consumer_permit(&self) -> Result<OwnedSemaphorePermit, ApiError> {
         Arc::clone(&self.consumer_slots)
             .try_acquire_owned()
-            .map_err(|_| ApiError::capacity_exhausted())
+            .map_err(|_| ApiError::ConsumerCapacityExhausted)
     }
 }
 
@@ -219,7 +220,7 @@ async fn protect_request(
 fn require_bootstrap(principal: &Principal) -> Result<(), ApiError> {
     match principal {
         Principal::Bootstrap => Ok(()),
-        Principal::ApiKey(_) | Principal::OAuth2(_) => Err(ApiError::forbidden()),
+        Principal::ApiKey(_) | Principal::OAuth2(_) => Err(ApiError::Forbidden),
     }
 }
 
@@ -231,7 +232,7 @@ async fn process_request(
     policy.limits.global()?;
     let _permit = Arc::clone(&policy.request_slots)
         .try_acquire_owned()
-        .map_err(|_| ApiError::request_capacity_exhausted())?;
+        .map_err(|_| ApiError::RequestCapacityExhausted)?;
     let principal = authenticate(policy, request.headers()).await?;
     let span = tracing::Span::current();
     match &principal {
@@ -252,7 +253,7 @@ async fn process_request(
         policy.limits.application(&identity)?;
     }
     if policy.shutdown.is_cancelled() {
-        return Err(ApiError::shutting_down());
+        return Err(ApiError::ShuttingDown);
     }
     request.headers_mut().remove(AUTHORIZATION);
     request.extensions_mut().insert(principal);
@@ -284,7 +285,7 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for ApiJson<T> {
             .map_or(BODY_TIMEOUT, |value| value.0);
         let Json(value) = tokio::time::timeout(timeout, Json::<T>::from_request(request, state))
             .await
-            .map_err(|_| ApiError::request_body_timeout())??;
+            .map_err(|_| ApiError::RequestBodyTimeout)??;
         Ok(Self(value))
     }
 }
@@ -297,7 +298,7 @@ impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for ApiPath
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let Path(value) = Path::<T>::from_request_parts(parts, state)
             .await
-            .map_err(|_| ApiError::invalid_request())?;
+            .map_err(|_| ApiError::InvalidRequest)?;
         Ok(Self(value))
     }
 }
@@ -310,7 +311,7 @@ impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for ApiQuer
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let Query(value) = Query::<T>::from_request_parts(parts, state)
             .await
-            .map_err(|_| ApiError::invalid_request())?;
+            .map_err(|_| ApiError::InvalidRequest)?;
         Ok(Self(value))
     }
 }
@@ -489,10 +490,10 @@ async fn receive(
             state
                 .limits
                 .consumer_slots(identity)
-                .ok_or_else(ApiError::internal)?
+                .ok_or(ApiError::Internal)?
                 .clone()
                 .try_acquire_owned()
-                .map_err(|_| ApiError::capacity_exhausted())?,
+                .map_err(|_| ApiError::ConsumerCapacityExhausted)?,
         ),
     };
     let _permit = state.consumer_permit()?;
@@ -506,53 +507,52 @@ async fn receive(
     Ok(Json(ReceiveResponse { deliveries }).into_response())
 }
 
+fn authorize_settlement(
+    authorization: &AuthorizationPolicy,
+    principal: &Principal,
+    (namespace, id): (String, String),
+    request: SettlementRequest,
+) -> Result<(ConsumerAccess, LeaseSettlement), ApiError> {
+    let namespace = parse_namespace(&namespace)?;
+    let access = authorization.consumer_access(principal, &namespace)?;
+    let settlement = request.into_settlement(namespace, &id)?;
+    Ok((access, settlement))
+}
+
 async fn complete(
     State(state): State<BrokerApiState>,
     Extension(principal): Extension<Principal>,
-    ApiPath((namespace, id)): ApiPath<(String, String)>,
+    ApiPath(path): ApiPath<(String, String)>,
     ApiJson(request): ApiJson<SettlementRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let namespace = parse_namespace(&namespace)?;
-    let access = state
-        .authorization
-        .consumer_access(&principal, &namespace)?;
-    let (id, token) = request.into_parameters(&id)?;
-    state.store.complete(access, namespace, id, token).await?;
+    let (access, settlement) =
+        authorize_settlement(&state.authorization, &principal, path, request)?;
+    state.store.complete(access, settlement).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn renew(
     State(state): State<BrokerApiState>,
     Extension(principal): Extension<Principal>,
-    ApiPath((namespace, id)): ApiPath<(String, String)>,
+    ApiPath(path): ApiPath<(String, String)>,
     ApiJson(request): ApiJson<SettlementRequest>,
 ) -> Result<Json<LeaseDto>, ApiError> {
-    let namespace = parse_namespace(&namespace)?;
-    let access = state
-        .authorization
-        .consumer_access(&principal, &namespace)?;
-    let (id, token) = request.into_parameters(&id)?;
+    let (access, settlement) =
+        authorize_settlement(&state.authorization, &principal, path, request)?;
     Ok(Json(
-        state
-            .store
-            .renew(access, namespace, id, token)
-            .await?
-            .try_into()?,
+        state.store.renew(access, settlement).await?.try_into()?,
     ))
 }
 
 async fn abandon(
     State(state): State<BrokerApiState>,
     Extension(principal): Extension<Principal>,
-    ApiPath((namespace, id)): ApiPath<(String, String)>,
+    ApiPath(path): ApiPath<(String, String)>,
     ApiJson(request): ApiJson<SettlementRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let namespace = parse_namespace(&namespace)?;
-    let access = state
-        .authorization
-        .consumer_access(&principal, &namespace)?;
-    let (id, token) = request.into_parameters(&id)?;
-    state.store.abandon(access, namespace, id, token).await?;
+    let (access, settlement) =
+        authorize_settlement(&state.authorization, &principal, path, request)?;
+    state.store.abandon(access, settlement).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -603,7 +603,7 @@ async fn revoke_api_key(
     ApiPath((namespace, key_id)): ApiPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let namespace = parse_namespace(&namespace)?;
-    let id = ApiKeyId::try_from_wire(&key_id).map_err(|_| ApiError::invalid_request())?;
+    let id = ApiKeyId::try_from_wire(&key_id).map_err(|_| ApiError::InvalidRequest)?;
     state.store.revoke_api_key(namespace, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

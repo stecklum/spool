@@ -9,9 +9,7 @@ use std::{
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
-use crate::broker::delivery::{
-    DeadLetter, DeliveryId, DeliveryTarget, Lease, LeaseToken, LeasedDelivery,
-};
+use crate::broker::delivery::{DeadLetter, DeliveryTarget, Lease, LeaseSettlement, LeasedDelivery};
 use crate::broker::message::{EntityName, NewMessage};
 #[cfg(test)]
 use crate::broker::message::{MessageId, StoredMessage};
@@ -52,23 +50,17 @@ enum MessageStoreCommand {
     },
     Complete {
         access: ConsumerAccess,
-        namespace: EntityName,
-        delivery_id: DeliveryId,
-        token: LeaseToken,
+        settlement: LeaseSettlement,
         response: oneshot::Sender<Result<(), StoreError>>,
     },
     Renew {
         access: ConsumerAccess,
-        namespace: EntityName,
-        delivery_id: DeliveryId,
-        token: LeaseToken,
+        settlement: LeaseSettlement,
         response: oneshot::Sender<Result<Lease, StoreError>>,
     },
     Abandon {
         access: ConsumerAccess,
-        namespace: EntityName,
-        delivery_id: DeliveryId,
-        token: LeaseToken,
+        settlement: LeaseSettlement,
         response: oneshot::Sender<Result<(), StoreError>>,
     },
     ListDeadLetters {
@@ -280,15 +272,11 @@ impl MessageStoreHandle {
     pub(crate) async fn complete(
         &self,
         access: ConsumerAccess,
-        namespace: EntityName,
-        delivery_id: DeliveryId,
-        token: LeaseToken,
+        settlement: LeaseSettlement,
     ) -> Result<(), StoreError> {
         self.request(|response| MessageStoreCommand::Complete {
             access,
-            namespace,
-            delivery_id,
-            token,
+            settlement,
             response,
         })
         .await
@@ -297,15 +285,11 @@ impl MessageStoreHandle {
     pub(crate) async fn renew(
         &self,
         access: ConsumerAccess,
-        namespace: EntityName,
-        delivery_id: DeliveryId,
-        token: LeaseToken,
+        settlement: LeaseSettlement,
     ) -> Result<Lease, StoreError> {
         self.request(|response| MessageStoreCommand::Renew {
             access,
-            namespace,
-            delivery_id,
-            token,
+            settlement,
             response,
         })
         .await
@@ -314,15 +298,11 @@ impl MessageStoreHandle {
     pub(crate) async fn abandon(
         &self,
         access: ConsumerAccess,
-        namespace: EntityName,
-        delivery_id: DeliveryId,
-        token: LeaseToken,
+        settlement: LeaseSettlement,
     ) -> Result<(), StoreError> {
         self.request(|response| MessageStoreCommand::Abandon {
             access,
-            namespace,
-            delivery_id,
-            token,
+            settlement,
             response,
         })
         .await
@@ -684,21 +664,17 @@ fn run_commands(
             }
             MessageStoreCommand::Complete {
                 access,
-                namespace,
-                delivery_id,
-                token,
+                settlement,
                 response,
             } => {
-                let _ = response.send(store.complete(&access, &namespace, delivery_id, token));
+                let _ = response.send(store.complete(&access, &settlement));
             }
             MessageStoreCommand::Renew {
                 access,
-                namespace,
-                delivery_id,
-                token,
+                settlement,
                 response,
             } => {
-                let result = store.renew(&access, &namespace, delivery_id, token);
+                let result = store.renew(&access, &settlement);
                 if result.is_ok() {
                     availability.notify_waiters();
                 }
@@ -706,12 +682,10 @@ fn run_commands(
             }
             MessageStoreCommand::Abandon {
                 access,
-                namespace,
-                delivery_id,
-                token,
+                settlement,
                 response,
             } => {
-                let result = store.abandon(&access, &namespace, delivery_id, token);
+                let result = store.abandon(&access, &settlement);
                 if result.is_ok() {
                     availability.notify_waiters();
                 }

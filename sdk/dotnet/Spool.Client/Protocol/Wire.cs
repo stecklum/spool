@@ -179,12 +179,6 @@ internal sealed class IssuedApiKeyDto : ApiKeyInfoDto
     }
 }
 
-internal sealed class ErrorDto
-{
-    public required string Code { get; init; }
-    public required string Message { get; init; }
-}
-
 internal static class WireValue
 {
     internal static DateTimeOffset Time(long value) =>

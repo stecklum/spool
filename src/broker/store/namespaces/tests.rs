@@ -5,7 +5,11 @@ use bytes::Bytes;
 use rusqlite::ErrorCode;
 use tokio::time::timeout;
 
-use crate::broker::{delivery::DeliveryTarget, message::PublishTarget, resource::EntityKey};
+use crate::broker::{
+    delivery::{DeliveryTarget, LeaseSettlement},
+    message::PublishTarget,
+    resource::EntityKey,
+};
 
 use super::super::{
     actor::start_message_store,
@@ -169,20 +173,32 @@ fn broker_operations_require_existing_namespace() {
     let token = delivery.lease().token();
     for wrong in [&missing, &other] {
         assert!(matches!(
-            store.complete(&ConsumerAccess::Trusted, wrong, id, token),
+            store.complete(
+                &ConsumerAccess::Trusted,
+                &LeaseSettlement::new(wrong.clone(), id, token)
+            ),
             Err(StoreError::LeaseLost)
         ));
         assert!(matches!(
-            store.renew(&ConsumerAccess::Trusted, wrong, id, token),
+            store.renew(
+                &ConsumerAccess::Trusted,
+                &LeaseSettlement::new(wrong.clone(), id, token)
+            ),
             Err(StoreError::LeaseLost)
         ));
         assert!(matches!(
-            store.abandon(&ConsumerAccess::Trusted, wrong, id, token),
+            store.abandon(
+                &ConsumerAccess::Trusted,
+                &LeaseSettlement::new(wrong.clone(), id, token)
+            ),
             Err(StoreError::LeaseLost)
         ));
     }
     store
-        .complete(&ConsumerAccess::Trusted, &namespace, id, token)
+        .complete(
+            &ConsumerAccess::Trusted,
+            &LeaseSettlement::new(namespace.clone(), id, token),
+        )
         .unwrap();
 }
 
