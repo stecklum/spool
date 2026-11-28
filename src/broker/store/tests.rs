@@ -1002,6 +1002,17 @@ fn benchmark_single_message_commits() {
     println!("P95:            {:.3?}", percentile(95));
     println!("P99:            {:.3?}", percentile(99));
     println!("Max:            {:.3?}", latencies.last().unwrap());
+    use crate::broker::benchmark_support::{Measurements, report};
+    report(
+        "sqlite-historical-single-commits",
+        serde_json::json!({"warmupOperations": WARMUP_MESSAGES, "measuredOperations": MEASURED_MESSAGES, "payloadBytes": PAYLOAD_BYTES}),
+        Measurements {
+            latencies,
+            messages: MEASURED_MESSAGES,
+            deliveries: 0,
+        }
+        .summary(elapsed),
+    );
 }
 
 #[test]

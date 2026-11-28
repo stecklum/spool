@@ -590,6 +590,18 @@ fn benchmark_transactional_publishing() {
             percentile(99),
             micros(*latencies.last().unwrap()),
         );
+        use crate::broker::benchmark_support::{Measurements, report};
+        report(
+            "sqlite-historical-transactional-publishing",
+            serde_json::json!({"workload": label, "warmupOperations": WARMUP, "measuredOperations": MEASURED,
+                "payloadBytes": PAYLOAD.len(), "fanOut": delivery_count, "uniqueDedupKey": unique_key}),
+            Measurements {
+                latencies,
+                messages: MEASURED,
+                deliveries: MEASURED * delivery_count,
+            }
+            .summary(elapsed),
+        );
     }
 }
 

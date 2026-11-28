@@ -24,6 +24,8 @@ use super::{
 };
 
 #[cfg(test)]
+mod benchmarks;
+#[cfg(test)]
 mod tests;
 
 const STORE_CHANNEL_CAPACITY: usize = 32;

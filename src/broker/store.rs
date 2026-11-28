@@ -17,6 +17,8 @@ use crate::broker::security::ApiKeyGenerationError;
 
 pub(crate) mod actor;
 mod api_keys;
+#[cfg(test)]
+mod benchmarks;
 mod consume;
 mod dead_letters;
 mod migrations;

@@ -13,6 +13,7 @@ use super::{
 
 mod api_keys;
 mod authorization;
+mod benchmarks;
 mod oauth2;
 
 fn valid_publish() -> Value {

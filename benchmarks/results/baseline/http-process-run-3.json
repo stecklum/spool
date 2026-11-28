@@ -1,0 +1,376 @@
+{
+  "run": 3,
+  "environment": {
+    "measuredAtUtc": "2026-11-28T22:04:53.606265+00:00",
+    "gitCommit": "b2a349c696518ed5826f39b2cffd7057f85f3268",
+    "hardware": {
+      "cpu": "Apple M4 Pro",
+      "logicalCpuCount": 14,
+      "ramBytes": 25769803776
+    },
+    "os": {
+      "name": "Darwin",
+      "version": "27.2.1",
+      "architecture": "arm64"
+    },
+    "rust": "rustc 1.99.0 (b940084d7 2026-09-28)",
+    "dotnet": "10.0.404",
+    "temporaryFilesystem": "apfs",
+    "build": "release",
+    "tokio": "current_thread",
+    "journalMode": "wal",
+    "synchronous": "full",
+    "checkpoint": "SQLite automatic default",
+    "telemetry": "local loopback Kestrel h2c OTLP responder, RUST_LOG=spool=info"
+  },
+  "completed": true,
+  "results": [
+    {
+      "chapter": 56,
+      "scenario": "http-process-publish",
+      "configuration": {
+        "profile": "standard",
+        "offeredPerSecond": 100,
+        "applications": 6,
+        "durationSeconds": 30,
+        "maxInFlight": 32,
+        "payloadBytes": 1024,
+        "warmupOperations": 6
+      },
+      "result": {
+        "counts": {
+          "submitted": 2999,
+          "created": 2999,
+          "failed": 0,
+          "droppedLate": 1,
+          "droppedCapacity": 0,
+          "scheduled": 3000,
+          "rateLimited": {}
+        },
+        "createdPerSecond": 99.96666666666667,
+        "drainMs": 5.162416025996208,
+        "persistedMessages": 2999,
+        "createdLatencyUs": {
+          "samples": 2999,
+          "min": 420.7500023767352,
+          "mean": 3359.01744613873,
+          "p50": 3409.541037399322,
+          "p95": 4863.541049417108,
+          "p99": 6757.916009519249,
+          "max": 12793.458008673042
+        },
+        "rejectedLatencyUs": null
+      },
+      "resources": {
+        "intervalSeconds": 1,
+        "samples": [
+          {
+            "seconds": 0.0034232079633511603,
+            "phase": "setup",
+            "cpuPercent": 1.6,
+            "rssKiB": 12272,
+            "sqliteBytes": 139264,
+            "walBytes": 0
+          },
+          {
+            "seconds": 1.0204148750053719,
+            "phase": "setup",
+            "cpuPercent": 0.0,
+            "rssKiB": 14496,
+            "sqliteBytes": 139264,
+            "walBytes": 185432
+          },
+          {
+            "seconds": 2.0399046249804087,
+            "phase": "measurement",
+            "cpuPercent": 0.0,
+            "rssKiB": 14672,
+            "sqliteBytes": 139264,
+            "walBytes": 280192
+          },
+          {
+            "seconds": 3.054813374998048,
+            "phase": "measurement",
+            "cpuPercent": 10.4,
+            "rssKiB": 15024,
+            "sqliteBytes": 139264,
+            "walBytes": 3481432
+          },
+          {
+            "seconds": 4.067669083015062,
+            "phase": "measurement",
+            "cpuPercent": 9.8,
+            "rssKiB": 15408,
+            "sqliteBytes": 327680,
+            "walBytes": 4144752
+          },
+          {
+            "seconds": 5.08284237497719,
+            "phase": "measurement",
+            "cpuPercent": 10.9,
+            "rssKiB": 17072,
+            "sqliteBytes": 528384,
+            "walBytes": 4144752
+          },
+          {
+            "seconds": 6.097343416011427,
+            "phase": "measurement",
+            "cpuPercent": 10.7,
+            "rssKiB": 17296,
+            "sqliteBytes": 716800,
+            "walBytes": 4144752
+          },
+          {
+            "seconds": 7.114128040964715,
+            "phase": "measurement",
+            "cpuPercent": 9.9,
+            "rssKiB": 17504,
+            "sqliteBytes": 917504,
+            "walBytes": 4144752
+          },
+          {
+            "seconds": 8.132057083013933,
+            "phase": "measurement",
+            "cpuPercent": 10.0,
+            "rssKiB": 17696,
+            "sqliteBytes": 917504,
+            "walBytes": 4144752
+          },
+          {
+            "seconds": 9.14344750001328,
+            "phase": "measurement",
+            "cpuPercent": 10.0,
+            "rssKiB": 18080,
+            "sqliteBytes": 1101824,
+            "walBytes": 4144752
+          },
+          {
+            "seconds": 10.155950790969655,
+            "phase": "measurement",
+            "cpuPercent": 10.4,
+            "rssKiB": 19280,
+            "sqliteBytes": 1290240,
+            "walBytes": 4144752
+          },
+          {
+            "seconds": 11.17005833296571,
+            "phase": "measurement",
+            "cpuPercent": 10.1,
+            "rssKiB": 19488,
+            "sqliteBytes": 1478656,
+            "walBytes": 4144752
+          },
+          {
+            "seconds": 12.186469207983464,
+            "phase": "measurement",
+            "cpuPercent": 10.1,
+            "rssKiB": 19664,
+            "sqliteBytes": 1667072,
+            "walBytes": 4144752
+          },
+          {
+            "seconds": 13.20018754096236,
+            "phase": "measurement",
+            "cpuPercent": 10.3,
+            "rssKiB": 19872,
+            "sqliteBytes": 1667072,
+            "walBytes": 4144752
+          },
+          {
+            "seconds": 14.217468707996886,
+            "phase": "measurement",
+            "cpuPercent": 11.2,
+            "rssKiB": 20080,
+            "sqliteBytes": 1851392,
+            "walBytes": 4144752
+          },
+          {
+            "seconds": 15.231911665992811,
+            "phase": "measurement",
+            "cpuPercent": 11.3,
+            "rssKiB": 20176,
+            "sqliteBytes": 2035712,
+            "walBytes": 4144752
+          },
+          {
+            "seconds": 16.249546665989328,
+            "phase": "measurement",
+            "cpuPercent": 10.3,
+            "rssKiB": 20176,
+            "sqliteBytes": 2224128,
+            "walBytes": 4144752
+          },
+          {
+            "seconds": 17.259844749991316,
+            "phase": "measurement",
+            "cpuPercent": 10.4,
+            "rssKiB": 20176,
+            "sqliteBytes": 2412544,
+            "walBytes": 4152992
+          },
+          {
+            "seconds": 18.27691474999301,
+            "phase": "measurement",
+            "cpuPercent": 10.4,
+            "rssKiB": 20176,
+            "sqliteBytes": 2605056,
+            "walBytes": 4152992
+          },
+          {
+            "seconds": 19.28537050000159,
+            "phase": "measurement",
+            "cpuPercent": 9.3,
+            "rssKiB": 20176,
+            "sqliteBytes": 2605056,
+            "walBytes": 4152992
+          },
+          {
+            "seconds": 20.301103540987242,
+            "phase": "measurement",
+            "cpuPercent": 9.8,
+            "rssKiB": 20176,
+            "sqliteBytes": 2789376,
+            "walBytes": 4152992
+          },
+          {
+            "seconds": 21.31545041600475,
+            "phase": "measurement",
+            "cpuPercent": 9.9,
+            "rssKiB": 20176,
+            "sqliteBytes": 2977792,
+            "walBytes": 4152992
+          },
+          {
+            "seconds": 22.327931332984008,
+            "phase": "measurement",
+            "cpuPercent": 9.9,
+            "rssKiB": 20176,
+            "sqliteBytes": 3166208,
+            "walBytes": 4152992
+          },
+          {
+            "seconds": 23.344402540999,
+            "phase": "measurement",
+            "cpuPercent": 10.3,
+            "rssKiB": 20176,
+            "sqliteBytes": 3350528,
+            "walBytes": 4152992
+          },
+          {
+            "seconds": 24.356339666002896,
+            "phase": "measurement",
+            "cpuPercent": 9.2,
+            "rssKiB": 20176,
+            "sqliteBytes": 3534848,
+            "walBytes": 4152992
+          },
+          {
+            "seconds": 25.37215945799835,
+            "phase": "measurement",
+            "cpuPercent": 13.2,
+            "rssKiB": 20176,
+            "sqliteBytes": 3534848,
+            "walBytes": 4152992
+          },
+          {
+            "seconds": 26.389292165986262,
+            "phase": "measurement",
+            "cpuPercent": 12.1,
+            "rssKiB": 20176,
+            "sqliteBytes": 3723264,
+            "walBytes": 4152992
+          },
+          {
+            "seconds": 27.403057290997822,
+            "phase": "measurement",
+            "cpuPercent": 10.3,
+            "rssKiB": 20176,
+            "sqliteBytes": 3907584,
+            "walBytes": 4152992
+          },
+          {
+            "seconds": 28.41638291598065,
+            "phase": "measurement",
+            "cpuPercent": 10.6,
+            "rssKiB": 20176,
+            "sqliteBytes": 4091904,
+            "walBytes": 4152992
+          },
+          {
+            "seconds": 29.431025416008197,
+            "phase": "measurement",
+            "cpuPercent": 9.9,
+            "rssKiB": 20176,
+            "sqliteBytes": 4280320,
+            "walBytes": 4152992
+          },
+          {
+            "seconds": 30.444842332974076,
+            "phase": "measurement",
+            "cpuPercent": 11.5,
+            "rssKiB": 20176,
+            "sqliteBytes": 4464640,
+            "walBytes": 4152992
+          },
+          {
+            "seconds": 31.47234708297765,
+            "phase": "measurement",
+            "cpuPercent": 10.4,
+            "rssKiB": 20176,
+            "sqliteBytes": 4464640,
+            "walBytes": 4152992
+          },
+          {
+            "seconds": 32.0294974159915,
+            "phase": "drain",
+            "cpuPercent": 9.0,
+            "rssKiB": 20224,
+            "sqliteBytes": 4648960,
+            "walBytes": 4152992
+          }
+        ],
+        "before": {
+          "messages": 0,
+          "available": 0,
+          "leased": 0,
+          "completed": 0,
+          "deadLettered": 0,
+          "sqliteBytes": 139264,
+          "walBytes": 0
+        },
+        "afterWarmup": {
+          "messages": 6,
+          "available": 6,
+          "leased": 0,
+          "completed": 0,
+          "deadLettered": 0,
+          "sqliteBytes": 139264,
+          "walBytes": 185432
+        },
+        "afterMeasurement": {
+          "messages": 3005,
+          "available": 3005,
+          "leased": 0,
+          "completed": 0,
+          "deadLettered": 0,
+          "sqliteBytes": 4648960,
+          "walBytes": 4152992
+        },
+        "afterDrain": {
+          "messages": 3005,
+          "available": 3005,
+          "leased": 0,
+          "completed": 0,
+          "deadLettered": 0,
+          "sqliteBytes": 4648960,
+          "walBytes": 4152992
+        },
+        "afterShutdown": {
+          "sqliteBytes": 4706304,
+          "walBytes": 0
+        }
+      },
+      "sqliteVersion": "3.54.1"
+    }
+  ]
+}

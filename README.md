@@ -37,6 +37,21 @@ Messung am 25. November 2026 auf einem MacBook Pro (Mac16,7, Apple M4 Pro, 24 GB
 | Topic-Publish mit 10 Subscriptions | 10 | 530,825 | 9.419,29 | 99,416 | 125,375 | 158,792 | 979,917 |
 | Queue-Publish mit eindeutigem Dedup-Key | 1 | 410,467 | 12.181,25 | 75,625 | 98,416 | 150,625 | 861,041 |
 
+## Performance-Baseline aus Kapitel 56
+
+Am 28. November 2026 wurden die historischen SQLite-Workloads auf dem aktuellen Broker-Stand erneut gemessen. Die Tabelle enthält den Median aus drei Release-Läufen mit je 100 Aufwärmoperationen, 5.000 Messoperationen, 1 KiB Payload und lokalem SQLite mit WAL und `synchronous=FULL`.
+
+| Workload | Läufe | Dauer ms | Messages/s | P50 µs | P95 µs | P99 µs | Max µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Low-Level INSERT (Kapitel 39) | 3 | 303,99 | 16 447,83 | 53,75 | 79,92 | 180,08 | 1 171,29 |
+| Low-level INSERT | 3 | 266,37 | 18 771,05 | 48,21 | 69,46 | 103,75 | 777,46 |
+| Queue-Publish | 3 | 428,54 | 11 667,58 | 79,46 | 102,17 | 138,04 | 759,42 |
+| Topic-Publish (3 Subscriptions) | 3 | 554,01 | 9 025,14 | 102,54 | 129,96 | 580 | 1 136 |
+| Topic-Publish (10 Subscriptions) | 3 | 1 004,58 | 4 977,23 | 179,71 | 224,50 | 982,21 | 3 678,42 |
+| Queue-Publish (eindeutiger Dedup-Key) | 3 | 545,85 | 9 159,97 | 98,38 | 132,46 | 568,33 | 1 893,04 |
+
+Die vollständige Baseline enthält zusätzlich Payload- und Receive-Workloads, Actor-Nebenläufigkeit, HTTP mit Standard- und Capacity-Profil sowie SDK-Latenzen, Backlog und Ressourcenmessungen für den separaten Broker-Prozess. [Performance-Report](benchmarks/BASELINE.md)
+
 ## SQLite-Abfragepläne für Receive aus Kapitel 42
 
 `EXPLAIN QUERY PLAN` lief mit der gebündelten SQLite-Version 3.54.1 auf einer In-Memory-Datenbank mit den Migrationen 001 bis 004. Die Testdatenbank enthielt 4.000 Deliveries, davon 500 im Zustand `available`. Vor der Analyse der Abfragepläne lief `ANALYZE`.
