@@ -6,7 +6,9 @@ use subtle::ConstantTimeEq;
 
 use super::message::EntityName;
 
+pub(crate) mod authorization;
 pub(crate) mod oauth2;
+pub(crate) mod rate_limit;
 
 #[cfg(test)]
 mod tests;

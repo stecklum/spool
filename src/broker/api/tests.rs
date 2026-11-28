@@ -12,6 +12,7 @@ use super::{
 };
 
 mod api_keys;
+mod authorization;
 mod oauth2;
 
 fn valid_publish() -> Value {
@@ -113,6 +114,30 @@ fn test_token() -> ApiToken {
     .api_token
 }
 
+const OPERATIONAL_POLICY: &str = r#"
+[[applications]]
+namespace = "demo"
+application = "export-worker"
+publish = ["queue:jobs"]
+consume = ["queue:jobs"]
+
+[[applications]]
+namespace = "demo"
+application = "api-client"
+publish = ["queue:jobs"]
+consume = ["queue:jobs"]
+
+[[applications]]
+namespace = "other"
+application = "other-worker"
+publish = ["queue:jobs"]
+consume = ["queue:jobs"]
+"#;
+
+fn authorization_policy(contents: &str) -> super::AuthorizationPolicy {
+    super::AuthorizationPolicy::parse(contents.as_bytes()).unwrap()
+}
+
 struct HttpBroker {
     server: TestServer,
     store: MessageStoreHandle,
@@ -130,11 +155,28 @@ impl HttpBroker {
         path: &Path,
         oauth2: Option<std::sync::Arc<super::OAuth2Verifier>>,
     ) -> Self {
+        Self::start_with_policy(
+            path,
+            oauth2,
+            authorization_policy(OPERATIONAL_POLICY),
+            |_| {},
+        )
+        .await
+    }
+
+    async fn start_with_policy(
+        path: &Path,
+        oauth2: Option<std::sync::Arc<super::OAuth2Verifier>>,
+        authorization: super::AuthorizationPolicy,
+        configure: impl FnOnce(&mut super::BrokerApiState),
+    ) -> Self {
         let (store, worker) = timeout(TEST_TIMEOUT, start_message_store(path.to_owned()))
             .await
             .unwrap()
             .unwrap();
-        let state = super::BrokerApiState::new(store.clone(), CancellationToken::new());
+        let mut state =
+            super::BrokerApiState::new(store.clone(), CancellationToken::new(), authorization);
+        configure(&mut state);
         let server = TestServer::start(super::router_with_state(
             state.clone(),
             test_token(),

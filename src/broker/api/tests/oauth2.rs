@@ -16,7 +16,7 @@ use crate::config::BrokerConfig;
 
 use super::*;
 
-async fn jwks_server(unavailable: Arc<AtomicBool>) -> TestServer {
+pub(super) async fn jwks_server(unavailable: Arc<AtomicBool>) -> TestServer {
     TestServer::start(Router::new().route(
         "/deliver",
         get(move || {
@@ -31,19 +31,19 @@ async fn jwks_server(unavailable: Arc<AtomicBool>) -> TestServer {
     .await
 }
 
-async fn verifier(server: &TestServer) -> Arc<OAuth2Verifier> {
+pub(super) async fn verifier(server: &TestServer) -> Arc<OAuth2Verifier> {
     let config = OAuth2Config::for_loopback_test(CONFIG, server.endpoint.clone());
     Arc::new(OAuth2Verifier::load(config).await.unwrap())
 }
 
-fn token(subject: &str, jti: &str) -> String {
+pub(super) fn token(subject: &str, jti: &str) -> String {
     let now = unix_now();
     let mut claims = claims(subject, "worker", now - 5, now + 300);
     claims["jti"] = json!(jti);
     sign("key-a", &claims)
 }
 
-async fn post(broker: &HttpBroker, token: &str, route: &str, body: Value) -> Response {
+pub(super) async fn post(broker: &HttpBroker, token: &str, route: &str, body: Value) -> Response {
     broker
         .client
         .post(broker.url(route))
@@ -285,8 +285,11 @@ async fn broker_runtime_initializes_oauth2_and_preserves_fail_closed_behavior() 
         .timeout(TEST_TIMEOUT)
         .build()
         .unwrap();
-    let launch = |oauth2| {
+    let launch = |oauth2: Option<OAuth2Config>| {
         let path = db.clone();
+        let authorization = oauth2
+            .as_ref()
+            .map(|_| super::authorization_policy(super::OPERATIONAL_POLICY));
         async move {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let bind_addr = listener.local_addr().unwrap();
@@ -299,6 +302,7 @@ async fn broker_runtime_initializes_oauth2_and_preserves_fail_closed_behavior() 
                     api_token: test_token(),
                     webhook: None,
                     oauth2,
+                    authorization,
                 },
                 shutdown.clone(),
             ));

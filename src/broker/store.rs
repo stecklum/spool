@@ -69,6 +69,8 @@ pub(crate) enum StoreError {
     Publish(Error),
     Receive(Error),
     InvalidReceiveLimit,
+    Forbidden,
+    ReadLeaseScope(Error),
     InvalidReceiveWait,
     Complete(Error),
     Renew(Error),
@@ -143,6 +145,10 @@ impl Display for StoreError {
             }
             Self::Publish(error) => write!(f, "failed to publish message in SQLite: {error}"),
             Self::Receive(error) => write!(f, "failed to reserve delivery in SQLite: {error}"),
+            Self::Forbidden => f.write_str("consumer access is forbidden"),
+            Self::ReadLeaseScope(error) => {
+                write!(f, "failed to read delivery lease scope: {error}")
+            }
             Self::InvalidReceiveLimit => f.write_str("receive batch limit must be in 1..=100"),
             Self::InvalidReceiveWait => f.write_str("receive wait must be at most 30 seconds"),
             Self::Complete(error) => write!(f, "failed to complete delivery in SQLite: {error}"),
@@ -186,6 +192,7 @@ impl std::error::Error for StoreError {
             Self::InsertApiKey(error) | Self::ReadApiKey(error) | Self::RevokeApiKey(error) => {
                 Some(error)
             }
+            Self::ReadLeaseScope(error) => Some(error),
             Self::Publish(error) | Self::Receive(error) | Self::Complete(error) => Some(error),
             Self::Renew(error) | Self::Abandon(error) | Self::ReadDeadLetters(error) => Some(error),
             Self::Retry(error) => Some(error),
@@ -211,6 +218,7 @@ impl std::error::Error for StoreError {
             | Self::NoMatchingSubscriptions
             | Self::DeduplicationConflict
             | Self::InvalidDeadLetterLimit
+            | Self::Forbidden
             | Self::InvalidReceiveLimit
             | Self::InvalidReceiveWait
             | Self::LeaseLost

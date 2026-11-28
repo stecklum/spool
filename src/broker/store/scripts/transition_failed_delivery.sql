@@ -3,6 +3,7 @@ SET state = ?1,
     available_at_unix_ms = COALESCE(?2, available_at_unix_ms),
     lease_token = NULL,
     lease_expires_at_unix_ms = NULL,
+    lease_owner_application = NULL,
     dead_letter_reason = ?3,
     dead_lettered_at_unix_ms = ?4
 WHERE namespace = ?5

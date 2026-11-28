@@ -6,6 +6,7 @@ use crate::broker::{
     delivery::{DeliveryId, DeliveryTarget, Lease, LeaseToken, LeasedDelivery},
     message::EntityName,
     retry::MAX_ATTEMPTS,
+    security::authorization::ConsumerAccess,
 };
 
 use super::{
@@ -32,15 +33,17 @@ const NEXT_WAKEUP_AT: &str = include_str!("scripts/next_receive_wakeup.sql");
 impl SqliteMessageStore {
     pub(crate) fn complete(
         &mut self,
+        access: &ConsumerAccess,
         namespace: &EntityName,
         id: DeliveryId,
         token: LeaseToken,
     ) -> Result<(), StoreError> {
-        self.complete_with_clock(namespace, id, token, SystemTime::now)
+        self.complete_with_clock(access, namespace, id, token, SystemTime::now)
     }
 
-    fn complete_with_clock(
+    pub(super) fn complete_with_clock(
         &mut self,
+        access: &ConsumerAccess,
         namespace: &EntityName,
         id: DeliveryId,
         token: LeaseToken,
@@ -52,6 +55,7 @@ impl SqliteMessageStore {
             .map_err(StoreError::Complete)?;
         let now_ms = system_time_to_unix_ms(now())?;
         let id = delivery_id_to_sql(id).map_err(StoreError::Complete)?;
+        require_settlement_access(&tx, namespace, id, token, now_ms, access)?;
         let token_bytes: &[u8] = token.as_bytes();
         let affected = tx
             .execute(
@@ -68,15 +72,17 @@ impl SqliteMessageStore {
 
     pub(crate) fn renew(
         &mut self,
+        access: &ConsumerAccess,
         namespace: &EntityName,
         id: DeliveryId,
         token: LeaseToken,
     ) -> Result<Lease, StoreError> {
-        self.renew_with_clock(namespace, id, token, SystemTime::now)
+        self.renew_with_clock(access, namespace, id, token, SystemTime::now)
     }
 
     fn renew_with_clock(
         &mut self,
+        access: &ConsumerAccess,
         namespace: &EntityName,
         id: DeliveryId,
         token: LeaseToken,
@@ -92,6 +98,7 @@ impl SqliteMessageStore {
             .checked_add(LEASE_DURATION_MS)
             .ok_or(StoreError::TimestampOutOfRange)?;
         let id = delivery_id_to_sql(id).map_err(StoreError::Renew)?;
+        require_settlement_access(&tx, namespace, id, token, now_ms, access)?;
 
         let expires_at_ms = tx
             .query_row(
@@ -117,15 +124,17 @@ impl SqliteMessageStore {
 
     pub(crate) fn abandon(
         &mut self,
+        access: &ConsumerAccess,
         namespace: &EntityName,
         id: DeliveryId,
         token: LeaseToken,
     ) -> Result<(), StoreError> {
-        self.abandon_with_clock(namespace, id, token, SystemTime::now)
+        self.abandon_with_clock(access, namespace, id, token, SystemTime::now)
     }
 
     fn abandon_with_clock(
         &mut self,
+        access: &ConsumerAccess,
         namespace: &EntityName,
         id: DeliveryId,
         token: LeaseToken,
@@ -138,6 +147,7 @@ impl SqliteMessageStore {
 
         let now_ms = system_time_to_unix_ms(now())?;
         let id = delivery_id_to_sql(id).map_err(StoreError::Abandon)?;
+        require_settlement_access(&tx, namespace, id, token, now_ms, access)?;
         abandon_on(&tx, namespace, id, token, now_ms)?;
         tx.commit().map_err(StoreError::Abandon)
     }
@@ -159,7 +169,7 @@ impl SqliteMessageStore {
         now: impl FnOnce() -> SystemTime,
     ) -> Result<Option<LeasedDelivery>, StoreError> {
         Ok(self
-            .receive_batch_with_clock(namespace, target, 1, now)?
+            .receive_batch_with_clock(&ConsumerAccess::Trusted, namespace, target, 1, now)?
             .deliveries
             .pop())
     }
@@ -170,31 +180,37 @@ impl SqliteMessageStore {
     )]
     pub(crate) fn receive_batch(
         &mut self,
+        access: &ConsumerAccess,
         namespace: &EntityName,
         target: &DeliveryTarget,
         limit: usize,
     ) -> Result<Vec<LeasedDelivery>, StoreError> {
         Ok(self
-            .receive_batch_with_wakeup(namespace, target, limit)?
+            .receive_batch_with_wakeup(access, namespace, target, limit)?
             .deliveries)
     }
 
     pub(super) fn receive_batch_with_wakeup(
         &mut self,
+        access: &ConsumerAccess,
         namespace: &EntityName,
         target: &DeliveryTarget,
         limit: usize,
     ) -> Result<ReceiveBatchResult, StoreError> {
-        self.receive_batch_with_clock(namespace, target, limit, SystemTime::now)
+        self.receive_batch_with_clock(access, namespace, target, limit, SystemTime::now)
     }
 
-    fn receive_batch_with_clock(
+    pub(super) fn receive_batch_with_clock(
         &mut self,
+        access: &ConsumerAccess,
         namespace: &EntityName,
         target: &DeliveryTarget,
         limit: usize,
         now: impl FnOnce() -> SystemTime,
     ) -> Result<ReceiveBatchResult, StoreError> {
+        access
+            .authorize(namespace, target)
+            .map_err(|_| StoreError::Forbidden)?;
         validate_receive_limit(limit)?;
         let tx = self
             .connection
@@ -207,7 +223,16 @@ impl SqliteMessageStore {
         dead_letter_exhausted_on(&tx, namespace, target, now_ms)?;
         let deliveries = available_candidates(&tx, namespace, target, now_ms, limit as i64)?
             .into_iter()
-            .map(|candidate| reserve_delivery(&tx, namespace, target, candidate, now_ms))
+            .map(|candidate| {
+                reserve_delivery(
+                    &tx,
+                    namespace,
+                    target,
+                    candidate,
+                    now_ms,
+                    access.lease_owner(),
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let next_wakeup_at_unix_ms = if deliveries.is_empty() {
             next_wakeup_at(&tx, namespace, target, now_ms)?
@@ -317,6 +342,7 @@ fn reserve_delivery(
     target: &DeliveryTarget,
     candidate: ReceiveCandidate,
     now_ms: i64,
+    owner_application: Option<&str>,
 ) -> Result<LeasedDelivery, StoreError> {
     let id = delivery_id_from_sql(candidate.id)?;
     let message = candidate
@@ -360,7 +386,8 @@ fn reserve_delivery(
                 next_attempt,
                 namespace.as_str(),
                 candidate.id,
-                now_ms
+                now_ms,
+                owner_application
             ],
         )
         .map_err(StoreError::Receive)?;
@@ -385,4 +412,51 @@ fn reserve_delivery(
 fn delivery_id_to_sql(id: DeliveryId) -> rusqlite::Result<i64> {
     i64::try_from(id.as_u64())
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
+fn require_settlement_access(
+    tx: &Transaction<'_>,
+    namespace: &EntityName,
+    id: i64,
+    token: LeaseToken,
+    now_ms: i64,
+    access: &ConsumerAccess,
+) -> Result<(), StoreError> {
+    let ConsumerAccess::Application { identity, .. } = access else {
+        return Ok(());
+    };
+    if identity.namespace() != namespace {
+        return Err(StoreError::LeaseLost);
+    }
+    let (kind, name, subscription): (String, String, Option<String>) = tx
+        .query_row(
+            include_str!("scripts/select_owned_lease_target.sql"),
+            params![
+                namespace.as_str(),
+                id,
+                token.as_bytes().as_slice(),
+                now_ms,
+                identity.application().as_str()
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(StoreError::ReadLeaseScope)?
+        .ok_or(StoreError::LeaseLost)?;
+    let name: EntityName = name
+        .parse()
+        .map_err(|error| StoreError::invalid_stored_data("deliveries.target_name", Some(error)))?;
+    let target = match (kind.as_str(), subscription) {
+        ("queue", None) => DeliveryTarget::Queue(name),
+        ("topic", Some(subscription)) => DeliveryTarget::Subscription {
+            topic: name,
+            subscription: subscription.parse().map_err(|error| {
+                StoreError::invalid_stored_data("deliveries.subscription_name", Some(error))
+            })?,
+        },
+        _ => return Err(StoreError::invalid_stored_data("deliveries.target", None)),
+    };
+    access
+        .authorize(namespace, &target)
+        .map_err(|_| StoreError::LeaseLost)
 }

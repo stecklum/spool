@@ -14,6 +14,9 @@ pub(super) async fn authenticate(
     headers: &HeaderMap,
 ) -> Result<Principal, ApiError> {
     let token = bearer_token(headers).ok_or_else(ApiError::unauthorized)?;
+    if token.len() > 16 * 1024 {
+        return Err(ApiError::unauthorized());
+    }
     if token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return if matches_api_token(token, &policy.token) {
             Ok(Principal::Bootstrap)

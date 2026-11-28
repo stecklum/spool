@@ -19,6 +19,22 @@ pub(crate) enum DeliveryTarget {
     },
 }
 
+impl DeliveryTarget {
+    pub(crate) fn parse_reference(value: &str) -> Option<Self> {
+        match value.split_once(':')? {
+            ("queue", name) => Some(Self::Queue(name.parse().ok()?)),
+            ("subscription", path) => {
+                let (topic, subscription) = path.split_once('/')?;
+                Some(Self::Subscription {
+                    topic: topic.parse().ok()?,
+                    subscription: subscription.parse().ok()?,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct DeliveryKey {

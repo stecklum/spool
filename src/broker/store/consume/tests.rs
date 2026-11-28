@@ -21,6 +21,7 @@ use super::super::{
 use super::*;
 
 mod batch;
+mod ownership;
 mod retry;
 
 #[derive(PartialEq, Eq)]
@@ -180,7 +181,7 @@ fn store_migrates_v3_to_v8_preserving_available_deliveries() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     let deduplicated_id: i64 = store
         .connection
         .query_row(
@@ -329,7 +330,12 @@ fn subscription_consumers_settle_deliveries_independently() {
     let notification_state = delivery_state(&store.connection, notifications.id()).unwrap();
     assert_eq!(notification_state.state, "leased");
     store
-        .complete(&namespace, audit.id(), audit.lease().token())
+        .complete(
+            &ConsumerAccess::Trusted,
+            &namespace,
+            audit.id(),
+            audit.lease().token(),
+        )
         .unwrap();
     assert_completed(&store.connection, audit.id(), 1);
     assert!(delivery_state(&store.connection, notifications.id()) == Some(notification_state));
@@ -383,7 +389,9 @@ fn complete_requires_current_unexpired_lease() {
     ] {
         let previous = delivery_state(&store.connection, id);
         assert!(matches!(
-            store.complete_with_clock(namespace, id, token, || time(now_ms)),
+            store.complete_with_clock(&ConsumerAccess::Trusted, namespace, id, token, || time(
+                now_ms
+            )),
             Err(StoreError::LeaseLost)
         ));
         assert!(delivery_state(&store.connection, id) == previous);
@@ -399,7 +407,13 @@ fn complete_requires_current_unexpired_lease() {
         )
         .unwrap();
     assert!(matches!(
-        store.complete_with_clock(&namespace, first_id, token, || time(129_999)),
+        store.complete_with_clock(
+            &ConsumerAccess::Trusted,
+            &namespace,
+            first_id,
+            token,
+            || time(129_999)
+        ),
         Err(StoreError::Complete(_))
     ));
     assert!(delivery_state(&store.connection, first_id) == previous);
@@ -408,12 +422,24 @@ fn complete_requires_current_unexpired_lease() {
     let mut store = SqliteMessageStore::open(&path).unwrap();
     assert!(delivery_state(&store.connection, first_id) == previous);
     store
-        .complete_with_clock(&namespace, first_id, token, || time(129_999))
+        .complete_with_clock(
+            &ConsumerAccess::Trusted,
+            &namespace,
+            first_id,
+            token,
+            || time(129_999),
+        )
         .unwrap();
     assert_eq!(assert_completed(&store.connection, first_id, 1), 129_999);
     let completed = delivery_state(&store.connection, first_id);
     assert!(matches!(
-        store.complete_with_clock(&namespace, first_id, token, || time(129_999)),
+        store.complete_with_clock(
+            &ConsumerAccess::Trusted,
+            &namespace,
+            first_id,
+            token,
+            || time(129_999)
+        ),
         Err(StoreError::LeaseLost)
     ));
     assert!(delivery_state(&store.connection, first_id) == completed);
@@ -507,7 +533,12 @@ fn message_store_actor_prevents_duplicate_delivery_reservations() {
             assert_eq!(leased.message().id(), receipt.message_id());
             assert!(leased.message().message() == &original);
             handle
-                .complete(namespace.clone(), leased.id(), leased.lease().token())
+                .complete(
+                    ConsumerAccess::Trusted,
+                    namespace.clone(),
+                    leased.id(),
+                    leased.lease().token(),
+                )
                 .await
                 .unwrap();
             (leased.id(), receipt.message_id())
@@ -624,7 +655,7 @@ fn store_migrates_v4_to_v8_preserving_delivery_states() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     for name in [
         "deliveries_expired_queue",
         "deliveries_expired_subscription",
@@ -675,7 +706,9 @@ fn renew_extends_only_the_current_unexpired_lease() {
 
     for now in [120_000, 120_000, 110_000] {
         let renewed = store
-            .renew_with_clock(&namespace, id, token, || time(now))
+            .renew_with_clock(&ConsumerAccess::Trusted, &namespace, id, token, || {
+                time(now)
+            })
             .unwrap();
         assert_eq!(renewed.expires_at(), time(150_000));
         assert_eq!(renewed.token(), token);
@@ -697,7 +730,7 @@ fn renew_extends_only_the_current_unexpired_lease() {
     ] {
         let previous = delivery_state(&store.connection, id);
         assert!(matches!(
-            store.renew_with_clock(ns, id, token, || time(now)),
+            store.renew_with_clock(&ConsumerAccess::Trusted, ns, id, token, || time(now)),
             Err(StoreError::LeaseLost)
         ));
         assert!(delivery_state(&store.connection, id) == previous);
@@ -707,7 +740,9 @@ fn renew_extends_only_the_current_unexpired_lease() {
     let mut store = SqliteMessageStore::open(&path).unwrap();
     assert!(delivery_state(&store.connection, id) == Some(expected));
     store
-        .complete_with_clock(&namespace, id, token, || time(140_000))
+        .complete_with_clock(&ConsumerAccess::Trusted, &namespace, id, token, || {
+            time(140_000)
+        })
         .unwrap();
     assert_eq!(assert_completed(&store.connection, id, 1), 140_000);
 }
@@ -728,7 +763,9 @@ fn abandon_releases_delivery_and_fences_previous_lease() {
     let old_token = first.lease().token();
 
     store
-        .abandon_with_clock(&namespace, id, old_token, || time(110_000))
+        .abandon_with_clock(&ConsumerAccess::Trusted, &namespace, id, old_token, || {
+            time(110_000)
+        })
         .unwrap();
     assert_eq!(assert_available(&store.connection, id, 1), 111_000);
     assert!(
@@ -750,20 +787,20 @@ fn abandon_releases_delivery_and_fences_previous_lease() {
     let current = delivery_state(&store.connection, id);
     let now = || time(111_001);
     assert!(matches!(
-        store.complete_with_clock(&namespace, id, old_token, now),
+        store.complete_with_clock(&ConsumerAccess::Trusted, &namespace, id, old_token, now),
         Err(StoreError::LeaseLost)
     ));
     assert!(matches!(
-        store.renew_with_clock(&namespace, id, old_token, now),
+        store.renew_with_clock(&ConsumerAccess::Trusted, &namespace, id, old_token, now),
         Err(StoreError::LeaseLost)
     ));
     assert!(matches!(
-        store.abandon_with_clock(&namespace, id, old_token, now),
+        store.abandon_with_clock(&ConsumerAccess::Trusted, &namespace, id, old_token, now),
         Err(StoreError::LeaseLost)
     ));
     assert!(delivery_state(&store.connection, id) == current);
     store
-        .complete_with_clock(&namespace, id, token, now)
+        .complete_with_clock(&ConsumerAccess::Trusted, &namespace, id, token, now)
         .unwrap();
     assert_eq!(assert_completed(&store.connection, id, 2), 111_001);
 
@@ -776,9 +813,13 @@ fn abandon_releases_delivery_and_fences_previous_lease() {
         assert_eq!(delivery.id(), id);
         let previous = delivery_state(&store.connection, id);
         assert!(matches!(
-            store.abandon_with_clock(attempt_namespace, id, delivery.lease().token(), || time(
-                attempt_time
-            )),
+            store.abandon_with_clock(
+                &ConsumerAccess::Trusted,
+                attempt_namespace,
+                id,
+                delivery.lease().token(),
+                || time(attempt_time)
+            ),
             Err(StoreError::LeaseLost)
         ));
         assert!(delivery_state(&store.connection, id) == previous);
@@ -1011,14 +1052,24 @@ fn concurrent_settlement_preserves_valid_lease_transitions() {
             let abandon_namespace = namespace.clone();
             let abandon = tokio::spawn(async move {
                 abandon_handle
-                    .abandon(abandon_namespace, abandon_id, token)
+                    .abandon(
+                        ConsumerAccess::Trusted,
+                        abandon_namespace,
+                        abandon_id,
+                        token,
+                    )
                     .await
             });
             let complete_handle = handle.clone();
             let complete_namespace = namespace.clone();
             let complete = tokio::spawn(async move {
                 complete_handle
-                    .complete(complete_namespace, abandon_id, token)
+                    .complete(
+                        ConsumerAccess::Trusted,
+                        complete_namespace,
+                        abandon_id,
+                        token,
+                    )
                     .await
             });
             let (abandon, complete) = tokio::join!(abandon, complete);
@@ -1033,15 +1084,16 @@ fn concurrent_settlement_preserves_valid_lease_transitions() {
             let token = second.lease().token();
             let renew_handle = handle.clone();
             let renew_namespace = namespace.clone();
-            let renew =
-                tokio::spawn(
-                    async move { renew_handle.renew(renew_namespace, renew_id, token).await },
-                );
+            let renew = tokio::spawn(async move {
+                renew_handle
+                    .renew(ConsumerAccess::Trusted, renew_namespace, renew_id, token)
+                    .await
+            });
             let complete_handle = handle.clone();
             let complete_namespace = namespace.clone();
             let complete = tokio::spawn(async move {
                 complete_handle
-                    .complete(complete_namespace, renew_id, token)
+                    .complete(ConsumerAccess::Trusted, complete_namespace, renew_id, token)
                     .await
             });
             let (renew, complete) = tokio::join!(renew, complete);
@@ -1093,7 +1145,13 @@ fn renew_rolls_back_when_sqlite_update_fails() {
          BEGIN SELECT RAISE(FAIL, 'simulated renew failure'); END;",
     ).unwrap();
     let error = store
-        .renew_with_clock(&namespace, id, lease.token(), || time(120_000))
+        .renew_with_clock(
+            &ConsumerAccess::Trusted,
+            &namespace,
+            id,
+            lease.token(),
+            || time(120_000),
+        )
         .unwrap_err();
     assert!(matches!(&error, StoreError::Renew(_)), "{error}");
     assert!(
@@ -1123,7 +1181,13 @@ fn abandon_rolls_back_when_sqlite_update_fails() {
         )
         .unwrap();
     let error = store
-        .abandon_with_clock(&namespace, id, lease.token(), || time(120_000))
+        .abandon_with_clock(
+            &ConsumerAccess::Trusted,
+            &namespace,
+            id,
+            lease.token(),
+            || time(120_000),
+        )
         .unwrap_err();
     assert!(matches!(&error, StoreError::Abandon(_)), "{error}");
     assert!(

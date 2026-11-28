@@ -6,7 +6,10 @@ use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::timeout;
 
-use crate::{broker::delivery::DeliveryTarget, test_support::TestServer};
+use crate::{
+    broker::{delivery::DeliveryTarget, security::authorization::AuthorizationPolicy},
+    test_support::TestServer,
+};
 
 use super::*;
 
@@ -22,6 +25,14 @@ struct Runtime {
 
 impl Runtime {
     async fn start(database_path: &Path, webhook: Option<WebhookBinding>) -> Self {
+        Self::start_with_authorization(database_path, webhook, None).await
+    }
+
+    async fn start_with_authorization(
+        database_path: &Path,
+        webhook: Option<WebhookBinding>,
+        authorization: Option<AuthorizationPolicy>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bind_addr = listener.local_addr().unwrap();
         let url = Url::parse(&format!("http://{bind_addr}/")).unwrap();
@@ -31,6 +42,7 @@ impl Runtime {
             api_token: TOKEN.parse().unwrap(),
             webhook,
             oauth2: None,
+            authorization,
         };
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(run_broker_on(listener, config, shutdown.clone()));
@@ -44,13 +56,17 @@ impl Runtime {
     }
 
     async fn post(&self, route: &str, body: Value) -> Response {
+        self.post_as(TOKEN, route, body).await
+    }
+
+    async fn post_as(&self, credential: &str, route: &str, body: Value) -> Response {
         self.client
             .post(
                 self.url
                     .join(&format!("v1/namespaces/demo/{route}"))
                     .unwrap(),
             )
-            .bearer_auth(TOKEN)
+            .bearer_auth(credential)
             .json(&body)
             .send()
             .await
@@ -419,4 +435,249 @@ async fn broker_runtime_preserves_namespace_registration_across_restart() {
         .is_err()
     );
     assert_database_released(&db);
+}
+
+const WORKER_POLICY: &str = r#"
+[[applications]]
+namespace = "demo"
+application = "worker"
+publish = ["queue:jobs"]
+consume = ["queue:jobs"]
+"#;
+
+async fn issue_worker_key(runtime: &Runtime) -> String {
+    let response = runtime
+        .post("api-keys", json!({"application": "worker"}))
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    response.json::<Value>().await.unwrap()["apiKey"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn runtime_policy(path: &Path, contents: &str) -> AuthorizationPolicy {
+    std::fs::write(path, contents).unwrap();
+    AuthorizationPolicy::load(path).unwrap()
+}
+
+fn jobs_query() -> Value {
+    json!({"target":{"kind":"queue","name":"jobs"},"waitMs":0})
+}
+
+#[tokio::test]
+async fn broker_runtime_rechecks_resource_permissions_after_policy_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("spool.db");
+    let file = dir.path().join("authorization.toml");
+    let bootstrap = Runtime::start(&db, None).await;
+    bootstrap.create_namespace("demo").await;
+    assert_eq!(
+        bootstrap
+            .post("queues", json!({"name": "jobs"}))
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    let key = issue_worker_key(&bootstrap).await;
+    bootstrap.shutdown.cancel();
+    timeout(WAIT, bootstrap.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let original = runtime_policy(&file, WORKER_POLICY);
+    let runtime = Runtime::start_with_authorization(&db, None, Some(original)).await;
+    let message = runtime.publish("jobs").await;
+    let received = runtime.post_as(&key, "receive", jobs_query()).await;
+    assert_eq!(received.status(), StatusCode::OK);
+    let batch = received.json::<Value>().await.unwrap();
+    let lease = &batch["deliveries"][0];
+    let id = lease["deliveryId"].as_str().unwrap();
+    let route = format!("deliveries/{id}/complete");
+    let body = json!({"leaseToken":lease["lease"]["token"]});
+    runtime.shutdown.cancel();
+    timeout(WAIT, runtime.task).await.unwrap().unwrap().unwrap();
+
+    let reduced = runtime_policy(
+        &file,
+        &WORKER_POLICY.replace("consume = [\"queue:jobs\"]", "consume = [\"queue:other\"]"),
+    );
+    let runtime = Runtime::start_with_authorization(&db, None, Some(reduced)).await;
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let stored = || {
+        conn.query_row(
+        "SELECT state, lease_owner_application, lease_token, lease_expires_at_unix_ms, attempt_count FROM deliveries WHERE id = ?1",
+        [id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Vec<u8>>(2)?, row.get::<_, i64>(3)?, row.get::<_, i64>(4)?))
+    ).unwrap()
+    };
+    let before = stored();
+    assert_eq!(before.0, "leased");
+    assert_eq!(before.1, "worker");
+    let response = runtime.post_as(&key, &route, body).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["code"],
+        "lease_lost"
+    );
+    assert_eq!(stored(), before);
+    conn.execute(
+        "UPDATE deliveries SET available_at_unix_ms = 0, lease_expires_at_unix_ms = 1 WHERE id = ?1",
+        [id],
+    )
+    .unwrap();
+
+    let recovered = runtime.post("receive", jobs_query()).await;
+    assert_eq!(recovered.status(), StatusCode::OK);
+    let recovered = recovered.json::<Value>().await.unwrap();
+    let delivery = &recovered["deliveries"][0];
+    assert_eq!(delivery["message"]["messageId"], message["messageId"]);
+    assert_eq!(delivery["attemptCount"], 2);
+    assert_ne!(delivery["lease"]["token"], lease["lease"]["token"]);
+    assert_eq!(
+        conn.query_row(
+            "SELECT lease_owner_application FROM deliveries WHERE id = ?1",
+            [id],
+            |row| row.get::<_, Option<String>>(0)
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        runtime
+            .post(&route, json!({"leaseToken": delivery["lease"]["token"]}))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    drop(conn);
+    runtime.shutdown.cancel();
+    timeout(WAIT, runtime.task).await.unwrap().unwrap().unwrap();
+    assert_database_released(&db);
+}
+
+#[tokio::test]
+async fn broker_runtime_initializes_authorization_and_preserves_trusted_consumers() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("spool.db");
+    let file = dir.path().join("authorization.toml");
+    let bootstrap = Runtime::start(&db, None).await;
+    bootstrap.create_namespace("demo").await;
+    for queue in ["jobs", "internal"] {
+        assert_eq!(
+            bootstrap
+                .post("queues", json!({"name": queue}))
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+    }
+    let key = issue_worker_key(&bootstrap).await;
+    assert_eq!(
+        bootstrap
+            .post_as(&key, "receive", jobs_query())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        bootstrap.post("receive", jobs_query()).await.status(),
+        StatusCode::OK
+    );
+    bootstrap.shutdown.cancel();
+    timeout(WAIT, bootstrap.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    std::fs::write(&file, "[[applications]]\ninvalid = 1").unwrap();
+    assert!(AuthorizationPolicy::load(&file).is_err());
+    let unknown = runtime_policy(&file, &WORKER_POLICY.replace("demo", "missing"));
+    let runtime = Runtime::start_with_authorization(&db, None, Some(unknown)).await;
+    let error = timeout(WAIT, runtime.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<StoreError>(),
+        Some(StoreError::NamespaceNotFound)
+    ));
+    assert_database_released(&db);
+
+    let gate = Arc::new(Semaphore::new(0));
+    let handler_gate = gate.clone();
+    let (sent, mut entered) = mpsc::unbounded_channel();
+    let receiver = TestServer::start(Router::new().route(
+        "/deliver",
+        post(move |body: Bytes| {
+            let sent = sent.clone();
+            let handler_gate = handler_gate.clone();
+            async move {
+                sent.send(body).unwrap();
+                handler_gate.acquire().await.unwrap().forget();
+                StatusCode::NO_CONTENT
+            }
+        }),
+    ))
+    .await;
+    let policy = runtime_policy(&file, WORKER_POLICY);
+    let runtime = Runtime::start_with_authorization(
+        &db,
+        Some(webhook(&receiver.endpoint, "internal")),
+        Some(policy),
+    )
+    .await;
+    assert_eq!(
+        runtime
+            .post_as(
+                &key,
+                "publish",
+                json!({
+                    "target":{"kind":"queue","name":"jobs"}, "subject":"delivery.ok",
+                    "contentType":"text/plain", "payloadBase64":"AA=="
+                })
+            )
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    let response = runtime.post_as(&key, "receive", jobs_query()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = response.json::<Value>().await.unwrap();
+    let lease = &response["deliveries"][0];
+    assert_eq!(
+        runtime
+            .post_as(
+                &key,
+                &format!(
+                    "deliveries/{}/complete",
+                    lease["deliveryId"].as_str().unwrap()
+                ),
+                json!({"leaseToken":lease["lease"]["token"]})
+            )
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let internal = runtime.publish("internal").await;
+    assert_eq!(
+        timeout(WAIT, entered.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        [0, 1, 255, 128]
+    );
+    assert_eq!(persisted(&db, &internal["messageId"]).0, "leased");
+    runtime.shutdown.cancel();
+    assert!(!runtime.task.is_finished());
+    gate.add_permits(1);
+    timeout(WAIT, runtime.task).await.unwrap().unwrap().unwrap();
+    assert_eq!(persisted(&db, &internal["messageId"]).0, "completed");
+    assert_database_released(&db);
+    receiver.shutdown().await;
 }

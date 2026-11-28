@@ -605,7 +605,12 @@ async fn webhook_respects_attempt_timeout_and_handles_lost_leases() {
             let headers = next_request(&mut received).await;
             assert_eq!(headers["spool-delivery-id"], id.as_u64().to_string());
             second_consumer
-                .abandon(fixture.namespace.clone(), id, token)
+                .abandon(
+                    ConsumerAccess::Trusted,
+                    fixture.namespace.clone(),
+                    id,
+                    token,
+                )
                 .await
                 .unwrap();
             let abandoned = fixture.assert_delivery(lost, "available", 1);

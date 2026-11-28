@@ -1,12 +1,20 @@
 use axum::{
     Json,
     extract::rejection::JsonRejection,
-    http::{HeaderValue, StatusCode, header::WWW_AUTHENTICATE},
+    http::{
+        HeaderValue, StatusCode,
+        header::{RETRY_AFTER, WWW_AUTHENTICATE},
+    },
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
 
-use crate::broker::{message::MessageError, resource::ResourceError, store::StoreError};
+use crate::broker::{
+    message::MessageError,
+    resource::ResourceError,
+    security::{authorization::AuthorizationError, rate_limit::RateLimitError},
+    store::StoreError,
+};
 
 #[derive(Debug)]
 pub(super) struct ApiError {
@@ -103,6 +111,22 @@ impl ApiError {
         )
     }
 
+    pub(super) fn request_capacity_exhausted() -> Self {
+        Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "request_capacity_exhausted",
+            "All request slots are in use.",
+        )
+    }
+
+    pub(super) fn request_body_timeout() -> Self {
+        Self::new(
+            StatusCode::REQUEST_TIMEOUT,
+            "request_body_timeout",
+            "The request body did not arrive in time.",
+        )
+    }
+
     pub(super) fn capacity_exhausted() -> Self {
         Self::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -131,6 +155,11 @@ impl IntoResponse for ApiError {
             response
                 .headers_mut()
                 .insert(WWW_AUTHENTICATE, HeaderValue::from_static(challenge));
+        }
+        if self.code == "rate_limited" {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static("1"));
         }
         response
     }
@@ -162,6 +191,31 @@ impl From<MessageError> for ApiError {
 impl From<ResourceError> for ApiError {
     fn from(_: ResourceError) -> Self {
         Self::invalid_request()
+    }
+}
+
+impl From<AuthorizationError> for ApiError {
+    fn from(_: AuthorizationError) -> Self {
+        Self::forbidden()
+    }
+}
+
+impl From<RateLimitError> for ApiError {
+    fn from(error: RateLimitError) -> Self {
+        match error {
+            RateLimitError::Exhausted => Self::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "The request rate limit was reached.",
+            ),
+            RateLimitError::Unavailable => {
+                tracing::error!(
+                    category = "rate_limiter_unavailable",
+                    "Broker request failed"
+                );
+                Self::internal()
+            }
+        }
     }
 }
 
@@ -208,6 +262,7 @@ impl From<StoreError> for ApiError {
                 "no_matching_subscriptions",
                 "No subscription matches the message subject.",
             ),
+            StoreError::Forbidden => Self::forbidden(),
             StoreError::LeaseLost => Self::new(
                 StatusCode::CONFLICT,
                 "lease_lost",
@@ -217,12 +272,37 @@ impl From<StoreError> for ApiError {
             | StoreError::InvalidReceiveWait
             | StoreError::InvalidDeadLetterLimit
             | StoreError::InvalidPageLimit => Self::invalid_request(),
-            StoreError::WorkerStopped | StoreError::WorkerPanicked => Self::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "broker_unavailable",
-                "The broker storage worker is unavailable.",
-            ),
-            _ => Self::internal(),
+            StoreError::WorkerStopped | StoreError::WorkerPanicked => {
+                tracing::error!(
+                    category = "storage_worker_unavailable",
+                    "Broker storage operation failed"
+                );
+                Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "broker_unavailable",
+                    "The broker storage worker is unavailable.",
+                )
+            }
+            error => {
+                let category = match error {
+                    StoreError::Publish(_) => "publish",
+                    StoreError::Receive(_) => "receive",
+                    StoreError::ReadLeaseScope(_) => "read_lease_scope",
+                    StoreError::Complete(_) => "complete",
+                    StoreError::Renew(_) => "renew",
+                    StoreError::Abandon(_) => "abandon",
+                    StoreError::ReadDeadLetters(_) => "read_dead_letters",
+                    StoreError::ReadApiKey(_) => "read_api_key",
+                    StoreError::InsertApiKey(_) | StoreError::GenerateApiKey(_) => "issue_api_key",
+                    StoreError::RevokeApiKey(_) => "revoke_api_key",
+                    StoreError::ReadNamespace(_) | StoreError::WriteNamespace(_) => "namespace",
+                    StoreError::ReadResource(_) | StoreError::WriteResource(_) => "resource",
+                    StoreError::InvalidStoredData { .. } => "invalid_stored_data",
+                    _ => "storage_operation",
+                };
+                tracing::error!(category, "Broker storage operation failed");
+                Self::internal()
+            }
         }
     }
 }

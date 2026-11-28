@@ -5,7 +5,9 @@ use std::{
 };
 
 use crate::broker::{
-    delivery::DeliveryTarget, security::oauth2::OAuth2Config, webhook::WebhookBinding,
+    delivery::DeliveryTarget,
+    security::{authorization::AuthorizationPolicy, oauth2::OAuth2Config},
+    webhook::WebhookBinding,
 };
 
 use super::{ApiToken, ConfigError, parse_api_token, parse_bind_addr};
@@ -43,6 +45,7 @@ pub(crate) struct BrokerConfig {
     pub(crate) api_token: ApiToken,
     pub(crate) webhook: Option<WebhookBinding>,
     pub(crate) oauth2: Option<OAuth2Config>,
+    pub(crate) authorization: Option<AuthorizationPolicy>,
 }
 
 #[derive(Default)]
@@ -54,6 +57,7 @@ struct RawBrokerConfig {
     webhook_target: Option<String>,
     webhook_url: Option<String>,
     oauth2_path: Option<String>,
+    authorization_path: Option<String>,
 }
 
 impl BrokerConfig {
@@ -66,6 +70,7 @@ impl BrokerConfig {
             webhook_target: read_env("SPOOL_WEBHOOK_TARGET")?,
             webhook_url: read_env("SPOOL_WEBHOOK_URL")?,
             oauth2_path: read_env("SPOOL_OAUTH2_CONFIG")?,
+            authorization_path: read_env("SPOOL_AUTHORIZATION_CONFIG")?,
         }
         .try_into()
     }
@@ -91,10 +96,11 @@ impl TryFrom<RawBrokerConfig> for BrokerConfig {
                     name: "SPOOL_WEBHOOK_NAMESPACE",
                     reason: "expected a valid namespace name",
                 })?;
-                let target = parse_webhook_target(&target).ok_or(ConfigError::Invalid {
-                    name: "SPOOL_WEBHOOK_TARGET",
-                    reason: "expected queue:<name> or subscription:<topic>/<name>",
-                })?;
+                let target =
+                    DeliveryTarget::parse_reference(&target).ok_or(ConfigError::Invalid {
+                        name: "SPOOL_WEBHOOK_TARGET",
+                        reason: "expected queue:<name> or subscription:<topic>/<name>",
+                    })?;
                 Some(WebhookBinding::try_new(namespace, target, &url).map_err(|_| ConfigError::Invalid {
                     name: "SPOOL_WEBHOOK_URL",
                     reason: "expected an HTTP(S) URL with a host and without credentials or fragments",
@@ -118,6 +124,16 @@ impl TryFrom<RawBrokerConfig> for BrokerConfig {
                 })
             })
             .transpose()?;
+        let authorization = raw
+            .authorization_path
+            .as_deref()
+            .map(|path| {
+                AuthorizationPolicy::load(Path::new(path)).map_err(|reason| ConfigError::Invalid {
+                    name: "SPOOL_AUTHORIZATION_CONFIG",
+                    reason,
+                })
+            })
+            .transpose()?;
 
         Ok(Self {
             bind_addr,
@@ -125,6 +141,7 @@ impl TryFrom<RawBrokerConfig> for BrokerConfig {
             api_token,
             webhook,
             oauth2,
+            authorization,
         })
     }
 }
@@ -134,20 +151,6 @@ fn read_env(name: &'static str) -> Result<Option<String>, ConfigError> {
         Ok(value) => Ok(Some(value)),
         Err(env::VarError::NotPresent) => Ok(None),
         Err(env::VarError::NotUnicode(_)) => Err(ConfigError::NonUnicode { name }),
-    }
-}
-
-fn parse_webhook_target(value: &str) -> Option<DeliveryTarget> {
-    match value.split_once(':')? {
-        ("queue", name) => Some(DeliveryTarget::Queue(name.parse().ok()?)),
-        ("subscription", path) => {
-            let (topic, subscription) = path.split_once('/')?;
-            Some(DeliveryTarget::Subscription {
-                topic: topic.parse().ok()?,
-                subscription: subscription.parse().ok()?,
-            })
-        }
-        _ => None,
     }
 }
 

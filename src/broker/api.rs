@@ -5,14 +5,18 @@ mod error;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json, Router,
     extract::{
         DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Path, Query, Request, State,
     },
-    http::{HeaderValue, StatusCode, header::CACHE_CONTROL, request::Parts},
+    http::{
+        HeaderValue, StatusCode,
+        header::{AUTHORIZATION, CACHE_CONTROL},
+        request::Parts,
+    },
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -29,12 +33,19 @@ use crate::config::ApiToken;
 
 use self::{authentication::authenticate, dto::*, error::ApiError};
 use super::{
-    message::{EntityName, PublishTarget},
+    message::{EntityName, NewMessage, PublishTarget},
     resource::{EntityKey, SubscriptionDefinition, SubscriptionKey},
-    security::{ApiKeyId, Principal, oauth2::OAuth2Verifier},
+    security::{
+        ApiKeyId, Principal,
+        authorization::{AuthorizationPolicy, ConsumerAccess},
+        oauth2::OAuth2Verifier,
+        rate_limit::RateLimits,
+    },
     store::actor::MessageStoreHandle,
 };
 
+const BODY_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_SLOTS: usize = 64;
 const BODY_LIMIT: usize = 512 * 1024;
 const CONSUMER_SLOTS: usize = 8;
 const AUTHENTICATION_SLOTS: usize = 16;
@@ -42,15 +53,28 @@ const AUTHENTICATION_SLOTS: usize = 16;
 #[derive(Clone)]
 struct BrokerApiState {
     store: MessageStoreHandle,
+    authorization: Arc<AuthorizationPolicy>,
     consumer_slots: Arc<Semaphore>,
     authentication_slots: Arc<Semaphore>,
+    request_slots: Arc<Semaphore>,
+    limits: Arc<RateLimits>,
+    body_timeout: BodyTimeout,
     shutdown: CancellationToken,
 }
 
 impl BrokerApiState {
-    fn new(store: MessageStoreHandle, shutdown: CancellationToken) -> Self {
+    fn new(
+        store: MessageStoreHandle,
+        shutdown: CancellationToken,
+        authorization: AuthorizationPolicy,
+    ) -> Self {
+        let limits = Arc::new(RateLimits::new(&authorization));
         Self {
             store,
+            authorization: Arc::new(authorization),
+            limits,
+            request_slots: Arc::new(Semaphore::new(REQUEST_SLOTS)),
+            body_timeout: BodyTimeout(BODY_TIMEOUT),
             consumer_slots: Arc::new(Semaphore::new(CONSUMER_SLOTS)),
             authentication_slots: Arc::new(Semaphore::new(AUTHENTICATION_SLOTS)),
             shutdown,
@@ -69,6 +93,9 @@ struct RequestPolicy {
     token: ApiToken,
     store: MessageStoreHandle,
     authentication_slots: Arc<Semaphore>,
+    request_slots: Arc<Semaphore>,
+    limits: Arc<RateLimits>,
+    body_timeout: BodyTimeout,
     shutdown: CancellationToken,
     oauth2: Option<Arc<OAuth2Verifier>>,
 }
@@ -78,8 +105,13 @@ pub(super) fn router(
     token: ApiToken,
     shutdown: CancellationToken,
     oauth2: Option<Arc<OAuth2Verifier>>,
+    authorization: AuthorizationPolicy,
 ) -> Router {
-    router_with_state(BrokerApiState::new(store, shutdown), token, oauth2)
+    router_with_state(
+        BrokerApiState::new(store, shutdown, authorization),
+        token,
+        oauth2,
+    )
 }
 
 fn router_with_state(
@@ -91,6 +123,9 @@ fn router_with_state(
         token,
         store: state.store.clone(),
         authentication_slots: state.authentication_slots.clone(),
+        request_slots: state.request_slots.clone(),
+        limits: state.limits.clone(),
+        body_timeout: state.body_timeout,
         shutdown: state.shutdown.clone(),
         oauth2,
     };
@@ -147,7 +182,7 @@ fn router_with_state(
 
 async fn protect_request(
     State(policy): State<RequestPolicy>,
-    mut request: Request,
+    request: Request,
     next: Next,
 ) -> Response {
     let route = request
@@ -169,32 +204,9 @@ async fn protect_request(
     let _ = span.set_parent(context);
 
     async move {
-        let mut response = match authenticate(&policy, request.headers()).await {
-            Err(error) => error.into_response(),
-            Ok(principal) => {
-                let span = tracing::Span::current();
-                match &principal {
-                    Principal::Bootstrap => {
-                        span.record("auth_method", "bootstrap");
-                    }
-                    Principal::ApiKey(identity) => {
-                        span.record("auth_method", "api_key");
-                        span.record("application", identity.application.as_str());
-                        span.record("credential_id", identity.key_id.to_wire_string());
-                    }
-                    Principal::OAuth2(identity) => {
-                        span.record("auth_method", "oauth2");
-                        span.record("application", identity.application.as_str());
-                    }
-                }
-                if policy.shutdown.is_cancelled() {
-                    ApiError::shutting_down().into_response()
-                } else {
-                    request.extensions_mut().insert(principal);
-                    next.run(request).await
-                }
-            }
-        };
+        let mut response = process_request(&policy, request, next)
+            .await
+            .into_response();
         response
             .headers_mut()
             .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -211,14 +223,45 @@ fn require_bootstrap(principal: &Principal) -> Result<(), ApiError> {
     }
 }
 
-fn require_namespace_access(principal: &Principal, namespace: &EntityName) -> Result<(), ApiError> {
-    match principal {
-        Principal::Bootstrap => Ok(()),
-        Principal::ApiKey(identity) if &identity.namespace == namespace => Ok(()),
-        Principal::OAuth2(identity) if &identity.namespace == namespace => Ok(()),
-        Principal::ApiKey(_) | Principal::OAuth2(_) => Err(ApiError::forbidden()),
+async fn process_request(
+    policy: &RequestPolicy,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    policy.limits.global()?;
+    let _permit = Arc::clone(&policy.request_slots)
+        .try_acquire_owned()
+        .map_err(|_| ApiError::request_capacity_exhausted())?;
+    let principal = authenticate(policy, request.headers()).await?;
+    let span = tracing::Span::current();
+    match &principal {
+        Principal::Bootstrap => {
+            span.record("auth_method", "bootstrap");
+        }
+        Principal::ApiKey(identity) => {
+            span.record("auth_method", "api_key");
+            span.record("application", identity.application.as_str());
+            span.record("credential_id", identity.key_id.to_wire_string());
+        }
+        Principal::OAuth2(identity) => {
+            span.record("auth_method", "oauth2");
+            span.record("application", identity.application.as_str());
+        }
     }
+    if let Some(identity) = principal.application_identity() {
+        policy.limits.application(&identity)?;
+    }
+    if policy.shutdown.is_cancelled() {
+        return Err(ApiError::shutting_down());
+    }
+    request.headers_mut().remove(AUTHORIZATION);
+    request.extensions_mut().insert(principal);
+    request.extensions_mut().insert(policy.body_timeout);
+    Ok(next.run(request).await)
 }
+
+#[derive(Clone, Copy)]
+struct BodyTimeout(Duration);
 
 async fn protect_administration(
     Extension(principal): Extension<Principal>,
@@ -235,7 +278,13 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for ApiJson<T> {
     type Rejection = ApiError;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let Json(value) = Json::<T>::from_request(request, state).await?;
+        let timeout = request
+            .extensions()
+            .get::<BodyTimeout>()
+            .map_or(BODY_TIMEOUT, |value| value.0);
+        let Json(value) = tokio::time::timeout(timeout, Json::<T>::from_request(request, state))
+            .await
+            .map_err(|_| ApiError::request_body_timeout())??;
         Ok(Self(value))
     }
 }
@@ -413,8 +462,11 @@ async fn publish(
     ApiJson(request): ApiJson<PublishRequest>,
 ) -> Result<(StatusCode, Json<PublishResponse>), ApiError> {
     let namespace = parse_namespace(&namespace)?;
-    require_namespace_access(&principal, &namespace)?;
-    let outcome = state.store.publish(namespace, request.try_into()?).await?;
+    let message = NewMessage::try_from(request)?;
+    state
+        .authorization
+        .authorize_publish(&principal, &namespace, message.target())?;
+    let outcome = state.store.publish(namespace, message).await?;
     let (status, response) = PublishResponse::from_outcome(outcome)?;
     Ok((status, Json(response)))
 }
@@ -426,12 +478,27 @@ async fn receive(
     ApiJson(request): ApiJson<ReceiveRequest>,
 ) -> Result<Response, ApiError> {
     let namespace = parse_namespace(&namespace)?;
-    require_namespace_access(&principal, &namespace)?;
+    let access = state
+        .authorization
+        .consumer_access(&principal, &namespace)?;
     let (target, limit, wait) = request.into_parameters()?;
+    access.authorize(&namespace, &target)?;
+    let _application_permit = match &access {
+        ConsumerAccess::Trusted => None,
+        ConsumerAccess::Application { identity, .. } => Some(
+            state
+                .limits
+                .consumer_slots(identity)
+                .ok_or_else(ApiError::internal)?
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| ApiError::capacity_exhausted())?,
+        ),
+    };
     let _permit = state.consumer_permit()?;
     let deliveries = state
         .store
-        .receive_wait(namespace, target, limit, wait)
+        .receive_wait(access, namespace, target, limit, wait)
         .await?
         .into_iter()
         .map(LeasedDeliveryDto::try_from)
@@ -446,9 +513,11 @@ async fn complete(
     ApiJson(request): ApiJson<SettlementRequest>,
 ) -> Result<StatusCode, ApiError> {
     let namespace = parse_namespace(&namespace)?;
-    require_namespace_access(&principal, &namespace)?;
+    let access = state
+        .authorization
+        .consumer_access(&principal, &namespace)?;
     let (id, token) = request.into_parameters(&id)?;
-    state.store.complete(namespace, id, token).await?;
+    state.store.complete(access, namespace, id, token).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -459,10 +528,16 @@ async fn renew(
     ApiJson(request): ApiJson<SettlementRequest>,
 ) -> Result<Json<LeaseDto>, ApiError> {
     let namespace = parse_namespace(&namespace)?;
-    require_namespace_access(&principal, &namespace)?;
+    let access = state
+        .authorization
+        .consumer_access(&principal, &namespace)?;
     let (id, token) = request.into_parameters(&id)?;
     Ok(Json(
-        state.store.renew(namespace, id, token).await?.try_into()?,
+        state
+            .store
+            .renew(access, namespace, id, token)
+            .await?
+            .try_into()?,
     ))
 }
 
@@ -473,9 +548,11 @@ async fn abandon(
     ApiJson(request): ApiJson<SettlementRequest>,
 ) -> Result<StatusCode, ApiError> {
     let namespace = parse_namespace(&namespace)?;
-    require_namespace_access(&principal, &namespace)?;
+    let access = state
+        .authorization
+        .consumer_access(&principal, &namespace)?;
     let (id, token) = request.into_parameters(&id)?;
-    state.store.abandon(namespace, id, token).await?;
+    state.store.abandon(access, namespace, id, token).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

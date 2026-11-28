@@ -2,6 +2,7 @@ UPDATE deliveries
 SET state = 'dead_lettered',
     lease_token = NULL,
     lease_expires_at_unix_ms = NULL,
+    lease_owner_application = NULL,
     dead_letter_reason = 'ttl_expired',
     dead_lettered_at_unix_ms = ?5
 WHERE namespace = ?1

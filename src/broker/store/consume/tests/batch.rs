@@ -19,7 +19,9 @@ fn receive_batch_respects_limit_and_order() {
         (&[ids[2], ids[4]][..], 100_001),
     ] {
         let batch = store
-            .receive_batch_with_clock(&namespace, &queue, 3, || time(now))
+            .receive_batch_with_clock(&ConsumerAccess::Trusted, &namespace, &queue, 3, || {
+                time(now)
+            })
             .unwrap();
         assert_eq!(batch.next_wakeup_at_unix_ms, None);
         assert_eq!(
@@ -43,7 +45,9 @@ fn receive_batch_respects_limit_and_order() {
     }
 
     let empty = store
-        .receive_batch_with_clock(&namespace, &queue, 3, || time(100_001))
+        .receive_batch_with_clock(&ConsumerAccess::Trusted, &namespace, &queue, 3, || {
+            time(100_001)
+        })
         .unwrap();
     assert!(empty.deliveries.is_empty());
     assert_eq!(empty.next_wakeup_at_unix_ms, Some(130_000));
@@ -88,7 +92,7 @@ fn receive_batch_preserves_target_isolation() {
         let ns = namespace.parse().unwrap();
         let queue = DeliveryTarget::Queue("work".parse().unwrap());
         let batch = store
-            .receive_batch_with_clock(&ns, &queue, 10, || time(100_000))
+            .receive_batch_with_clock(&ConsumerAccess::Trusted, &ns, &queue, 10, || time(100_000))
             .unwrap();
         assert_eq!(batch.deliveries.len(), 1);
         assert_eq!(batch.deliveries[0].namespace(), &ns);
@@ -104,13 +108,17 @@ fn receive_batch_preserves_target_isolation() {
                 subscription: name.parse().unwrap(),
             };
             let batch = store
-                .receive_batch_with_clock(&ns, &target, 10, || time(100_000))
+                .receive_batch_with_clock(&ConsumerAccess::Trusted, &ns, &target, 10, || {
+                    time(100_000)
+                })
                 .unwrap();
             assert!(batch.deliveries.is_empty());
             assert_eq!(batch.next_wakeup_at_unix_ms, Some(wakeup_ms));
 
             let batch = store
-                .receive_batch_with_clock(&ns, &target, 10, || time(wakeup_ms as u64))
+                .receive_batch_with_clock(&ConsumerAccess::Trusted, &ns, &target, 10, || {
+                    time(wakeup_ms as u64)
+                })
                 .unwrap();
             assert_eq!(batch.deliveries.len(), 1);
             assert_eq!(batch.deliveries[0].target(), &target);
@@ -149,7 +157,9 @@ fn receive_batch_rolls_back_all_reservations_on_failure() {
     };
     let previous = snapshot(&store.connection);
     assert!(matches!(
-        store.receive_batch_with_clock(&namespace, &queue, 3, || time(140_000)),
+        store.receive_batch_with_clock(&ConsumerAccess::Trusted, &namespace, &queue, 3, || time(
+            140_000
+        )),
         Err(StoreError::InvalidStoredData {
             field: "subject",
             ..
@@ -162,7 +172,9 @@ fn receive_batch_rolls_back_all_reservations_on_failure() {
         .execute(update_subject, params![original.subject().as_str(), sql_id])
         .unwrap();
     let batch = store
-        .receive_batch_with_clock(&namespace, &queue, 3, || time(140_000))
+        .receive_batch_with_clock(&ConsumerAccess::Trusted, &namespace, &queue, 3, || {
+            time(140_000)
+        })
         .unwrap();
     assert_eq!(
         batch
@@ -213,7 +225,9 @@ fn receive_batch_rolls_back_when_a_delivery_message_is_missing() {
         .unwrap();
 
     assert!(matches!(
-        store.receive_batch_with_clock(&namespace, &queue, 2, || time(100_000)),
+        store.receive_batch_with_clock(&ConsumerAccess::Trusted, &namespace, &queue, 2, || time(
+            100_000
+        )),
         Err(StoreError::InvalidStoredData {
             field: "deliveries.message_id",
             ..

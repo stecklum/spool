@@ -76,7 +76,10 @@ async fn concurrent_batch_receives_do_not_overlap() {
         let barrier = Arc::clone(&barrier);
         consumers.push(tokio::spawn(async move {
             barrier.wait().await;
-            consumer.receive_batch(namespace, queue, 3).await.unwrap()
+            consumer
+                .receive_batch(ConsumerAccess::Trusted, namespace, queue, 3)
+                .await
+                .unwrap()
         }));
     }
     timeout(TEST_TIMEOUT, async {
@@ -96,7 +99,7 @@ async fn concurrent_batch_receives_do_not_overlap() {
         assert_eq!(messages, published);
         assert!(
             handle
-                .receive_batch(namespace, queue, 3)
+                .receive_batch(ConsumerAccess::Trusted, namespace, queue, 3)
                 .await
                 .unwrap()
                 .is_empty()
@@ -128,6 +131,7 @@ async fn long_poll_returns_after_publish() {
     for (publish_target, receive_target) in [(target, queue), (topic, subscription)] {
         timeout(TEST_TIMEOUT, async {
             let mut waiting = std::pin::pin!(consumer.receive_wait(
+                ConsumerAccess::Trusted,
                 namespace.clone(),
                 receive_target.clone(),
                 3,
@@ -155,10 +159,13 @@ async fn long_poll_returns_empty_batch_on_timeout() {
     let (_directory, handle, worker, namespace, _, queue) = start().await;
     let wait = Duration::from_millis(35);
     let started = Instant::now();
-    let batch = timeout(TEST_TIMEOUT, handle.receive_wait(namespace, queue, 1, wait))
-        .await
-        .unwrap()
-        .unwrap();
+    let batch = timeout(
+        TEST_TIMEOUT,
+        handle.receive_wait(ConsumerAccess::Trusted, namespace, queue, 1, wait),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(batch.is_empty());
     assert!(started.elapsed() >= wait);
     join(handle, worker).await;
@@ -176,11 +183,11 @@ async fn long_poll_wakes_for_scheduled_delivery() {
 
     let consumer = handle.clone();
     let after_abandon = timeout(TEST_TIMEOUT, async {
-        let mut waiting = std::pin::pin!(consumer.receive_wait(namespace.clone(), queue.clone(), 2, LONG_WAIT));
+        let mut waiting = std::pin::pin!(consumer.receive_wait(ConsumerAccess::Trusted, namespace.clone(), queue.clone(), 2, LONG_WAIT));
         tokio::select! {
             biased;
             _ = &mut waiting => panic!("leased delivery returned before abandon"),
-            result = handle.abandon(namespace.clone(), original.id(), original.lease().token()) => result.unwrap(),
+            result = handle.abandon(ConsumerAccess::Trusted, namespace.clone(), original.id(), original.lease().token()) => result.unwrap(),
         }
         let retry_at: i64 = Connection::open(directory.path().join("spool.db")).unwrap().query_row(
             "SELECT available_at_unix_ms FROM deliveries WHERE id = ?1",
@@ -198,6 +205,7 @@ async fn long_poll_wakes_for_scheduled_delivery() {
     assert_ne!(after_abandon.lease().token(), original.lease().token());
     handle
         .complete(
+            ConsumerAccess::Trusted,
             namespace.clone(),
             after_abandon.id(),
             after_abandon.lease().token(),
@@ -224,7 +232,7 @@ async fn long_poll_wakes_for_scheduled_delivery() {
     );
     let batch = timeout(
         TEST_TIMEOUT,
-        consumer.receive_wait(namespace, queue, 2, LONG_WAIT),
+        consumer.receive_wait(ConsumerAccess::Trusted, namespace, queue, 2, LONG_WAIT),
     )
     .await
     .unwrap()
@@ -249,15 +257,22 @@ async fn long_poll_does_not_lose_notification() {
     let waiting = tokio::spawn(async move {
         let mut gate = Some((empty, proceed));
         consumer
-            .receive_wait_with(receive_namespace, queue, 2, LONG_WAIT, || {
-                let (empty, proceed) = gate
-                    .take()
-                    .expect("consumer should receive the publication next");
-                async move {
-                    empty.send(()).unwrap();
-                    proceed.await.unwrap();
-                }
-            })
+            .receive_wait_with(
+                ConsumerAccess::Trusted,
+                receive_namespace,
+                queue,
+                2,
+                LONG_WAIT,
+                || {
+                    let (empty, proceed) = gate
+                        .take()
+                        .expect("consumer should receive the publication next");
+                    async move {
+                        empty.send(()).unwrap();
+                        proceed.await.unwrap();
+                    }
+                },
+            )
             .await
     });
 
@@ -330,7 +345,13 @@ async fn long_poll_preserves_deadline_and_worker_lifecycle() {
     let started = Instant::now();
     let batch = timeout(
         TEST_TIMEOUT,
-        handle.receive_wait(namespace.clone(), queue.clone(), 1, wait),
+        handle.receive_wait(
+            ConsumerAccess::Trusted,
+            namespace.clone(),
+            queue.clone(),
+            1,
+            wait,
+        ),
     )
     .await
     .expect("unrelated notifications must not reset the deadline")
@@ -346,12 +367,19 @@ async fn long_poll_preserves_deadline_and_worker_lifecycle() {
     let waiting = tokio::spawn(async move {
         let mut empty = Some(empty);
         consumer
-            .receive_wait_with(receive_namespace, receive_target, 1, LONG_WAIT, || {
-                if let Some(empty) = empty.take() {
-                    empty.send(()).unwrap();
-                }
-                ready(())
-            })
+            .receive_wait_with(
+                ConsumerAccess::Trusted,
+                receive_namespace,
+                receive_target,
+                1,
+                LONG_WAIT,
+                || {
+                    if let Some(empty) = empty.take() {
+                        empty.send(()).unwrap();
+                    }
+                    ready(())
+                },
+            )
             .await
     });
     timeout(TEST_TIMEOUT, observed_empty)
@@ -370,7 +398,10 @@ async fn long_poll_preserves_deadline_and_worker_lifecycle() {
 
     timeout(TEST_TIMEOUT, async {
         let id = publish(&handle, &namespace, &target).await;
-        let batch = handle.receive_batch(namespace, queue, 1).await.unwrap();
+        let batch = handle
+            .receive_batch(ConsumerAccess::Trusted, namespace, queue, 1)
+            .await
+            .unwrap();
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].message().id(), id);
     })
@@ -385,34 +416,63 @@ async fn receive_rejects_invalid_parameters() {
     for limit in [0, 101] {
         assert!(matches!(
             handle
-                .receive_wait(namespace.clone(), queue.clone(), limit, Duration::ZERO)
+                .receive_wait(
+                    ConsumerAccess::Trusted,
+                    namespace.clone(),
+                    queue.clone(),
+                    limit,
+                    Duration::ZERO
+                )
                 .await,
             Err(StoreError::InvalidReceiveLimit)
         ));
         assert!(matches!(
             handle
-                .receive_batch(namespace.clone(), queue.clone(), limit)
+                .receive_batch(
+                    ConsumerAccess::Trusted,
+                    namespace.clone(),
+                    queue.clone(),
+                    limit
+                )
                 .await,
             Err(StoreError::InvalidReceiveLimit)
         ));
     }
     assert!(matches!(
         handle
-            .receive_wait(namespace.clone(), queue.clone(), 1, Duration::from_secs(31))
+            .receive_wait(
+                ConsumerAccess::Trusted,
+                namespace.clone(),
+                queue.clone(),
+                1,
+                Duration::from_secs(31)
+            )
             .await,
         Err(StoreError::InvalidReceiveWait)
     ));
     timeout(TEST_TIMEOUT, async {
         assert!(
             handle
-                .receive_wait(namespace.clone(), queue.clone(), 1, Duration::ZERO)
+                .receive_wait(
+                    ConsumerAccess::Trusted,
+                    namespace.clone(),
+                    queue.clone(),
+                    1,
+                    Duration::ZERO
+                )
                 .await
                 .unwrap()
                 .is_empty()
         );
         let id = publish(&handle, &namespace, &target).await;
         let batch = handle
-            .receive_wait(namespace.clone(), queue, 100, Duration::from_secs(30))
+            .receive_wait(
+                ConsumerAccess::Trusted,
+                namespace.clone(),
+                queue,
+                100,
+                Duration::from_secs(30),
+            )
             .await
             .unwrap();
         assert_eq!(batch.len(), 1);
@@ -421,7 +481,13 @@ async fn receive_rejects_invalid_parameters() {
         let missing = DeliveryTarget::Queue("missing".parse().unwrap());
         assert!(matches!(
             handle
-                .receive_wait(namespace, missing, 1, Duration::from_secs(30))
+                .receive_wait(
+                    ConsumerAccess::Trusted,
+                    namespace,
+                    missing,
+                    1,
+                    Duration::from_secs(30)
+                )
                 .await,
             Err(StoreError::TargetNotFound)
         ));

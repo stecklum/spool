@@ -1,3 +1,4 @@
+use crate::broker::security::authorization::ConsumerAccess;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -106,7 +107,7 @@ fn broker_operations_require_existing_namespace() {
         Err(StoreError::NamespaceNotFound)
     ));
     assert!(matches!(
-        store.receive_batch(&missing, &target, 1),
+        store.receive_batch(&ConsumerAccess::Trusted, &missing, &target, 1),
         Err(StoreError::NamespaceNotFound)
     ));
     assert!(matches!(
@@ -133,7 +134,7 @@ fn broker_operations_require_existing_namespace() {
         Err(StoreError::TargetNotFound)
     ));
     assert!(matches!(
-        store.receive_batch(&namespace, &target, 1),
+        store.receive_batch(&ConsumerAccess::Trusted, &namespace, &target, 1),
         Err(StoreError::TargetNotFound)
     ));
     assert!(matches!(
@@ -148,7 +149,12 @@ fn broker_operations_require_existing_namespace() {
         .create_entity(&EntityKey::new(other.clone(), queue.clone()))
         .unwrap();
     store.publish(&namespace, submission()).unwrap();
-    assert!(store.receive_batch(&other, &target, 1).unwrap().is_empty());
+    assert!(
+        store
+            .receive_batch(&ConsumerAccess::Trusted, &other, &target, 1)
+            .unwrap()
+            .is_empty()
+    );
     store
         .publish(&other, message(queue.clone(), Bytes::from_static(b"other")))
         .unwrap();
@@ -163,19 +169,21 @@ fn broker_operations_require_existing_namespace() {
     let token = delivery.lease().token();
     for wrong in [&missing, &other] {
         assert!(matches!(
-            store.complete(wrong, id, token),
+            store.complete(&ConsumerAccess::Trusted, wrong, id, token),
             Err(StoreError::LeaseLost)
         ));
         assert!(matches!(
-            store.renew(wrong, id, token),
+            store.renew(&ConsumerAccess::Trusted, wrong, id, token),
             Err(StoreError::LeaseLost)
         ));
         assert!(matches!(
-            store.abandon(wrong, id, token),
+            store.abandon(&ConsumerAccess::Trusted, wrong, id, token),
             Err(StoreError::LeaseLost)
         ));
     }
-    store.complete(&namespace, id, token).unwrap();
+    store
+        .complete(&ConsumerAccess::Trusted, &namespace, id, token)
+        .unwrap();
 }
 
 fn assert_page(page: Page<EntityName>, items: &[&str], next_after: Option<&str>) {

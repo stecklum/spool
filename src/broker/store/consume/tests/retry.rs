@@ -158,7 +158,7 @@ fn store_migrates_v5_to_v8_preserving_existing_deliveries() {
             .connection
             .pragma_query_one::<i64>(None, "user_version")
             .unwrap(),
-        8
+        9
     );
     for (id, sql_id, previous) in &fixtures {
         assert!(delivery_state(&store.connection, *id).as_ref() == Some(previous));
@@ -224,7 +224,13 @@ fn abandon_schedules_exponential_retries_until_dead_lettered() {
             assert_eq!(attempt.id(), id);
             assert_eq!(attempt.message().id(), message_id);
             store
-                .abandon_with_clock(&namespace, id, attempt.lease().token(), || time(now))
+                .abandon_with_clock(
+                    &ConsumerAccess::Trusted,
+                    &namespace,
+                    id,
+                    attempt.lease().token(),
+                    || time(now),
+                )
                 .unwrap();
             assert_eq!(
                 attempt.attempt_count().get(),
@@ -245,12 +251,16 @@ fn abandon_schedules_exponential_retries_until_dead_lettered() {
         let token = last.lease().token();
         if complete_final {
             store
-                .complete_with_clock(&namespace, id, token, || time(now))
+                .complete_with_clock(&ConsumerAccess::Trusted, &namespace, id, token, || {
+                    time(now)
+                })
                 .unwrap();
             assert_eq!(assert_completed(&store.connection, id, 5), 115_000);
         } else {
             store
-                .abandon_with_clock(&namespace, id, token, || time(now))
+                .abandon_with_clock(&ConsumerAccess::Trusted, &namespace, id, token, || {
+                    time(now)
+                })
                 .unwrap();
             assert_dead_letter(
                 &store.connection,
@@ -295,15 +305,15 @@ fn expired_leases_follow_retry_policy_across_restart() {
     let current = delivery_state(&store.connection, id);
     let now = || time(131_000);
     assert!(matches!(
-        store.complete_with_clock(&namespace, id, old, now),
+        store.complete_with_clock(&ConsumerAccess::Trusted, &namespace, id, old, now),
         Err(StoreError::LeaseLost)
     ));
     assert!(matches!(
-        store.renew_with_clock(&namespace, id, old, now),
+        store.renew_with_clock(&ConsumerAccess::Trusted, &namespace, id, old, now),
         Err(StoreError::LeaseLost)
     ));
     assert!(matches!(
-        store.abandon_with_clock(&namespace, id, old, now),
+        store.abandon_with_clock(&ConsumerAccess::Trusted, &namespace, id, old, now),
         Err(StoreError::LeaseLost)
     ));
     assert!(delivery_state(&store.connection, id) == current);
@@ -394,9 +404,13 @@ fn message_ttl_prevents_delivery_and_caps_lease_expiration() {
     );
     assert_eq!(audit.message().id(), message_id);
     store
-        .complete_with_clock(&namespace, audit.id(), audit.lease().token(), || {
-            time(120_000)
-        })
+        .complete_with_clock(
+            &ConsumerAccess::Trusted,
+            &namespace,
+            audit.id(),
+            audit.lease().token(),
+            || time(120_000),
+        )
         .unwrap();
     let notifications = subscription_target("notifications");
     let leased = receive_at(&mut store, &namespace, &notifications, 145_000);
@@ -405,21 +419,23 @@ fn message_ttl_prevents_delivery_and_caps_lease_expiration() {
     assert_eq!(leased.lease().expires_at(), time(160_000));
     let (id, token) = (leased.id(), leased.lease().token());
     let renewed = store
-        .renew_with_clock(&namespace, id, token, || time(150_000))
+        .renew_with_clock(&ConsumerAccess::Trusted, &namespace, id, token, || {
+            time(150_000)
+        })
         .unwrap();
     assert_eq!(renewed.expires_at(), time(160_000));
     assert_eq!(renewed.token(), token);
     let expiry = || time(160_000);
     assert!(matches!(
-        store.complete_with_clock(&namespace, id, token, expiry),
+        store.complete_with_clock(&ConsumerAccess::Trusted, &namespace, id, token, expiry),
         Err(StoreError::LeaseLost)
     ));
     assert!(matches!(
-        store.renew_with_clock(&namespace, id, token, expiry),
+        store.renew_with_clock(&ConsumerAccess::Trusted, &namespace, id, token, expiry),
         Err(StoreError::LeaseLost)
     ));
     assert!(matches!(
-        store.abandon_with_clock(&namespace, id, token, expiry),
+        store.abandon_with_clock(&ConsumerAccess::Trusted, &namespace, id, token, expiry),
         Err(StoreError::LeaseLost)
     ));
     assert_empty(&mut store, &namespace, &notifications, 160_000);
@@ -456,15 +472,33 @@ fn message_ttl_prevents_delivery_and_caps_lease_expiration() {
     assert_eq!(first.lease().expires_at(), time(230_000));
     let token = first.lease().token();
     let first_renewal = store
-        .renew_with_clock(&namespace, first.id(), token, || time(225_000))
+        .renew_with_clock(
+            &ConsumerAccess::Trusted,
+            &namespace,
+            first.id(),
+            token,
+            || time(225_000),
+        )
         .unwrap();
     assert_eq!(first_renewal.expires_at(), time(255_000));
     let capped = store
-        .renew_with_clock(&namespace, first.id(), token, || time(240_000))
+        .renew_with_clock(
+            &ConsumerAccess::Trusted,
+            &namespace,
+            first.id(),
+            token,
+            || time(240_000),
+        )
         .unwrap();
     assert_eq!(capped.expires_at(), time(260_000));
     store
-        .abandon_with_clock(&namespace, first.id(), token, || time(259_500))
+        .abandon_with_clock(
+            &ConsumerAccess::Trusted,
+            &namespace,
+            first.id(),
+            token,
+            || time(259_500),
+        )
         .unwrap();
     assert_eq!(assert_available(&store.connection, first.id(), 1), 260_500);
     assert_empty(&mut store, &namespace, &queued, 259_999);

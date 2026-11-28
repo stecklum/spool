@@ -17,6 +17,7 @@ use crate::broker::message::{EntityName, NewMessage};
 use crate::broker::message::{MessageId, StoredMessage};
 use crate::broker::publish::PublishOutcome;
 use crate::broker::resource::{EntityKey, Page, SubscriptionDefinition};
+use crate::broker::security::authorization::ConsumerAccess;
 use crate::broker::security::{ApiKeyId, ApiKeyIdentity, ApiKeyInfo, IssuedApiKey, SecretDigest};
 
 use super::{
@@ -43,24 +44,28 @@ enum MessageStoreCommand {
         response: oneshot::Sender<Result<PublishOutcome, StoreError>>,
     },
     ReceiveBatch {
+        access: ConsumerAccess,
         namespace: EntityName,
         target: DeliveryTarget,
         limit: usize,
         response: oneshot::Sender<Result<ReceiveBatchResult, StoreError>>,
     },
     Complete {
+        access: ConsumerAccess,
         namespace: EntityName,
         delivery_id: DeliveryId,
         token: LeaseToken,
         response: oneshot::Sender<Result<(), StoreError>>,
     },
     Renew {
+        access: ConsumerAccess,
         namespace: EntityName,
         delivery_id: DeliveryId,
         token: LeaseToken,
         response: oneshot::Sender<Result<Lease, StoreError>>,
     },
     Abandon {
+        access: ConsumerAccess,
         namespace: EntityName,
         delivery_id: DeliveryId,
         token: LeaseToken,
@@ -172,44 +177,51 @@ impl MessageStoreHandle {
         namespace: EntityName,
         target: DeliveryTarget,
     ) -> Result<Option<LeasedDelivery>, StoreError> {
-        Ok(self.receive_batch(namespace, target, 1).await?.pop())
+        Ok(self
+            .receive_batch(ConsumerAccess::Trusted, namespace, target, 1)
+            .await?
+            .pop())
     }
 
     pub(crate) async fn receive_batch(
         &self,
+        access: ConsumerAccess,
         namespace: EntityName,
         target: DeliveryTarget,
         limit: usize,
     ) -> Result<Vec<LeasedDelivery>, StoreError> {
         Ok(self
-            .receive_batch_once(namespace, target, limit)
+            .receive_batch_once(access, namespace, target, limit)
             .await?
             .deliveries)
     }
 
     async fn receive_batch_once(
         &self,
+        access: ConsumerAccess,
         namespace: EntityName,
         target: DeliveryTarget,
         limit: usize,
     ) -> Result<ReceiveBatchResult, StoreError> {
-        self.request(receive_batch_command(namespace, target, limit))
+        self.request(receive_batch_command(access, namespace, target, limit))
             .await
     }
 
     pub(crate) async fn receive_wait(
         &self,
+        access: ConsumerAccess,
         namespace: EntityName,
         target: DeliveryTarget,
         limit: usize,
         max_wait: Duration,
     ) -> Result<Vec<LeasedDelivery>, StoreError> {
-        self.receive_wait_with(namespace, target, limit, max_wait, || ready(()))
+        self.receive_wait_with(access, namespace, target, limit, max_wait, || ready(()))
             .await
     }
 
     async fn receive_wait_with<F: Future<Output = ()>>(
         &self,
+        access: ConsumerAccess,
         namespace: EntityName,
         target: DeliveryTarget,
         limit: usize,
@@ -221,7 +233,7 @@ impl MessageStoreHandle {
             return Err(StoreError::InvalidReceiveWait);
         }
         if max_wait.is_zero() {
-            return self.receive_batch(namespace, target, limit).await;
+            return self.receive_batch(access, namespace, target, limit).await;
         }
 
         let deadline = Instant::now() + max_wait;
@@ -236,7 +248,7 @@ impl MessageStoreHandle {
             // Once sent, an attempt can finish its SQLite transaction past the deadline.
             let batch = Self::request_on(
                 permit,
-                receive_batch_command(namespace.clone(), target.clone(), limit),
+                receive_batch_command(access.clone(), namespace.clone(), target.clone(), limit),
             )
             .await?;
             if !batch.deliveries.is_empty() {
@@ -267,11 +279,13 @@ impl MessageStoreHandle {
 
     pub(crate) async fn complete(
         &self,
+        access: ConsumerAccess,
         namespace: EntityName,
         delivery_id: DeliveryId,
         token: LeaseToken,
     ) -> Result<(), StoreError> {
         self.request(|response| MessageStoreCommand::Complete {
+            access,
             namespace,
             delivery_id,
             token,
@@ -282,11 +296,13 @@ impl MessageStoreHandle {
 
     pub(crate) async fn renew(
         &self,
+        access: ConsumerAccess,
         namespace: EntityName,
         delivery_id: DeliveryId,
         token: LeaseToken,
     ) -> Result<Lease, StoreError> {
         self.request(|response| MessageStoreCommand::Renew {
+            access,
             namespace,
             delivery_id,
             token,
@@ -297,11 +313,13 @@ impl MessageStoreHandle {
 
     pub(crate) async fn abandon(
         &self,
+        access: ConsumerAccess,
         namespace: EntityName,
         delivery_id: DeliveryId,
         token: LeaseToken,
     ) -> Result<(), StoreError> {
         self.request(|response| MessageStoreCommand::Abandon {
+            access,
             namespace,
             delivery_id,
             token,
@@ -553,11 +571,13 @@ impl MessageStoreHandle {
 }
 
 fn receive_batch_command(
+    access: ConsumerAccess,
     namespace: EntityName,
     target: DeliveryTarget,
     limit: usize,
 ) -> impl FnOnce(oneshot::Sender<Result<ReceiveBatchResult, StoreError>>) -> MessageStoreCommand {
     move |response| MessageStoreCommand::ReceiveBatch {
+        access,
         namespace,
         target,
         limit,
@@ -653,40 +673,45 @@ fn run_commands(
                 let _ = response.send(result);
             }
             MessageStoreCommand::ReceiveBatch {
+                access,
                 namespace,
                 target,
                 limit,
                 response,
             } => {
-                let _ = response.send(store.receive_batch_with_wakeup(&namespace, &target, limit));
+                let _ = response
+                    .send(store.receive_batch_with_wakeup(&access, &namespace, &target, limit));
             }
             MessageStoreCommand::Complete {
+                access,
                 namespace,
                 delivery_id,
                 token,
                 response,
             } => {
-                let _ = response.send(store.complete(&namespace, delivery_id, token));
+                let _ = response.send(store.complete(&access, &namespace, delivery_id, token));
             }
             MessageStoreCommand::Renew {
+                access,
                 namespace,
                 delivery_id,
                 token,
                 response,
             } => {
-                let result = store.renew(&namespace, delivery_id, token);
+                let result = store.renew(&access, &namespace, delivery_id, token);
                 if result.is_ok() {
                     availability.notify_waiters();
                 }
                 let _ = response.send(result);
             }
             MessageStoreCommand::Abandon {
+                access,
                 namespace,
                 delivery_id,
                 token,
                 response,
             } => {
-                let result = store.abandon(&namespace, delivery_id, token);
+                let result = store.abandon(&access, &namespace, delivery_id, token);
                 if result.is_ok() {
                     availability.notify_waiters();
                 }

@@ -10,7 +10,10 @@ use crate::config::{ApiToken, BrokerConfig};
 
 use super::{
     api,
-    security::oauth2::{OAuth2Config, OAuth2Verifier},
+    security::{
+        authorization::AuthorizationPolicy,
+        oauth2::{OAuth2Config, OAuth2Verifier},
+    },
     store::{
         StoreError,
         actor::{MessageStoreHandle, start_message_store},
@@ -54,6 +57,7 @@ pub(crate) async fn run_broker_on(
         config.api_token,
         config.webhook,
         config.oauth2,
+        config.authorization,
         shutdown,
     )
     .await;
@@ -69,25 +73,36 @@ async fn serve_broker(
     token: ApiToken,
     webhook: Option<WebhookBinding>,
     oauth2: Option<OAuth2Config>,
+    authorization: Option<AuthorizationPolicy>,
     shutdown: CancellationToken,
 ) -> Result<(), ComponentError> {
-    let oauth2 = match oauth2 {
-        Some(config) => {
-            let mut checked = HashSet::new();
-            for namespace in config.namespaces() {
-                if checked.insert(namespace) {
-                    store.get_namespace(namespace.clone()).await?;
-                }
+    {
+        let namespaces = authorization
+            .iter()
+            .flat_map(AuthorizationPolicy::namespaces)
+            .chain(oauth2.iter().flat_map(OAuth2Config::namespaces));
+        let mut checked = HashSet::new();
+        for namespace in namespaces {
+            if checked.insert(namespace) {
+                store.get_namespace(namespace.clone()).await?;
             }
-            Some(Arc::new(OAuth2Verifier::load(config).await?))
         }
+    }
+    let oauth2 = match oauth2 {
+        Some(config) => Some(Arc::new(OAuth2Verifier::load(config).await?)),
         None => None,
     };
     let adapter = match webhook {
         Some(binding) => Some(prepare_webhook(store, binding).await?),
         None => None,
     };
-    let router = api::router(store.clone(), token, shutdown.clone(), oauth2);
+    let router = api::router(
+        store.clone(),
+        token,
+        shutdown.clone(),
+        oauth2,
+        authorization.unwrap_or_default(),
+    );
     tracing::info!(bind_addr = %listener.local_addr()?, "broker listening");
 
     let mut components = JoinSet::new();

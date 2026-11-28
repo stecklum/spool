@@ -109,6 +109,7 @@ fn abandoned_receive_response_is_recovered_after_restart() {
                 .unwrap();
             let (response, result) = oneshot::channel();
             let command = MessageStoreCommand::ReceiveBatch {
+                access: ConsumerAccess::Trusted,
                 namespace: namespace.clone(),
                 target: delivery_target.clone(),
                 limit: 1,
@@ -167,7 +168,12 @@ fn abandoned_receive_response_is_recovered_after_restart() {
     assert_eq!(recovered.attempt_count().get(), 2);
     assert!(recovered.lease().token().as_bytes().as_slice() != token.as_slice());
     store
-        .complete(&namespace, recovered.id(), recovered.lease().token())
+        .complete(
+            &ConsumerAccess::Trusted,
+            &namespace,
+            recovered.id(),
+            recovered.lease().token(),
+        )
         .unwrap();
     let completed: (String, i64, bool) = store
         .connection

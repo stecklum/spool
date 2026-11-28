@@ -136,7 +136,26 @@ export SPOOL_CLIENT_API_KEY="$(curl -fsS http://127.0.0.1:3000/v1/namespaces/dem
   | python3 -c 'import json, sys; print(json.load(sys.stdin)["apiKey"])')"
 ```
 
-Die Demo verwendet die erste gesetzte Variable in dieser Reihenfolge: `SPOOL_CLIENT_ACCESS_TOKEN`, `SPOOL_CLIENT_API_KEY`, `SPOOL_API_TOKEN`. Bei einem Authentifizierungsfehler beendet sie den Aufruf. Der API-Key erlaubt die Nachrichtenverarbeitung in `demo`. Für administrative Zugriffe verwendest du den Bootstrap-Token.
+### Ressourcenberechtigungen für die Demo
+
+Speichere die Berechtigungen für `dotnet-demo` in `authorization.toml`.
+
+```toml
+[[applications]]
+namespace = "demo"
+application = "dotnet-demo"
+publish = ["queue:jobs"]
+consume = ["queue:jobs"]
+```
+
+Beende SPOOL mit Ctrl+C und starte es mit derselben Datenbank und aktivierter Policy neu.
+
+```sh
+export SPOOL_AUTHORIZATION_CONFIG=./authorization.toml
+cargo run
+```
+
+Die Demo verwendet die erste gesetzte Variable in dieser Reihenfolge: `SPOOL_CLIENT_ACCESS_TOKEN`, `SPOOL_CLIENT_API_KEY`, `SPOOL_API_TOKEN`. Bei einem Authentifizierungsfehler beendet sie den Aufruf. Die Policy erlaubt der Anwendung, aus `demo/jobs` zu lesen und Nachrichten dorthin zu veröffentlichen. Für administrative Zugriffe verwendest du den Bootstrap-Token.
 
 Veröffentliche zunächst ohne Consumer.
 
@@ -193,9 +212,18 @@ application = "dotnet-demo"
 
 Setze `SPOOL_OAUTH2_CONFIG` auf den Pfad zu dieser Datei und starte den Broker mit derselben Datenbank neu. Der Broker prüft beim Start die Ziel-Namespaces und lädt die öffentlichen Schlüssel über HTTPS. Er erwartet RS256-Access-Tokens mit `typ` gleich `at+jwt` oder `application/at+jwt`, passendem Issuer und passender Audience sowie höchstens einer Stunde Gültigkeit.
 
-Beziehe ein Access-Token vom Authorization Server und stelle es der Demo in `SPOOL_CLIENT_ACCESS_TOKEN` bereit. `publish` und `consume` verwenden dann die konfigurierte Zuordnung. Die Ausstellung und Erneuerung des Tokens erfolgen beim Authorization Server. Admin-Endpunkte benötigen weiterhin den Bootstrap-Token.
+Beziehe ein Access-Token vom Authorization Server und stelle es der Demo in `SPOOL_CLIENT_ACCESS_TOKEN` bereit. `publish` und `consume` verwenden dann die konfigurierte Zuordnung und die Ressourcenberechtigungen für `dotnet-demo`. Die Ausstellung und Erneuerung des Tokens erfolgen beim Authorization Server. Admin-Endpunkte benötigen weiterhin den Bootstrap-Token.
 
 SPOOL speichert öffentliche Prüfschlüssel bis zu fünf Minuten im Cache und aktualisiert den Schlüsselbestand bei Bedarf. Ein Ausfall des Authorization Servers verhindert JWT-Prüfungen, sobald dafür ein Refresh nötig ist. Bootstrap und lokale API-Keys bleiben verfügbar.
+
+### Betrieb und Upgrade von Schema-Version 8
+
+- Anwendungsberechtigungen gelten für API-Keys und zugeordnete OAuth2-Identitäten derselben Anwendung. Ohne Policy oder passenden Eintrag liefern operative Anfragen dieser Anwendungen HTTP 403. Verwalte Namespaces, Ressourcen und Credentials weiterhin mit dem Bootstrap-Token.
+- Die Policy wird beim Startup geladen. Ziel-Namespaces müssen registriert sein. Erlaubte Queues, Topics und Subscriptions können danach angelegt werden. Verwende `queue:<name>` und `topic:<name>` für Publish sowie `queue:<name>` und `subscription:<topic>/<name>` für Consume. Teile reine Producer und Consumer über getrennte Anwendungseinträge mit jeweils einer Berechtigungsart auf.
+- Lasse Consumer vor dem Upgrade auslaufen. Migration 009 ergänzt den Lease Owner und übernimmt bestehende Zustellungen. Historische aktive Leases haben zunächst keinen Owner. Bootstrap und interne Consumer können solche Leases mit gültigem Token bearbeiten. Die reguläre Recovery verarbeitet abgelaufene Leases. Neue Anwendungs-Leases erlauben Settlement mit einem gültigen Token und passender Consume-Berechtigung der reservierenden Anwendung. Ein Credential-Wechsel innerhalb derselben Anwendung ist möglich.
+- Geschützte Anfragen teilen sich 100 Requests/s bei einem Burst von 200 sowie 64 gleichzeitig laufende Anfragen. Pro konfigurierter Anwendung gelten 20 Requests/s bei einem Burst von 40 sowie zwei parallele Receive-Anfragen. Brokerweit sind acht HTTP-Receive-Anfragen und 16 gleichzeitige API-Key- oder OAuth2-Prüfungen möglich. Zeitbasierte Ablehnungen liefern HTTP 429 und `Retry-After: 1`. Für JSON gelten fünf Sekunden Lesezeit und 512 KiB.
+- Der Broker lauscht auf Loopback. Bei späterem externem Netzwerkbetrieb sollte ein vertrauenswürdiger Reverse Proxy TLS, Verbindungs- und Headergrenzen durchsetzen.
+- Dependency-Audit mit `cargo audit`. Der Kapitel-53-Audit hat [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592) für `url` gemeldet. Das Lockfile verwendet dafür die korrigierte Version 2.5.9.
 
 ### Optionaler Webhook im Broker-Modus
 

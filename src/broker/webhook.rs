@@ -1,3 +1,4 @@
+use super::security::authorization::ConsumerAccess;
 use std::{
     fmt,
     time::{Duration, SystemTime},
@@ -188,6 +189,7 @@ impl WebhookAdapter {
         let deliveries = self
             .store
             .receive_wait(
+                ConsumerAccess::Trusted,
                 self.binding.namespace().clone(),
                 self.binding.target().clone(),
                 self.settings.batch_size(),
@@ -245,10 +247,14 @@ impl WebhookAdapter {
             let token = lease.token();
             let result = if success {
                 span.record("settlement", "complete");
-                self.store.complete(namespace, id, token).await
+                self.store
+                    .complete(ConsumerAccess::Trusted, namespace, id, token)
+                    .await
             } else {
                 span.record("settlement", "abandon");
-                self.store.abandon(namespace, id, token).await
+                self.store
+                    .abandon(ConsumerAccess::Trusted, namespace, id, token)
+                    .await
             };
             match result {
                 Err(StoreError::LeaseLost) => {
