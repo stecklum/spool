@@ -50,7 +50,8 @@ Nachdem die Variable `SPOOL_IMAGE` auf den Kandidaten geändert wurde:
 ```sh
 spool_compose config --quiet
 spool_compose up -d spool
-curl --fail --silent --show-error --retry 15 --retry-delay 2 "https://$SPOOL_HOSTNAME/readyz"
+curl --fail --silent --show-error --max-time 5 --retry-all-errors \
+  --retry 15 --retry-delay 2 --retry-max-time 35 "https://$SPOOL_HOSTNAME/readyz"
 test "$(sudo sqlite3 -batch -bail -readonly "$db" 'PRAGMA user_version;')" = 11
 sudo sqlite3 -batch -bail -readonly "$db" \
   "SELECT name FROM sqlite_schema WHERE type='index' AND name IN

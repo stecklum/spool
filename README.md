@@ -15,6 +15,8 @@ Für die Installation benötigst du Docker mit Compose v2 auf Ubuntu, einen vorh
 
 Ermittle auf dem Zielhost die Architektur mit `uname -m`. Verwende für `x86_64` die Plattform `linux/amd64` und für `aarch64` die Plattform `linux/arm64`. Prüfe das Image für genau diese Plattform. Verwende als `SPOOL_IMAGE` das bereits identifizierte Kandidaten-Image. Die Zuordnung von Commit und Artefakten steht im [Release-Dokument](docs/RELEASE.md).
 
+Ein passendes Image-Archiv der Release-Pipeline kannst du nach der Prüfsummenprüfung mit `docker load --input spool-image.tar.gz` laden.
+
 Wenn du das Image selbst aus dem freigegebenen Quellstand baust, führe im Repository zum Beispiel für `x86_64` aus:
 
 ```sh
@@ -57,7 +59,8 @@ spool_compose config --quiet
 spool_compose up -d
 spool_compose exec -T spool sh -c 'test "$(id -u):$(id -g)" = 10001:10001 &&
   test -r /run/secrets/spool_bootstrap && test -w /var/lib/spool'
-curl --fail --silent --show-error https://spool.example.org/readyz
+curl --fail --silent --show-error --max-time 5 --retry-all-errors \
+  --retry 15 --retry-delay 2 --retry-max-time 35 https://spool.example.org/readyz
 ```
 
 Der Container-Healthcheck verwendet `/livez`. Traefik verwendet `/readyz` und das konfigurierte Docker-Netz. Die Restart-Policy greift bei einem beendeten Container. `unhealthy` allein löst keinen Neustart aus.
@@ -126,7 +129,8 @@ Stoppe den Broker geordnet und erstelle den Container mit der aktualisierten Kon
 ```sh
 spool_compose stop spool
 spool_compose up -d spool
-curl --fail --silent --show-error https://spool.example.org/readyz
+curl --fail --silent --show-error --max-time 5 --retry-all-errors \
+  --retry 15 --retry-delay 2 --retry-max-time 35 https://spool.example.org/readyz
 ```
 
 ## Anwendung anbinden

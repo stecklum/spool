@@ -10,7 +10,7 @@
 | Ausgangspunkt der Upgrade-Probe | Kapitel 59, Broker `0.1.0`, Schema 10 |
 | Commit, Toolchain, Image-ID und Paketprüfung | [Release](RELEASE.md) |
 | Ubuntu-Zielhost, Architektur, TLS-Endpunkt und Zeitpunkt | Ausstehend |
-| Status der Zielhost-Abnahme | Ausstehend. Es steht kein Zugang zum vorgesehenen Ubuntu-Host und dessen Traefik bereit. |
+| Status der Zielhost-Abnahme | Ausstehend. Der Betreiber übernimmt die Host-Konfiguration. Die lokale Abnahme ist unten protokolliert. |
 
 Die nachstehenden Szenarien verwenden den genannten Kandidaten. Bei einem neuen Kandidaten oder stabilen Release erfasse erneut die tatsächliche Version, den Commit, Image-ID oder Registry-Digest, Architektur und SHA-256 des verwendeten Pakets. Speichere Zeitpunkte in UTC, bereinigte HTTP-Status und Laufzeiten, fachliche IDs sowie die Pfade zu Testberichten. Lasse API-Keys, Bootstrap- und Lease-Tokens aus den Aufzeichnungen heraus.
 
@@ -206,3 +206,47 @@ unset SPOOL_PACKAGE_PROBE_API_KEY
 ```
 
 Protokolliere die aufgelöste Paketversion, Publish, Receive und Complete sowie die erfolgreich erkannte Deduplizierungskollision. Der PackageReference-Verbrauch verwendet einen eigenen NuGet-Paketcache. Vermerke bei geänderten Paketinhalten die neu gepackte Kandidatenversion. Gib die stabile Version nach erfolgreicher Kandidatenabnahme frei und wiederhole die Artefaktprüfung für die daraus entstandenen Dateien.
+
+## Lokale Abnahme des Kandidaten
+
+Am 29. November 2026 lief das native Release-Binary 1.0.0-rc.1 auf Debian 13 x86_64. Die Probe verwendete ein leeres temporäres Verzeichnis, einen generierten Bootstrap-Token mit abschließendem CRLF in der Secret-Datei und einen ausdrücklich freigegebenen Listener auf 0.0.0.0.
+
+| Ablauf | Erwartet und beobachtet |
+| --- | --- |
+| Broker mit unerreichbarem OTLP-Endpunkt starten und Nachricht veröffentlichen | Der Verbindungsversuch zum lokalen OTLP-Port wurde abgelehnt. Readiness lieferte HTTP 200 und Publish HTTP 201. |
+| Während eines 30-Sekunden-Receive auf einer leeren Queue SIGTERM senden | Der laufende Receive lieferte HTTP 200 mit leerer Liste nach 30,015 Sekunden. Der Prozess endete 31,334 Sekunden nach SIGTERM mit Exit 0. Eine fehlgeschlagene Telemetrie-Abschlussphase erschien als lokale Diagnose. |
+| Dieselbe Datenbank erneut öffnen | SQLite meldete Schema 11, erfolgreiche Integritätsprüfung und keine Fremdschlüsselverletzungen. Derselbe deduplizierte Publish lieferte HTTP 200 und die ursprüngliche Message-ID. Die vor dem Stop offen gelassene Delivery wurde empfangen und mit HTTP 204 abgeschlossen. |
+| Neustart mit deaktiviertem OTLP und anschließendes SIGINT | Die lokalen Startlogs waren sichtbar. Der Prozess endete mit Exit 0. |
+
+Für die lokale Monitoring-Probe liefen der native Broker, OpenTelemetry Collector 0.165.0 und Prometheus 3.5.0 mit den eingecheckten Collector-, Scrape- und Regeldateien. Der Broker exportierte jede Sekunde. Prometheus erfasste Messwerte und wertete Regeln alle fünf Sekunden aus. Die Probe wertete den PromQL-Ausdruck direkt aus der eingecheckten Grafana-JSON in Prometheus aus.
+
+| Ablauf | Erwartet und beobachtet |
+| --- | --- |
+| Leere Testdatenbank vorbereiten, Zielstatistik aktivieren und genau eine Nachricht in `age-probe/queue:jobs` veröffentlichen | Die Readiness-Metrik erschien mit Wert 1. Nach 72,711 Sekunden war `MessageTooOld` aktiv. Rohalter und Panelwert betrugen 69,111 Sekunden, der Pending-Wert betrug 1. |
+| Die Nachricht empfangen und abschließen, während der Collector den bisherigen Alterswert noch exponiert | Nach 14,506 Sekunden meldete der frische API-Snapshot `oldestPendingAgeMs: null`. Prometheus lieferte Pending 0. Der Alarm und die Grafana-Abfrage lieferten keine Serie. Der Collector und die Prometheus-Rohabfrage enthielten weiterhin die Altersserie. |
+
+### Datenbank und automatisierte Prüfungen
+
+| Ablauf | Erwartet und beobachtet |
+| --- | --- |
+| Upgrade und Rückweg mit den beiden tatsächlichen Linux-Binaries | Der Kapitel-59-Broker `0.1.0` bestätigte zwei deduplizierte Publishes, vergab eine Lease und widerrief einen von drei Anwendungsschlüsseln. Nach Exit 0 erstellte `ops/backup.sh` einen geprüften Schema-10-Sicherungspunkt. Der Kandidat migrierte dieselbe Datenbank auf 11, meldete beide Indizes und behielt die ursprünglichen Receipts und die Lease. Der alte Broker verweigerte Schema 11 mit Exit 1. |
+| Restore des Schema-10-Sicherungspunkts | Der alte Broker startete mit der Sicherungskopie im leeren Verzeichnis. Receipt und Lease waren vorhanden und der vor der Sicherung widerrufene Key ergab HTTP 401. Der spätere Publish und der spätere Widerruf fehlten erwartungsgemäß. Der erst danach widerrufene Schlüssel war im Restore wieder gültig und ergab HTTP 200. |
+| Auflösung des .NET-Prozessintegrationstests | Der gefilterte TRX-Bericht enthält genau einen ausgeführten und bestandenen Test für den Lebenszyklus am nativen Broker. |
+| Prometheus-Regeln und Dashboard-Ausdruck | Promtool 3.5.0 akzeptierte alle acht Regeln. Die Regressionstests lieferten bei Backlog 1 den Altersalarm und nach dem Übergang auf 0 trotz weiterhin sichtbarer 90 Sekunden keinen Alarm und keinen Alterswert im Panel. |
+| Retention-Abfragepläne | Die beiden Abfragen lieferten auf 8.200 Messages und 4.098 Deduplizierungseinträgen dieselben 100 IDs in derselben Reihenfolge. Alle Schutzentscheidungen stimmten überein und 75 Messages waren geschützt. SQLite 3.54.1 verwendete im neuen Plan beide Indizes ohne temporären Sortierschritt. Die native Upgrade-Probe bestätigte im Dry-Run 100 geprüfte Messages, 25 löschbare und 0 gelöschte Deliveries. [Abfrageplan](RETENTION.md) |
+| Gezielte optimierte Rust-Tests | 4 Retention-Tests, 7 Crash-Tests, 1 Migrationstest und 1 Backup-/Restore-Test bestanden. Die Crash-Matrix reproduzierte vor und nach dem Commit je fünf konsistente Läufe ab Schema 9 und 10. Der Online-Restore-Test bestätigte Schema 11, den Lease- und Key-Status sowie Deduplizierung. |
+| Standardprüfungen | Rustfmt und Clippy mit `-D warnings` bestanden. `cargo test --locked` bestand mit 233 Tests und 22 gezielt ignorierten Tests. Der gewöhnliche .NET-Lauf bestand mit 17 Tests und dem separat ausgeführten Broker-Prozessintegrationstest. Beide Compose-Dateien bestanden die Konfigurationsprüfung. Actionlint prüfte beide Workflows lokal. |
+
+### Container und Paket
+
+Für die folgenden Prüfungen kam das tatsächlich gebaute Image `spool:1.0.0-rc.1` zum Einsatz. Image-ID und Paketprüfsumme sind im [Release-Dokument](RELEASE.md#lokal-erzeugter-kandidat) festgehalten.
+
+| Ablauf | Erwartet und beobachtet |
+| --- | --- |
+| NuGet-Paketprobe mit demselben Image | Das getrennte `PackageReference`-Projekt bezog bytegleich das erzeugte Paket aus dem lokalen Feed und verwendete einen isolierten Cache. Publish lieferte `Created`, die Wiederholung `Existing` und eine geänderte Payload den typisierten Deduplizierungskonflikt HTTP 409. Receive lieferte die erwartete Nachricht, Complete war erfolgreich und die Queue war danach leer. |
+| Datenbank des Paketproben-Containers | Der Container lief als 10001:10001 mit lesbarer Secret-Datei und beendete sich nach SIGTERM mit Exit 0. Die isolierte Testdatenbank enthielt Schema 11. `integrity_check` ergab `ok` und `foreign_key_check` lieferte keine Zeilen. |
+| Container-Shutdown und Persistenz | Im read-only Container waren Root-Dateisystem und Secret schreibgeschützt und das Datenverzeichnis beschreibbar. UID:GID war 10001:10001. Bei unerreichbarem Collector gelangen Readiness und Publish. SIGTERM traf einen laufenden 30-Sekunden-Receive. Dieser lieferte einen leeren JSON-Batch und der Container beendete sich nach 31 Sekunden mit Exit 0. Der neu erstellte Container öffnete das persistierte Verzeichnis, lieferte den bestehenden Deduplizierungsbeleg und empfing die zuvor offene Nachricht. Complete ergab HTTP 204. Bei deaktiviertem OTLP erschienen weiterhin lokale Logs. |
+| Leere Erstinstallation über lokales Traefik | Mit der Produktions-Compose-Datei legte der Bootstrap Namespace, Queues, Topic, Subscriptions und API-Keys an. Nach Neuerstellung mit Authorization- und Monitoring-Datei war der Broker wieder bereit. Traefik 3.6.2 lief im gemeinsamen Docker-Netz. Der Test ersetzte den Zertifikatsresolver durch ein Zertifikat der lokalen Test-CA. |
+| HTTPS-Zertifikatsprüfung | `/readyz` lieferte über HTTP/2 den Status 200 mit Zertifikatsprüfung 0. Die Verbindung ohne vertrauenswürdige Test-CA und die Verbindung mit einem Hostnamen außerhalb des Zertifikats wurden abgewiesen. |
+| Anwendungsschlüssel und Fan-out über HTTPS | Publish 201, Receive 200 und Complete 204 gelangen mit dem Anwendungsschlüssel. Ein unerlaubtes Ziel ergab HTTP 403 und der widerrufene Schlüssel HTTP 401. Die zwei Subscriptions erhielten verschiedene Delivery-IDs für dieselbe Topic-Message und bestätigten beide unabhängig mit HTTP 204. |
+| Long Poll über Traefik | Bei 60 Sekunden Write-Timeout und 60 Sekunden Clientbudget lief das Receive mit `waitMs=30000` über HTTPS. Es antwortete mit HTTP 200 und einer leeren Liste nach 30,008 Sekunden. |
