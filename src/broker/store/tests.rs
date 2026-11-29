@@ -224,7 +224,9 @@ const HISTORICAL_DELIVERIES: &str = "SELECT id, namespace, message_id, target_ki
     lease_expires_at_unix_ms, completed_at_unix_ms, dead_letter_reason, dead_lettered_at_unix_ms
     FROM deliveries ORDER BY id";
 
-fn broker_data_snapshot(connection: &Connection) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
+pub(super) fn broker_data_snapshot(
+    connection: &Connection,
+) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
     [
         "SELECT * FROM queues ORDER BY namespace, name",
         "SELECT * FROM topics ORDER BY namespace, name",
@@ -239,7 +241,10 @@ fn broker_data_snapshot(connection: &Connection) -> Vec<Vec<Vec<rusqlite::types:
     .collect()
 }
 
-fn snapshot_rows(connection: &Connection, sql: &str) -> Vec<Vec<rusqlite::types::Value>> {
+pub(super) fn snapshot_rows(
+    connection: &Connection,
+    sql: &str,
+) -> Vec<Vec<rusqlite::types::Value>> {
     let mut statement = connection.prepare(sql).unwrap();
     let columns = statement.column_count();
     statement
@@ -1127,17 +1132,7 @@ fn migration_010_backfills_delivery_expiration() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("spool.db");
-    let (mut connection, _) = version_eight_delivery_database(&path);
-    let tx = connection.transaction().unwrap();
-    tx.execute_batch(include_str!("migrations/009_lease_ownership.sql"))
-        .unwrap();
-    tx.execute_batch(
-        "UPDATE messages SET ttl_ms = 60000, expires_at_unix_ms = 61000 WHERE id <> 1;
-         UPDATE deliveries SET lease_owner_application = 'worker' WHERE state = 'leased';",
-    )
-    .unwrap();
-    tx.pragma_update(None, "user_version", 9).unwrap();
-    tx.commit().unwrap();
+    let connection = version_nine_delivery_database(&path);
     let before = broker_data_snapshot(&connection);
     drop(connection);
 
@@ -1162,4 +1157,19 @@ fn migration_010_backfills_delivery_expiration() {
             vec![Null, Integer(61_000)],
         ],
     );
+}
+
+pub(super) fn version_nine_delivery_database(path: &Path) -> Connection {
+    let (mut connection, _) = version_eight_delivery_database(path);
+    let tx = connection.transaction().unwrap();
+    tx.execute_batch(include_str!("migrations/009_lease_ownership.sql"))
+        .unwrap();
+    tx.execute_batch(
+        "UPDATE messages SET ttl_ms = 60000, expires_at_unix_ms = 61000 WHERE id <> 1;
+         UPDATE deliveries SET lease_owner_application = 'worker' WHERE state = 'leased';",
+    )
+    .unwrap();
+    tx.pragma_update(None, "user_version", 9).unwrap();
+    tx.commit().unwrap();
+    connection
 }

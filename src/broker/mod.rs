@@ -1,6 +1,8 @@
 mod api;
 #[cfg(test)]
 mod benchmark_support;
+#[cfg(test)]
+mod crash_support;
 pub mod delivery;
 pub mod message;
 pub mod publish;

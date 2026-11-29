@@ -293,6 +293,17 @@ builder.Services
 
 Ein stabiles fachliches `DeduplicationKey` erlaubt sichere Publish-Wiederholungen mit demselben Request. Nach einem Netzwerkfehler, einer verlorenen Antwort oder Abbruch kann `Outcome == SpoolFailureOutcome.Unknown` bedeuten, dass der Broker die Operation bereits ausgeführt hat. Die automatische Lease-Verwaltung überlässt unsichere Zustellungen der Broker-Recovery. SPOOL liefert At-least-once. Fachliche Idempotenz kann über eine Inbox mit Broker-Identität, Namespace und Delivery-ID abgesichert werden. Eine Outbox kann ihre stabile Eintrags-ID als Deduplizierungsschlüssel verwenden.
 
+| Unbekanntes Ergebnis | Wiederherstellungsstrategie |
+| --- | --- |
+| Publish mit Deduplizierungsschlüssel | Identische Nachricht mit demselben Schlüssel wiederholen. |
+| Publish ohne Deduplizierungsschlüssel | Fachlichen Zustand oder Outbox prüfen, bevor ein weiterer Publish ausgelöst wird. |
+| Receive | Die automatische Wiederfreigabe nach dem Lease-Ablauf abwarten. |
+| Renew | Die Verarbeitung abbrechen und den Broker über eine mögliche erneute Zustellung entscheiden lassen. |
+| Complete | Eine mögliche Redelivery anhand der Delivery-ID idempotent verarbeiten. |
+| Batch-Complete | Mögliche Redeliveries idempotent behandeln und auf einen automatischen Fallback zu Einzel-Complete verzichten. |
+
+Die Crash-Suite prüft persistierte Daten und Wiederanlauf nach einem abrupten Prozessabbruch. [Crash-Konsistenz und Testprotokoll](docs/CRASH_CONSISTENCY.md)
+
 Das lokale Vorabpaket entsteht unter `artifacts/nuget`. Der Prozessintegrationstest startet auf macOS oder Linux einen Broker mit temporärer SQLite-Datei und eigenem OTLP-Testendpunkt.
 
 ```sh

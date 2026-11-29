@@ -240,3 +240,48 @@ async fn actor_group_commit_preserves_command_order() {
         PublishOutcome::Existing(receipt)
     );
 }
+
+pub(in crate::broker::store) fn run_crash_group(
+    store: SqliteMessageStore,
+    namespace: &EntityName,
+    messages: Vec<NewMessage>,
+) {
+    use crate::broker::crash_support::before_ready;
+
+    let (sender, receiver) = mpsc::channel(STORE_CHANNEL_CAPACITY);
+    let size = messages.len();
+    let responses = messages
+        .into_iter()
+        .map(|message| {
+            let (response, result) = oneshot::channel();
+            assert!(
+                sender
+                    .try_send(MessageStoreCommand::Publish(PublishCommand {
+                        namespace: namespace.clone(),
+                        message: Box::new(message),
+                        response,
+                    }))
+                    .is_ok()
+            );
+            result
+        })
+        .collect::<Vec<_>>();
+    drop(sender);
+    let histogram = GroupHistogram::default();
+    let observed = histogram.clone();
+    before_ready(move || {
+        let groups = observed.lock().unwrap();
+        assert_eq!(groups[size], 1);
+        assert_eq!(groups.iter().sum::<usize>(), 1);
+        for mut response in responses {
+            assert!(
+                matches!(
+                    response.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ),
+                "publish response was delivered before the crash point"
+            );
+        }
+    });
+    run_grouped_commands(store, receiver, &Notify::new(), &histogram);
+}

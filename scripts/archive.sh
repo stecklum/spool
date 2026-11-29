@@ -19,6 +19,7 @@ ARCHIVE="$ARCHIVE_DIR/$ARCHIVE"
 # Dateien und Ordner relativ zum Projektverzeichnis
 INCLUDE=(
     "benchmarks"
+    "docs"
     "src"
     "sdk"
     "tests"

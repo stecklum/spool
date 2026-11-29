@@ -1,3 +1,6 @@
+#[cfg(test)]
+use crate::broker::crash_support::{CrashPoint, checkpoint};
+
 use rusqlite::{Connection, TransactionBehavior};
 
 use super::StoreError;
@@ -36,7 +39,14 @@ pub(super) fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
         }
         tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)
             .map_err(StoreError::Migration)?;
+        #[cfg(test)]
+        checkpoint(CrashPoint::BeforeMigrationCommit);
     }
 
-    tx.commit().map_err(StoreError::Migration)
+    tx.commit().map_err(StoreError::Migration)?;
+    #[cfg(test)]
+    if !pending.is_empty() {
+        checkpoint(CrashPoint::AfterMigrationCommit);
+    }
+    Ok(())
 }

@@ -20,6 +20,8 @@ mod api_keys;
 #[cfg(test)]
 mod benchmarks;
 mod consume;
+#[cfg(test)]
+pub(super) mod crash_tests;
 mod dead_letters;
 mod migrations;
 mod namespaces;

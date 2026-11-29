@@ -1,3 +1,6 @@
+#[cfg(test)]
+use crate::broker::crash_support::{CrashPoint, checkpoint};
+
 use std::{collections::HashSet, num::NonZeroU64, time::SystemTime};
 
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
@@ -20,6 +23,8 @@ use super::{
     system_time_to_unix_ms, unix_ms_to_system_time,
 };
 
+#[cfg(test)]
+pub(super) mod crash_tests;
 #[cfg(test)]
 mod tests;
 
@@ -81,6 +86,8 @@ impl SqliteMessageStore {
 
         let (tx, now_ms) = self.begin_settlement(now, StoreError::Complete)?;
         let mut results = Vec::with_capacity(settlements.len());
+        #[cfg(test)]
+        let mut first = true;
         for settlement in settlements {
             let status = match complete_on(&tx, access, settlement, now_ms) {
                 Ok(()) => CompleteStatus::Completed,
@@ -91,8 +98,14 @@ impl SqliteMessageStore {
                 delivery_id: settlement.delivery_id,
                 status,
             });
+            #[cfg(test)]
+            if status == CompleteStatus::Completed && std::mem::take(&mut first) {
+                checkpoint(CrashPoint::AfterFirstBatchComplete);
+            }
         }
         tx.commit().map_err(StoreError::Complete)?;
+        #[cfg(test)]
+        checkpoint(CrashPoint::AfterBatchCompleteCommit);
         Ok(results)
     }
 
@@ -259,6 +272,10 @@ impl SqliteMessageStore {
             None
         };
         tx.commit().map_err(StoreError::Receive)?;
+        #[cfg(test)]
+        if !deliveries.is_empty() {
+            checkpoint(CrashPoint::AfterReceiveCommit);
+        }
         Ok(ReceiveBatchResult {
             deliveries,
             next_wakeup_at_unix_ms,

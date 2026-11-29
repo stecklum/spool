@@ -4,6 +4,8 @@ mod error;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::crash_tests::run_publish_crash;
 
 use std::{sync::Arc, time::Duration};
 

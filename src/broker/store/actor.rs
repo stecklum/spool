@@ -30,6 +30,8 @@ mod benchmarks;
 #[cfg(test)]
 mod group_commit;
 #[cfg(test)]
+pub(super) use group_commit::run_crash_group;
+#[cfg(test)]
 mod tests;
 
 const STORE_CHANNEL_CAPACITY: usize = 32;

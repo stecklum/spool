@@ -1,3 +1,6 @@
+#[cfg(test)]
+use crate::broker::crash_support::{CrashPoint, checkpoint};
+
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::broker::{
@@ -33,7 +36,11 @@ impl SqliteMessageStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(StoreError::Publish)?;
         let outcome = publish_on(&tx, namespace, &message)?;
+        #[cfg(test)]
+        checkpoint(CrashPoint::BeforePublishCommit);
         tx.commit().map_err(StoreError::Publish)?;
+        #[cfg(test)]
+        checkpoint(CrashPoint::AfterPublishCommit);
         Ok(outcome)
     }
 
@@ -64,8 +71,12 @@ impl SqliteMessageStore {
             };
             savepoint.commit().map_err(StoreError::Publish)?;
             outcomes.push(result);
+            if outcomes.len() == 1 {
+                checkpoint(CrashPoint::AfterFirstGroupSavepoint);
+            }
         }
         tx.commit().map_err(StoreError::Publish)?;
+        checkpoint(CrashPoint::AfterGroupCommit);
         Ok(outcomes)
     }
 }
@@ -86,6 +97,8 @@ fn publish_on(
 
     let targets = delivery_targets(connection, namespace, message)?;
     let inserted = insert_message_on(connection, namespace, message)?;
+    #[cfg(test)]
+    checkpoint(CrashPoint::AfterMessageInsert);
     insert_deliveries(connection, namespace, &inserted, &targets)?;
     if let Some(key) = key {
         connection
@@ -215,6 +228,8 @@ fn insert_deliveries(
     let mut statement = connection
         .prepare(INSERT_DELIVERY)
         .map_err(StoreError::Publish)?;
+    #[cfg(test)]
+    let mut first = true;
     for target in targets {
         let (kind, name, subscription) = super::delivery_target_params(target);
         statement
@@ -228,6 +243,10 @@ fn insert_deliveries(
                 inserted.expires_at_unix_ms,
             ])
             .map_err(StoreError::Publish)?;
+        #[cfg(test)]
+        if std::mem::take(&mut first) {
+            checkpoint(CrashPoint::AfterFirstDeliveryInsert);
+        }
     }
     Ok(())
 }
