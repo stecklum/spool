@@ -265,7 +265,7 @@ pub(super) fn assert_database_integrity(connection: &Connection, expected_versio
         ),
         0
     );
-    if version == 10 {
+    if version >= 10 {
         assert_eq!(
             violations(
                 "SELECT count(*) FROM deliveries d JOIN messages m ON m.id=d.message_id

@@ -122,7 +122,7 @@ fn crash_parent_publish_rolls_back_uncommitted_fanout() {
             kill_at(&path, point);
 
             let db = Connection::open(&path).unwrap();
-            assert_database_integrity(&db, 10);
+            assert_database_integrity(&db, 11);
             assert_eq!(counts(&db), (1, 1, 1));
             assert_eq!(tests::broker_data_snapshot(&db), original);
             drop(db);
@@ -142,7 +142,7 @@ fn crash_parent_publish_rolls_back_uncommitted_fanout() {
                 ),
                 ["audit", "delivery", "search"].map(|name| vec![Value::Text(name.into())])
             );
-            assert_database_integrity(&store.connection, 10);
+            assert_database_integrity(&store.connection, 11);
         }
         println!(
             "{point:?}: {REPETITIONS}/{REPETITIONS} rollbacks, integrity checks and successful fan-out retries"
@@ -185,7 +185,7 @@ fn crash_parent_preserves_group_commit_atomicity() {
             kill_at(&path, point);
 
             let db = Connection::open(&path).unwrap();
-            assert_database_integrity(&db, 10);
+            assert_database_integrity(&db, 11);
             if committed {
                 assert_eq!(counts(&db), (3, 7, 3));
                 assert_eq!(tests::snapshot_rows(&db,
@@ -218,7 +218,7 @@ fn crash_parent_preserves_group_commit_atomicity() {
                 Err(super::StoreError::DeduplicationConflict)
             ));
             assert_eq!(counts(&store.connection), (3, 7, 3));
-            assert_database_integrity(&store.connection, 10);
+            assert_database_integrity(&store.connection, 11);
         }
         println!("{point:?}: {REPETITIONS}/{REPETITIONS} atomic groups and no premature responses");
     }
@@ -244,7 +244,8 @@ fn schema(db: &Connection) -> Vec<Vec<Value>> {
 }
 
 fn assert_upgraded(db: &Connection) {
-    assert_database_integrity(db, 10);
+    assert_database_integrity(db, 11);
+    tests::assert_retention_indexes(db);
     assert_eq!(
         tests::snapshot_rows(
             db,
@@ -286,6 +287,11 @@ fn assert_upgraded(db: &Connection) {
 #[test]
 #[ignore = "isolated crash process"]
 fn crash_parent_preserves_schema_migration_atomicity() {
+    assert_migration_atomicity(9, tests::version_nine_delivery_database);
+    assert_migration_atomicity(10, tests::version_ten_delivery_database);
+}
+
+fn assert_migration_atomicity(version: i64, fixture: fn(&Path) -> Connection) {
     for (point, committed) in [
         (CrashPoint::BeforeMigrationCommit, false),
         (CrashPoint::AfterMigrationCommit, true),
@@ -293,7 +299,7 @@ fn crash_parent_preserves_schema_migration_atomicity() {
         for _ in 0..REPETITIONS {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("spool.db");
-            let connection = tests::version_nine_delivery_database(&path);
+            let connection = fixture(&path);
             assert_eq!(
                 connection
                     .query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))
@@ -320,7 +326,7 @@ fn crash_parent_preserves_schema_migration_atomicity() {
             if committed {
                 assert_upgraded(&db);
             } else {
-                assert_database_integrity(&db, 9);
+                assert_database_integrity(&db, version);
                 assert_eq!(schema(&db), original_schema);
             }
             assert_eq!(historic_data(&db), original_data);
@@ -331,7 +337,7 @@ fn crash_parent_preserves_schema_migration_atomicity() {
             assert_eq!(historic_data(&store.connection), original_data);
         }
         println!(
-            "{point:?}: {REPETITIONS}/{REPETITIONS} consistent schemas and intact historical rows"
+            "{point:?} from schema {version}: {REPETITIONS}/{REPETITIONS} consistent schemas and intact historical rows"
         );
     }
 }

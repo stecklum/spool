@@ -1,0 +1,65 @@
+services:
+  spool:
+    image: ${SPOOL_IMAGE:?Set the tested SPOOL image reference}
+    environment:
+      - SPOOL_MODE=broker
+      - SPOOL_BIND_ADDR=0.0.0.0:3000
+      - SPOOL_ALLOW_REMOTE_BIND=1
+      - SPOOL_BROKER_DB=/var/lib/spool/spool.db
+      - SPOOL_API_TOKEN_FILE=/run/secrets/spool_bootstrap
+      - SPOOL_AUTHORIZATION_CONFIG
+      - SPOOL_OAUTH2_CONFIG
+      - SPOOL_MONITORING_CONFIG
+      - SPOOL_WEBHOOK_NAMESPACE
+      - SPOOL_WEBHOOK_TARGET
+      - SPOOL_WEBHOOK_URL
+      - SPOOL_TELEMETRY
+      - OTEL_EXPORTER_OTLP_ENDPOINT
+      - RUST_LOG
+    secrets:
+      - spool_bootstrap
+    volumes:
+      - type: bind
+        source: ${SPOOL_DATA_DIR:-/srv/spool/data}
+        target: /var/lib/spool
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SPOOL_CONFIG_DIR:-/srv/spool/config}
+        target: /etc/spool
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 60s
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, --show-error, --max-time, "3", http://127.0.0.1:3000/livez]
+      interval: 10s
+      timeout: 4s
+      retries: 3
+      start_period: 15s
+    networks: [traefik]
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: "${SPOOL_TRAEFIK_NETWORK:?Set the existing shared Docker network}"
+      traefik.http.routers.spool.rule: 'Host(`${SPOOL_HOSTNAME:?Set the HTTPS hostname}`)'
+      traefik.http.routers.spool.entrypoints: "${SPOOL_TRAEFIK_ENTRYPOINT:?Set the existing HTTPS entrypoint}"
+      traefik.http.routers.spool.tls: "true"
+      traefik.http.routers.spool.tls.certresolver: "${SPOOL_TRAEFIK_CERTRESOLVER:?Set the existing certificate resolver}"
+      traefik.http.routers.spool.service: spool
+      traefik.http.services.spool.loadbalancer.server.port: "3000"
+      traefik.http.services.spool.loadbalancer.healthcheck.path: /readyz
+
+networks:
+  traefik:
+    external: true
+    name: ${SPOOL_TRAEFIK_NETWORK:?Set the existing shared Docker network}
+
+secrets:
+  spool_bootstrap:
+    file: ${SPOOL_BOOTSTRAP_SECRET:-/srv/spool/secrets/spool_bootstrap}

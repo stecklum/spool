@@ -1,5 +1,7 @@
 use std::{
     env,
+    fs::File,
+    io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
@@ -11,7 +13,10 @@ use crate::broker::{
     webhook::WebhookBinding,
 };
 
-use super::{ApiToken, ConfigError, parse_api_token, parse_bind_addr};
+use super::{ApiToken, ConfigError, parse_bind_addr, validate_bind_addr};
+
+const TOKEN_FILE_LIMIT_BYTES: usize = 1024;
+const TOKEN_SOURCES: &str = "SPOOL_API_TOKEN / SPOOL_API_TOKEN_FILE";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AppMode {
@@ -42,6 +47,7 @@ impl TryFrom<Option<&str>> for AppMode {
 
 pub(crate) struct BrokerConfig {
     pub(crate) bind_addr: SocketAddr,
+    pub(crate) allow_remote_bind: bool,
     pub(crate) database_path: PathBuf,
     pub(crate) api_token: ApiToken,
     pub(crate) webhook: Option<WebhookBinding>,
@@ -53,8 +59,10 @@ pub(crate) struct BrokerConfig {
 #[derive(Default)]
 struct RawBrokerConfig {
     bind_addr: Option<String>,
+    allow_remote_bind: Option<String>,
     database_path: Option<String>,
     api_token: Option<String>,
+    api_token_file: Option<String>,
     webhook_namespace: Option<String>,
     webhook_target: Option<String>,
     webhook_url: Option<String>,
@@ -67,8 +75,10 @@ impl BrokerConfig {
     pub(crate) fn from_env() -> Result<Self, ConfigError> {
         RawBrokerConfig {
             bind_addr: read_env("SPOOL_BIND_ADDR")?,
+            allow_remote_bind: read_env("SPOOL_ALLOW_REMOTE_BIND")?,
             database_path: read_env("SPOOL_BROKER_DB")?,
             api_token: read_env("SPOOL_API_TOKEN")?,
+            api_token_file: read_env("SPOOL_API_TOKEN_FILE")?,
             webhook_namespace: read_env("SPOOL_WEBHOOK_NAMESPACE")?,
             webhook_target: read_env("SPOOL_WEBHOOK_TARGET")?,
             webhook_url: read_env("SPOOL_WEBHOOK_URL")?,
@@ -78,6 +88,10 @@ impl BrokerConfig {
         }
         .try_into()
     }
+
+    pub(crate) fn validate_listener(&self, address: SocketAddr) -> Result<(), ConfigError> {
+        validate_bind_addr(address, self.allow_remote_bind)
+    }
 }
 
 impl TryFrom<RawBrokerConfig> for BrokerConfig {
@@ -85,6 +99,17 @@ impl TryFrom<RawBrokerConfig> for BrokerConfig {
 
     fn try_from(raw: RawBrokerConfig) -> Result<Self, Self::Error> {
         let bind_addr = parse_bind_addr(raw.bind_addr.as_deref())?;
+        let allow_remote_bind = match raw.allow_remote_bind.as_deref() {
+            None => false,
+            Some("1") => true,
+            Some(_) => {
+                return Err(ConfigError::Invalid {
+                    name: "SPOOL_ALLOW_REMOTE_BIND",
+                    reason: "expected value 1",
+                });
+            }
+        };
+        validate_bind_addr(bind_addr, allow_remote_bind)?;
         let database_path = raw.database_path.unwrap_or_else(|| "spool.db".into());
         if database_path.is_empty() {
             return Err(ConfigError::Invalid {
@@ -92,7 +117,7 @@ impl TryFrom<RawBrokerConfig> for BrokerConfig {
                 reason: "database path must not be empty",
             });
         }
-        let api_token = parse_api_token(raw.api_token.as_deref())?;
+        let api_token = bootstrap_token(raw.api_token.as_deref(), raw.api_token_file.as_deref())?;
         let webhook = match (raw.webhook_namespace, raw.webhook_target, raw.webhook_url) {
             (None, None, None) => None,
             (Some(namespace), Some(target), Some(url)) => {
@@ -152,6 +177,7 @@ impl TryFrom<RawBrokerConfig> for BrokerConfig {
 
         Ok(Self {
             bind_addr,
+            allow_remote_bind,
             database_path: PathBuf::from(database_path),
             api_token,
             webhook,
@@ -160,6 +186,50 @@ impl TryFrom<RawBrokerConfig> for BrokerConfig {
             monitoring,
         })
     }
+}
+
+fn bootstrap_token(value: Option<&str>, file: Option<&str>) -> Result<ApiToken, ConfigError> {
+    match (value, file) {
+        (Some(value), None) => value.parse(),
+        (None, Some(path)) => {
+            let contents = read_token_file(Path::new(path))?;
+            let value = contents
+                .strip_suffix("\r\n")
+                .or_else(|| contents.strip_suffix('\n'))
+                .unwrap_or(contents.as_str());
+            ApiToken::parse_named(value, "SPOOL_API_TOKEN_FILE")
+        }
+        (None, None) => Err(ConfigError::Missing {
+            name: TOKEN_SOURCES,
+        }),
+        (Some(_), Some(_)) => Err(ConfigError::Invalid {
+            name: TOKEN_SOURCES,
+            reason: "only one bootstrap token source may be set",
+        }),
+    }
+}
+
+fn read_token_file(path: &Path) -> Result<String, ConfigError> {
+    let mut contents = Vec::new();
+    File::open(path)
+        .and_then(|file| {
+            file.take((TOKEN_FILE_LIMIT_BYTES + 1) as u64)
+                .read_to_end(&mut contents)
+        })
+        .map_err(|_| ConfigError::Invalid {
+            name: "SPOOL_API_TOKEN_FILE",
+            reason: "could not read bootstrap token file",
+        })?;
+    if contents.len() > TOKEN_FILE_LIMIT_BYTES {
+        return Err(ConfigError::Invalid {
+            name: "SPOOL_API_TOKEN_FILE",
+            reason: "bootstrap token file exceeds 1024 bytes",
+        });
+    }
+    String::from_utf8(contents).map_err(|_| ConfigError::Invalid {
+        name: "SPOOL_API_TOKEN_FILE",
+        reason: "bootstrap token file must be UTF-8",
+    })
 }
 
 fn read_env(name: &'static str) -> Result<Option<String>, ConfigError> {

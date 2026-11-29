@@ -93,6 +93,7 @@ impl TryFrom<RawConfig> for Config {
 
     fn try_from(value: RawConfig) -> Result<Self, Self::Error> {
         let bind_addr = parse_bind_addr(value.bind_addr.as_deref())?;
+        validate_bind_addr(bind_addr, false)?;
 
         let journal_path = match value.journal_path {
             Some(path) => {
@@ -281,25 +282,36 @@ impl ApiToken {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         self.0.as_bytes()
     }
+
+    fn parse_named(value: &str, name: &'static str) -> Result<Self, ConfigError> {
+        if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(ConfigError::Invalid {
+                name,
+                reason: "invalid api token",
+            });
+        }
+        Ok(Self(value.into()))
+    }
 }
 
 fn parse_bind_addr(value: Option<&str>) -> Result<SocketAddr, ConfigError> {
     let Some(value) = value else {
         return Ok(SocketAddr::from(([127, 0, 0, 1], 3000)));
     };
-    let socket_addr = value
-        .parse::<SocketAddr>()
-        .map_err(|_| ConfigError::Invalid {
-            name: "SPOOL_BIND_ADDR",
-            reason: "bind address could not be parsed",
-        })?;
-    if !socket_addr.ip().is_loopback() {
+    value.parse().map_err(|_| ConfigError::Invalid {
+        name: "SPOOL_BIND_ADDR",
+        reason: "bind address could not be parsed",
+    })
+}
+
+fn validate_bind_addr(address: SocketAddr, allow_remote_bind: bool) -> Result<(), ConfigError> {
+    if !address.ip().is_loopback() && !allow_remote_bind {
         return Err(ConfigError::Invalid {
             name: "SPOOL_BIND_ADDR",
-            reason: "bind address is not a valid loopback address",
+            reason: "non-loopback addresses require broker mode and SPOOL_ALLOW_REMOTE_BIND=1",
         });
     }
-    Ok(socket_addr)
+    Ok(())
 }
 
 fn parse_api_token(value: Option<&str>) -> Result<ApiToken, ConfigError> {
@@ -314,12 +326,6 @@ impl FromStr for ApiToken {
     type Err = ConfigError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(ConfigError::Invalid {
-                name: "SPOOL_API_TOKEN",
-                reason: "invalid api token",
-            });
-        }
-        Ok(Self(value.into()))
+        Self::parse_named(value, "SPOOL_API_TOKEN")
     }
 }
