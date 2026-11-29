@@ -44,6 +44,14 @@ struct PublishCommand {
 }
 
 enum MessageStoreCommand {
+    Prune {
+        namespace: EntityName,
+        options: super::retention::PruneOptions,
+        response: oneshot::Sender<Result<super::retention::PruneResult, StoreError>>,
+    },
+    HealthCheck {
+        response: oneshot::Sender<Result<(), StoreError>>,
+    },
     #[cfg(test)]
     Insert {
         namespace: EntityName,
@@ -162,9 +170,60 @@ enum MessageStoreCommand {
     },
 }
 
+impl MessageStoreCommand {
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::Prune { .. } => "prune",
+            Self::HealthCheck { .. } => "health_check",
+            #[cfg(test)]
+            Self::Insert { .. } => "insert",
+            Self::Publish(_) => "publish",
+            Self::ReceiveBatch { .. } => "receive_batch",
+            Self::Complete { .. } => "complete",
+            Self::CompleteBatch { .. } => "complete_batch",
+            Self::Renew { .. } => "renew",
+            Self::Abandon { .. } => "abandon",
+            Self::ListDeadLetters { .. } => "list_dead_letters",
+            #[cfg(test)]
+            Self::Get { .. } => "get",
+            Self::CreateNamespace { .. } => "create_namespace",
+            Self::GetNamespace { .. } => "get_namespace",
+            Self::ListNamespaces { .. } => "list_namespaces",
+            Self::ListQueues { .. } => "list_queues",
+            Self::ListTopics { .. } => "list_topics",
+            Self::CreateEntity { .. } => "create_entity",
+            #[cfg(test)]
+            Self::EntityExists { .. } => "entity_exists",
+            Self::RequireDeliveryTarget { .. } => "require_delivery_target",
+            Self::CreateSubscription { .. } => "create_subscription",
+            Self::ListSubscriptions { .. } => "list_subscriptions",
+            Self::CreateApiKey { .. } => "create_api_key",
+            Self::ListApiKeys { .. } => "list_api_keys",
+            Self::RevokeApiKey { .. } => "revoke_api_key",
+            Self::AuthenticateApiKey { .. } => "authenticate_api_key",
+        }
+    }
+}
+
+struct QueuedCommand {
+    command: MessageStoreCommand,
+    queued_at: std::time::Instant,
+    parent_span: tracing::Span,
+}
+
+impl QueuedCommand {
+    fn new(command: MessageStoreCommand) -> Self {
+        Self {
+            command,
+            queued_at: std::time::Instant::now(),
+            parent_span: tracing::Span::current(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct MessageStoreHandle {
-    sender: mpsc::Sender<MessageStoreCommand>,
+    sender: mpsc::Sender<QueuedCommand>,
     availability: Arc<Notify>,
 }
 
@@ -561,6 +620,51 @@ impl MessageStoreHandle {
         .await
     }
 
+    pub(in crate::broker) fn observe_channel(
+        &self,
+        meter: &opentelemetry::metrics::Meter,
+    ) -> opentelemetry::metrics::ObservableGauge<u64> {
+        let sender = self.sender.downgrade();
+        meter
+            .u64_observable_gauge("spool.broker.storage.channel.used")
+            .with_description("Channel slots occupied by queued commands or reservations")
+            .with_callback(move |observer| {
+                if let Some(sender) = sender.upgrade() {
+                    observer.observe((sender.max_capacity() - sender.capacity()) as u64, &[]);
+                }
+            })
+            .build()
+    }
+
+    pub(in crate::broker) async fn prune(
+        &self,
+        namespace: EntityName,
+        options: super::retention::PruneOptions,
+    ) -> Result<super::retention::PruneResult, StoreError> {
+        self.request(|response| MessageStoreCommand::Prune {
+            namespace,
+            options,
+            response,
+        })
+        .await
+    }
+
+    pub(crate) async fn check_health(&self) -> Option<Result<(), StoreError>> {
+        let permit = match self.sender.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(_)) => return None,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Some(Err(StoreError::WorkerStopped));
+            }
+        };
+        Some(
+            Self::request_on(permit, |response| MessageStoreCommand::HealthCheck {
+                response,
+            })
+            .await,
+        )
+    }
+
     async fn request<T>(
         &self,
         command: impl FnOnce(oneshot::Sender<Result<T, StoreError>>) -> MessageStoreCommand,
@@ -574,11 +678,11 @@ impl MessageStoreHandle {
     }
 
     async fn request_on<T>(
-        permit: mpsc::Permit<'_, MessageStoreCommand>,
+        permit: mpsc::Permit<'_, QueuedCommand>,
         command: impl FnOnce(oneshot::Sender<Result<T, StoreError>>) -> MessageStoreCommand,
     ) -> Result<T, StoreError> {
         let (response, result) = oneshot::channel();
-        permit.send(command(response));
+        permit.send(QueuedCommand::new(command(response)));
         result.await.map_err(|_| StoreError::WorkerStopped)?
     }
 }
@@ -620,7 +724,7 @@ pub(crate) async fn start_message_store(
 
 async fn start_message_store_with(
     path: PathBuf,
-    run: impl FnOnce(SqliteMessageStore, mpsc::Receiver<MessageStoreCommand>, &Notify) + Send + 'static,
+    run: impl FnOnce(SqliteMessageStore, mpsc::Receiver<QueuedCommand>, &Notify) + Send + 'static,
 ) -> Result<(MessageStoreHandle, MessageStoreWorker), StoreError> {
     let (sender, receiver) = mpsc::channel(STORE_CHANNEL_CAPACITY);
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -668,12 +772,39 @@ async fn start_message_store_with(
 
 fn run_commands(
     mut store: SqliteMessageStore,
-    mut receiver: mpsc::Receiver<MessageStoreCommand>,
+    mut receiver: mpsc::Receiver<QueuedCommand>,
     availability: &Notify,
 ) {
     while let Some(command) = receiver.blocking_recv() {
-        run_command(&mut store, availability, command);
+        run_queued(&mut store, availability, command);
     }
+}
+
+fn run_queued(store: &mut SqliteMessageStore, availability: &Notify, queued: QueuedCommand) {
+    let started = std::time::Instant::now();
+    let operation = queued.command.operation();
+    let attributes = [opentelemetry::KeyValue::new("operation", operation)];
+    store.metrics.queue_wait.record(
+        started.duration_since(queued.queued_at).as_secs_f64(),
+        &attributes,
+    );
+    let dispatch = queued
+        .parent_span
+        .with_subscriber(|(_, dispatch)| dispatch.clone());
+    let run = || {
+        let span = tracing::info_span!(parent: &queued.parent_span, "spool.broker.storage.command", operation);
+        let _guard = span.enter();
+        run_command(store, availability, queued.command);
+    };
+    if let Some(dispatch) = dispatch {
+        tracing::dispatcher::with_default(&dispatch, run);
+    } else {
+        run();
+    }
+    store
+        .metrics
+        .command_duration
+        .record(started.elapsed().as_secs_f64(), &attributes);
 }
 
 fn run_command(
@@ -682,6 +813,25 @@ fn run_command(
     command: MessageStoreCommand,
 ) {
     match command {
+        MessageStoreCommand::Prune {
+            namespace,
+            options,
+            response,
+        } => {
+            let _ = response.send(store.prune(&namespace, options));
+        }
+        MessageStoreCommand::HealthCheck { response } => {
+            let result = store
+                .connection
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM messages LIMIT 1)",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map(|_| ())
+                .map_err(StoreError::Read);
+            let _ = response.send(result);
+        }
         #[cfg(test)]
         MessageStoreCommand::Insert {
             namespace,

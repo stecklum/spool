@@ -20,6 +20,41 @@ const DEAD_LETTER_EXHAUSTED: &str = include_str!("scripts/dead_letter_exhausted.
 // Keep the SQL predicate and its partial index aligned with the retry policy.
 const _: () = assert!(MAX_ATTEMPTS == 5);
 
+#[derive(Default)]
+pub(super) struct RecoveryDelta {
+    pub(super) ttl_expired: usize,
+    pub(super) max_attempts: usize,
+    pub(super) retries_scheduled: usize,
+}
+
+impl RecoveryDelta {
+    fn record(&mut self, decision: FailureDecision) {
+        match decision {
+            FailureDecision::RetryAt { .. } => self.retries_scheduled += 1,
+            FailureDecision::DeadLetter { .. } => self.max_attempts += 1,
+        }
+    }
+
+    pub(super) fn emit(&self, metrics: &crate::broker::metrics::BrokerMetrics) {
+        if self.retries_scheduled != 0 {
+            metrics
+                .retries_scheduled
+                .add(self.retries_scheduled as u64, &[]);
+        }
+        for (reason, count) in [
+            ("ttl_expired", self.ttl_expired),
+            ("max_attempts", self.max_attempts),
+        ] {
+            if count != 0 {
+                metrics.dead_lettered.add(
+                    count as u64,
+                    &[opentelemetry::KeyValue::new("reason", reason)],
+                );
+            }
+        }
+    }
+}
+
 struct FailureCandidate {
     id: i64,
     attempt_count: i64,
@@ -44,7 +79,7 @@ pub(super) fn abandon_on(
     id: i64,
     token: LeaseToken,
     now_ms: i64,
-) -> Result<(), StoreError> {
+) -> Result<RecoveryDelta, StoreError> {
     let candidate = tx
         .query_row(
             SELECT_ABANDON_CANDIDATE,
@@ -55,14 +90,17 @@ pub(super) fn abandon_on(
         .map_err(StoreError::Abandon)?
         .ok_or(StoreError::LeaseLost)?;
 
-    transition_failed_on(
+    let decision = transition_failed_on(
         tx,
         namespace,
         &candidate,
         now_ms,
         now_ms,
         StoreError::Abandon,
-    )
+    )?;
+    let mut delta = RecoveryDelta::default();
+    delta.record(decision);
+    Ok(delta)
 }
 
 pub(super) fn recover_expired_on(
@@ -70,7 +108,7 @@ pub(super) fn recover_expired_on(
     namespace: &EntityName,
     target: &DeliveryTarget,
     now_ms: i64,
-) -> Result<(), StoreError> {
+) -> Result<RecoveryDelta, StoreError> {
     let (sql, bindings) = match target {
         DeliveryTarget::Queue(queue) => (
             SELECT_EXPIRED_QUEUE,
@@ -96,17 +134,18 @@ pub(super) fn recover_expired_on(
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
             .map_err(StoreError::Receive)?
     };
+    let mut delta = RecoveryDelta::default();
     for candidate in candidates {
-        transition_failed_on(
+        delta.record(transition_failed_on(
             tx,
             namespace,
             &candidate,
             candidate.lease_expires_at_unix_ms,
             now_ms,
             StoreError::Receive,
-        )?;
+        )?);
     }
-    Ok(())
+    Ok(delta)
 }
 
 pub(super) fn expire_deliveries_on(
@@ -114,14 +153,13 @@ pub(super) fn expire_deliveries_on(
     namespace: &EntityName,
     target: &DeliveryTarget,
     now_ms: i64,
-) -> Result<(), StoreError> {
+) -> Result<usize, StoreError> {
     let (kind, name, subscription) = delivery_target_params(target);
     tx.execute(
         EXPIRE_DELIVERIES,
         params![namespace.as_str(), kind, name, subscription, now_ms],
     )
-    .map_err(StoreError::Receive)?;
-    Ok(())
+    .map_err(StoreError::Receive)
 }
 
 pub(super) fn dead_letter_exhausted_on(
@@ -129,14 +167,13 @@ pub(super) fn dead_letter_exhausted_on(
     namespace: &EntityName,
     target: &DeliveryTarget,
     now_ms: i64,
-) -> Result<(), StoreError> {
+) -> Result<usize, StoreError> {
     let (kind, name, subscription) = delivery_target_params(target);
     tx.execute(
         DEAD_LETTER_EXHAUSTED,
         params![namespace.as_str(), kind, name, subscription, now_ms],
     )
-    .map_err(StoreError::Receive)?;
-    Ok(())
+    .map_err(StoreError::Receive)
 }
 
 fn transition_failed_on(
@@ -146,7 +183,7 @@ fn transition_failed_on(
     failed_at_ms: i64,
     now_ms: i64,
     sql_error: fn(rusqlite::Error) -> StoreError,
-) -> Result<(), StoreError> {
+) -> Result<FailureDecision, StoreError> {
     delivery_id_from_sql(candidate.id)?;
     let attempt_count = u64::try_from(candidate.attempt_count)
         .ok()
@@ -189,5 +226,5 @@ fn transition_failed_on(
             None,
         ));
     }
-    Ok(())
+    Ok(decision)
 }

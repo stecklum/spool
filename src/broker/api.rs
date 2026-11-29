@@ -36,7 +36,10 @@ use crate::config::ApiToken;
 use self::{authentication::authenticate, dto::*, error::ApiError};
 use super::{
     delivery::LeaseSettlement,
+    health::Health,
     message::{EntityName, NewMessage, PublishTarget},
+    metrics::{self, BrokerMetrics},
+    operations::Statistics,
     resource::{EntityKey, SubscriptionDefinition, SubscriptionKey},
     security::{
         ApiKeyId, Principal,
@@ -63,6 +66,8 @@ struct BrokerApiState {
     limits: Arc<RateLimits>,
     body_timeout: BodyTimeout,
     shutdown: CancellationToken,
+    health: Health,
+    statistics: Statistics,
 }
 
 impl BrokerApiState {
@@ -81,6 +86,8 @@ impl BrokerApiState {
             consumer_slots: Arc::new(Semaphore::new(CONSUMER_SLOTS)),
             authentication_slots: Arc::new(Semaphore::new(AUTHENTICATION_SLOTS)),
             shutdown,
+            health: Health::default(),
+            statistics: Statistics::default(),
         }
     }
 
@@ -109,12 +116,13 @@ pub(super) fn router(
     shutdown: CancellationToken,
     oauth2: Option<Arc<OAuth2Verifier>>,
     authorization: AuthorizationPolicy,
+    health: Health,
+    statistics: Statistics,
 ) -> Router {
-    router_with_state(
-        BrokerApiState::new(store, shutdown, authorization),
-        token,
-        oauth2,
-    )
+    let mut state = BrokerApiState::new(store, shutdown, authorization);
+    state.health = health;
+    state.statistics = statistics;
+    router_with_state(state, token, oauth2)
 }
 
 fn router_with_state(
@@ -133,6 +141,8 @@ fn router_with_state(
         oauth2,
     };
     let administrative = Router::new()
+        .route("/operations/statistics", get(statistics))
+        .route("/namespaces/{namespace}/maintenance/prune", post(prune))
         .route("/namespaces", post(create_namespace).get(list_namespaces))
         .route("/namespaces/{namespace}", get(get_namespace))
         .route(
@@ -183,23 +193,59 @@ fn router_with_state(
 
     Router::new()
         .route("/livez", get(|| async { "ok" }))
+        .route("/readyz", get(readiness))
         .nest("/v1", protected)
+        .layer(middleware::from_fn_with_state(
+            BrokerMetrics::new(&metrics::meter()),
+            observe_http,
+        ))
         .with_state(state)
 }
 
-async fn protect_request(
-    State(policy): State<RequestPolicy>,
+async fn prune(
+    State(state): State<BrokerApiState>,
+    ApiPath(namespace): ApiPath<String>,
+    ApiJson(request): ApiJson<PruneRequest>,
+) -> Result<Json<super::store::retention::PruneResult>, ApiError> {
+    let dry_run = request.dry_run;
+    let result = state
+        .store
+        .prune(parse_namespace(&namespace)?, request.try_into()?)
+        .await?;
+    if !dry_run {
+        tracing::info!("broker retention batch committed");
+    }
+    Ok(Json(result))
+}
+
+async fn statistics(State(state): State<BrokerApiState>) -> Json<serde_json::Value> {
+    Json(state.statistics.response())
+}
+
+async fn readiness(State(state): State<BrokerApiState>) -> impl IntoResponse {
+    let status = if state.health.ready(&state.shutdown) {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, [(CACHE_CONTROL, "no-store")])
+}
+
+async fn observe_http(
+    State(metrics): State<BrokerMetrics>,
     request: Request,
     next: Next,
 ) -> Response {
     let route = request
         .extensions()
         .get::<MatchedPath>()
-        .map_or("/v1", MatchedPath::as_str);
+        .map_or("unmatched", MatchedPath::as_str)
+        .to_owned();
     let span = tracing::info_span!(
         "spool.broker.http_request",
         otel.kind = "server",
-        http.route = route,
+        http.route = route.as_str(),
+        http.response.status_code = tracing::field::Empty,
         namespace = tracing::field::Empty,
         auth_method = tracing::field::Empty,
         application = tracing::field::Empty,
@@ -211,16 +257,29 @@ async fn protect_request(
     let _ = span.set_parent(context);
 
     async move {
-        let mut response = process_request(&policy, request, next)
-            .await
-            .into_response();
-        response
-            .headers_mut()
-            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        let started = std::time::Instant::now();
+        let response = next.run(request).await;
+        let status = response.status().as_u16();
+        tracing::Span::current().record("http.response.status_code", status);
+        metrics.http(route, status, started.elapsed());
         response
     }
     .instrument(span)
     .await
+}
+
+async fn protect_request(
+    State(policy): State<RequestPolicy>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut response = process_request(&policy, request, next)
+        .await
+        .into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 fn require_bootstrap(principal: &Principal) -> Result<(), ApiError> {

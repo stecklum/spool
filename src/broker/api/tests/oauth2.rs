@@ -297,6 +297,7 @@ async fn broker_runtime_initializes_oauth2_and_preserves_fail_closed_behavior() 
             let broker = tokio::spawn(run_broker_on(
                 listener,
                 BrokerConfig {
+                    monitoring: None,
                     bind_addr,
                     database_path: path,
                     api_token: test_token(),

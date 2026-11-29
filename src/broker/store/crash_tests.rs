@@ -301,7 +301,12 @@ fn crash_parent_preserves_schema_migration_atomicity() {
                 "wal"
             );
             let original_schema = schema(&connection);
-            let mut store = SqliteMessageStore { connection };
+            let mut store = SqliteMessageStore {
+                connection,
+                metrics: crate::broker::metrics::BrokerMetrics::new(
+                    &crate::broker::metrics::meter(),
+                ),
+            };
             store
                 .create_api_key(&namespace(), "worker".parse().unwrap())
                 .unwrap();

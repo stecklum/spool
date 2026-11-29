@@ -28,6 +28,8 @@ mod namespaces;
 mod publish;
 mod recovery;
 mod resources;
+pub(super) mod retention;
+pub(super) mod statistics;
 #[cfg(test)]
 mod tests;
 
@@ -76,6 +78,9 @@ pub(crate) enum StoreError {
     Receive(Error),
     InvalidReceiveLimit,
     InvalidCompleteBatch,
+    StatisticsInterrupted,
+    InvalidPrune,
+    Prune(Error),
     Forbidden,
     ReadLeaseScope(Error),
     InvalidReceiveWait,
@@ -159,6 +164,9 @@ impl Display for StoreError {
                 write!(f, "failed to read delivery lease scope: {error}")
             }
             Self::InvalidReceiveLimit => f.write_str("receive batch limit must be in 1..=100"),
+            Self::Prune(error) => write!(f, "retention failed: {error}"),
+            Self::InvalidPrune => f.write_str("invalid retention cutoff, cursor, or scan limit"),
+            Self::StatisticsInterrupted => f.write_str("storage statistics sampling interrupted"),
             Self::InvalidCompleteBatch => f.write_str(
                 "complete batch must contain 1..=100 unique delivery IDs in one namespace",
             ),
@@ -204,7 +212,7 @@ impl std::error::Error for StoreError {
             Self::InsertApiKey(error) | Self::ReadApiKey(error) | Self::RevokeApiKey(error) => {
                 Some(error)
             }
-            Self::ReadLeaseScope(error) => Some(error),
+            Self::ReadLeaseScope(error) | Self::Prune(error) => Some(error),
             #[cfg(test)]
             Self::PublishGroup(error) => Some(error.as_ref()),
             Self::Publish(error) | Self::Receive(error) | Self::Complete(error) => Some(error),
@@ -234,6 +242,8 @@ impl std::error::Error for StoreError {
             | Self::InvalidDeadLetterLimit
             | Self::Forbidden
             | Self::InvalidReceiveLimit
+            | Self::InvalidPrune
+            | Self::StatisticsInterrupted
             | Self::InvalidCompleteBatch
             | Self::InvalidReceiveWait
             | Self::LeaseLost
@@ -376,6 +386,7 @@ fn delivery_target_params(target: &DeliveryTarget) -> (&'static str, &str, Optio
 
 pub(crate) struct SqliteMessageStore {
     connection: Connection,
+    metrics: super::metrics::BrokerMetrics,
 }
 
 pub(super) struct ReceiveBatchResult {
@@ -433,7 +444,16 @@ impl SqliteMessageStore {
 
         migrations::migrate(&mut connection)?;
 
-        Ok(Self { connection })
+        let metrics = super::metrics::BrokerMetrics::new(&super::metrics::meter());
+        for reason in ["ttl_expired", "max_attempts"] {
+            metrics
+                .dead_lettered
+                .add(0, &[opentelemetry::KeyValue::new("reason", reason)]);
+        }
+        Ok(Self {
+            connection,
+            metrics,
+        })
     }
 
     #[cfg(test)]

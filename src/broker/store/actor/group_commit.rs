@@ -21,25 +21,29 @@ pub(super) async fn start_grouped_message_store(
 
 fn run_grouped_commands(
     mut store: SqliteMessageStore,
-    mut receiver: mpsc::Receiver<MessageStoreCommand>,
+    mut receiver: mpsc::Receiver<QueuedCommand>,
     availability: &Notify,
     histogram: &GroupHistogram,
 ) {
     let mut pending = None;
     while let Some(command) = pending.take().or_else(|| receiver.blocking_recv()) {
-        let MessageStoreCommand::Publish(first) = command else {
-            run_command(&mut store, availability, command);
+        let MessageStoreCommand::Publish(first) = command.command else {
+            run_queued(&mut store, availability, command);
             continue;
         };
 
+        let mut enqueue_times = vec![command.queued_at];
         let mut payload = first.message.payload().len();
         let mut group = Vec::with_capacity(MAX_GROUP_SIZE);
         group.push(first);
         while group.len() < MAX_GROUP_SIZE {
             match receiver.try_recv() {
-                Ok(MessageStoreCommand::Publish(publish))
-                    if payload + publish.message.payload().len() <= MAX_GROUP_PAYLOAD =>
-                {
+                Ok(QueuedCommand {
+                    command: MessageStoreCommand::Publish(publish),
+                    queued_at,
+                    ..
+                }) if payload + publish.message.payload().len() <= MAX_GROUP_PAYLOAD => {
+                    enqueue_times.push(queued_at);
                     payload += publish.message.payload().len();
                     group.push(publish);
                 }
@@ -51,7 +55,17 @@ fn run_grouped_commands(
             }
         }
         histogram.lock().unwrap()[group.len()] += 1;
+        let started = std::time::Instant::now();
         publish_group(&mut store, availability, group);
+        let elapsed = started.elapsed().as_secs_f64();
+        let attributes = [opentelemetry::KeyValue::new("operation", "publish_group")];
+        for queued_at in enqueue_times {
+            store
+                .metrics
+                .queue_wait
+                .record(started.duration_since(queued_at).as_secs_f64(), &attributes);
+            store.metrics.command_duration.record(elapsed, &attributes);
+        }
     }
 }
 
@@ -105,11 +119,13 @@ async fn actor_group_commit_preserves_command_order() {
         let (response, result) = oneshot::channel();
         assert!(
             sender
-                .try_send(MessageStoreCommand::Publish(PublishCommand {
-                    namespace: namespace.clone(),
-                    message: Box::new(bench::message(target.clone(), size)),
-                    response,
-                }))
+                .try_send(QueuedCommand::new(MessageStoreCommand::Publish(
+                    PublishCommand {
+                        namespace: namespace.clone(),
+                        message: Box::new(bench::message(target.clone(), size)),
+                        response,
+                    }
+                )))
                 .is_ok()
         );
         result
@@ -119,13 +135,13 @@ async fn actor_group_commit_preserves_command_order() {
     let (response, received) = oneshot::channel();
     assert!(
         sender
-            .try_send(MessageStoreCommand::ReceiveBatch {
+            .try_send(QueuedCommand::new(MessageStoreCommand::ReceiveBatch {
                 access: ConsumerAccess::Trusted,
                 namespace: namespace.clone(),
                 target: DeliveryTarget::Queue("jobs".parse().unwrap()),
                 limit: 100,
                 response,
-            })
+            }))
             .is_ok()
     );
     for _ in 0..17 {
@@ -134,10 +150,10 @@ async fn actor_group_commit_preserves_command_order() {
     let (response, barrier) = oneshot::channel();
     assert!(
         sender
-            .try_send(MessageStoreCommand::EntityExists {
+            .try_send(QueuedCommand::new(MessageStoreCommand::EntityExists {
                 key: EntityKey::new(namespace.clone(), target.clone()),
                 response,
-            })
+            }))
             .is_ok()
     );
     for _ in 0..5 {
@@ -256,11 +272,13 @@ pub(in crate::broker::store) fn run_crash_group(
             let (response, result) = oneshot::channel();
             assert!(
                 sender
-                    .try_send(MessageStoreCommand::Publish(PublishCommand {
-                        namespace: namespace.clone(),
-                        message: Box::new(message),
-                        response,
-                    }))
+                    .try_send(QueuedCommand::new(MessageStoreCommand::Publish(
+                        PublishCommand {
+                            namespace: namespace.clone(),
+                            message: Box::new(message),
+                            response,
+                        }
+                    )))
                     .is_ok()
             );
             result

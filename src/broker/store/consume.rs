@@ -44,7 +44,9 @@ impl SqliteMessageStore {
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
     ) -> Result<(), StoreError> {
-        self.complete_with_clock(access, settlement, SystemTime::now)
+        let result = self.complete_with_clock(access, settlement, SystemTime::now);
+        self.record_settlement(&result, &self.metrics.completed);
+        result
     }
 
     pub(super) fn complete_with_clock(
@@ -106,6 +108,18 @@ impl SqliteMessageStore {
         tx.commit().map_err(StoreError::Complete)?;
         #[cfg(test)]
         checkpoint(CrashPoint::AfterBatchCompleteCommit);
+        let completed = results
+            .iter()
+            .filter(|result| result.status == CompleteStatus::Completed)
+            .count();
+        if completed != 0 {
+            self.metrics.completed.add(completed as u64, &[]);
+        }
+        if completed < results.len() {
+            self.metrics
+                .lease_lost
+                .add((results.len() - completed) as u64, &[]);
+        }
         Ok(results)
     }
 
@@ -114,7 +128,9 @@ impl SqliteMessageStore {
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
     ) -> Result<Lease, StoreError> {
-        self.renew_with_clock(access, settlement, SystemTime::now)
+        let result = self.renew_with_clock(access, settlement, SystemTime::now);
+        self.record_settlement(&result, &self.metrics.renewed);
+        result
     }
 
     fn renew_with_clock(
@@ -156,7 +172,9 @@ impl SqliteMessageStore {
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
     ) -> Result<(), StoreError> {
-        self.abandon_with_clock(access, settlement, SystemTime::now)
+        let result = self.abandon_with_clock(access, settlement, SystemTime::now);
+        self.record_settlement(&result, &self.metrics.abandoned);
+        result
     }
 
     fn abandon_with_clock(
@@ -167,8 +185,22 @@ impl SqliteMessageStore {
     ) -> Result<(), StoreError> {
         let (tx, now_ms) = self.begin_settlement(now, StoreError::Abandon)?;
         let id = authorized_settlement_id(&tx, settlement, now_ms, access, StoreError::Abandon)?;
-        abandon_on(&tx, &settlement.namespace, id, settlement.token, now_ms)?;
-        tx.commit().map_err(StoreError::Abandon)
+        let delta = abandon_on(&tx, &settlement.namespace, id, settlement.token, now_ms)?;
+        tx.commit().map_err(StoreError::Abandon)?;
+        delta.emit(&self.metrics);
+        Ok(())
+    }
+
+    fn record_settlement<T>(
+        &self,
+        result: &Result<T, StoreError>,
+        success: &opentelemetry::metrics::Counter<u64>,
+    ) {
+        match result {
+            Ok(_) => success.add(1, &[]),
+            Err(StoreError::LeaseLost) => self.metrics.lease_lost.add(1, &[]),
+            Err(_) => {}
+        }
     }
 
     fn begin_settlement(
@@ -250,9 +282,10 @@ impl SqliteMessageStore {
             .map_err(StoreError::Receive)?;
         let now_ms = system_time_to_unix_ms(now())?;
         require_delivery_target(&tx, namespace, target)?;
-        expire_deliveries_on(&tx, namespace, target, now_ms)?;
-        recover_expired_on(&tx, namespace, target, now_ms)?;
-        dead_letter_exhausted_on(&tx, namespace, target, now_ms)?;
+        let ttl_expired = expire_deliveries_on(&tx, namespace, target, now_ms)?;
+        let mut delta = recover_expired_on(&tx, namespace, target, now_ms)?;
+        delta.ttl_expired = ttl_expired;
+        delta.max_attempts += dead_letter_exhausted_on(&tx, namespace, target, now_ms)?;
         let deliveries = available_candidates(&tx, namespace, target, now_ms, limit as i64)?
             .into_iter()
             .map(|candidate| {
@@ -275,6 +308,10 @@ impl SqliteMessageStore {
         #[cfg(test)]
         if !deliveries.is_empty() {
             checkpoint(CrashPoint::AfterReceiveCommit);
+        }
+        delta.emit(&self.metrics);
+        if !deliveries.is_empty() {
+            self.metrics.received.add(deliveries.len() as u64, &[]);
         }
         Ok(ReceiveBatchResult {
             deliveries,

@@ -215,6 +215,7 @@ impl JwksProvider {
             .ok_or(OAuth2Error::InvalidToken)
     }
 
+    #[tracing::instrument(name = "spool.broker.jwks.refresh", skip_all)]
     async fn refresh<'a>(&self, cache: &'a mut Cache) -> Result<&'a Snapshot, OAuth2Error> {
         // Record the attempt before awaiting the network so cancellation keeps the cooldown.
         cache.last_refresh_attempt = Some(Instant::now());

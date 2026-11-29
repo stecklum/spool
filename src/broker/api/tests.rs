@@ -16,6 +16,7 @@ mod authorization;
 mod benchmarks;
 pub(super) mod crash_tests;
 mod oauth2;
+mod operations;
 
 fn valid_publish() -> Value {
     json!({"target":{"kind":"queue","name":"jobs"}, "subject":"jobs.requested",

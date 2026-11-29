@@ -155,6 +155,7 @@ pub(crate) struct WebhookAdapter {
     store: MessageStoreHandle,
     binding: WebhookBinding,
     transport: WebhookTransport,
+    metrics: super::metrics::BrokerMetrics,
     settings: WebhookSettings,
     #[cfg(test)]
     settlement_errors: Option<tokio::sync::mpsc::UnboundedSender<()>>,
@@ -171,6 +172,7 @@ impl WebhookAdapter {
             store,
             binding,
             transport,
+            metrics: super::metrics::BrokerMetrics::new(&super::metrics::meter()),
             settings,
             #[cfg(test)]
             settlement_errors: None,
@@ -211,7 +213,7 @@ impl WebhookAdapter {
 
     async fn process_delivery(&self, delivery: LeasedDelivery) -> Result<(), StoreError> {
         let span = tracing::info_span!(
-            "spool.webhook.process",
+            "spool.broker.webhook.attempt",
             namespace = delivery.namespace().as_str(),
             message_id = delivery.message().id().as_u64(),
             delivery_id = delivery.id().as_u64(),
@@ -232,16 +234,25 @@ impl WebhookAdapter {
                 return Ok(());
             };
 
-            let success = match self.transport.deliver(&delivery, budget).await {
+            let started = std::time::Instant::now();
+            let (success, outcome) = match self.transport.deliver(&delivery, budget).await {
                 Ok(status) => {
                     span.record("http_status", status.as_u16());
-                    status.is_success()
+                    (
+                        status.is_success(),
+                        if status.is_success() {
+                            "delivered"
+                        } else {
+                            "http_error"
+                        },
+                    )
                 }
                 Err(error) => {
                     tracing::debug!(%error, "webhook attempt failed");
-                    false
+                    (false, "transport_error")
                 }
             };
+            self.metrics.webhook(outcome, started.elapsed());
             let settlement =
                 LeaseSettlement::new(delivery.namespace().clone(), delivery.id(), lease.token());
             let result = if success {

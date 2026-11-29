@@ -6,6 +6,7 @@ use std::{
 
 use crate::broker::{
     delivery::DeliveryTarget,
+    operations::monitoring,
     security::{authorization::AuthorizationPolicy, oauth2::OAuth2Config},
     webhook::WebhookBinding,
 };
@@ -46,6 +47,7 @@ pub(crate) struct BrokerConfig {
     pub(crate) webhook: Option<WebhookBinding>,
     pub(crate) oauth2: Option<OAuth2Config>,
     pub(crate) authorization: Option<AuthorizationPolicy>,
+    pub(crate) monitoring: Option<Vec<monitoring::Target>>,
 }
 
 #[derive(Default)]
@@ -58,6 +60,7 @@ struct RawBrokerConfig {
     webhook_url: Option<String>,
     oauth2_path: Option<String>,
     authorization_path: Option<String>,
+    monitoring_path: Option<String>,
 }
 
 impl BrokerConfig {
@@ -71,6 +74,7 @@ impl BrokerConfig {
             webhook_url: read_env("SPOOL_WEBHOOK_URL")?,
             oauth2_path: read_env("SPOOL_OAUTH2_CONFIG")?,
             authorization_path: read_env("SPOOL_AUTHORIZATION_CONFIG")?,
+            monitoring_path: read_env("SPOOL_MONITORING_CONFIG")?,
         }
         .try_into()
     }
@@ -135,6 +139,17 @@ impl TryFrom<RawBrokerConfig> for BrokerConfig {
             })
             .transpose()?;
 
+        let monitoring = raw
+            .monitoring_path
+            .as_deref()
+            .map(|path| {
+                monitoring::load(Path::new(path)).map_err(|reason| ConfigError::Invalid {
+                    name: "SPOOL_MONITORING_CONFIG",
+                    reason,
+                })
+            })
+            .transpose()?;
+
         Ok(Self {
             bind_addr,
             database_path: PathBuf::from(database_path),
@@ -142,6 +157,7 @@ impl TryFrom<RawBrokerConfig> for BrokerConfig {
             webhook,
             oauth2,
             authorization,
+            monitoring,
         })
     }
 }

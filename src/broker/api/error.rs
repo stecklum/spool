@@ -272,6 +272,7 @@ impl From<StoreError> for ApiError {
             StoreError::Forbidden => Self::Forbidden,
             StoreError::LeaseLost => Self::LeaseLost,
             StoreError::InvalidReceiveLimit
+            | StoreError::InvalidPrune
             | StoreError::InvalidCompleteBatch
             | StoreError::InvalidReceiveWait
             | StoreError::InvalidDeadLetterLimit
@@ -290,6 +291,7 @@ impl From<StoreError> for ApiError {
                     StoreError::ReadLeaseScope(_) => "read_lease_scope",
                     StoreError::Complete(_) => "complete",
                     StoreError::Renew(_) => "renew",
+                    StoreError::Prune(_) => "retention",
                     StoreError::Abandon(_) => "abandon",
                     StoreError::ReadDeadLetters(_) => "read_dead_letters",
                     StoreError::ReadApiKey(_) => "read_api_key",

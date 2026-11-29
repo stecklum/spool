@@ -20,6 +20,7 @@ ARCHIVE="$ARCHIVE_DIR/$ARCHIVE"
 INCLUDE=(
     "benchmarks"
     "docs"
+    "ops"
     "src"
     "sdk"
     "tests"

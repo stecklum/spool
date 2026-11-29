@@ -1,42 +1,38 @@
+use std::time::Duration;
+
 use spool::init_telemetry;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let telemetry = init_telemetry("spool".to_owned())
         .map_err(|error| -> Box<dyn std::error::Error> { error })?;
-    let trace_provider = telemetry.trace_provider;
-    let meter_provider = telemetry.meter_provider;
-    let logger_provider = telemetry.logger_provider;
-
     let result = spool::run().await;
 
-    let shutdown_results = tokio::task::spawn_blocking(move || {
-        let trace = trace_provider.shutdown();
-        let metrics = meter_provider.shutdown();
-        let logs = logger_provider.shutdown();
-
-        (trace, metrics, logs)
+    let shutdown = tokio::task::spawn_blocking(move || {
+        let budget = Duration::from_secs(3);
+        for (signal, result) in [
+            (
+                "traces",
+                telemetry.trace_provider.shutdown_with_timeout(budget),
+            ),
+            (
+                "metrics",
+                telemetry.meter_provider.shutdown_with_timeout(budget),
+            ),
+            (
+                "logs",
+                telemetry.logger_provider.shutdown_with_timeout(budget),
+            ),
+        ] {
+            if result.is_err() {
+                eprintln!("OpenTelemetry {signal} shutdown did not flush successfully");
+            }
+        }
     })
-    .await?;
-
-    let (trace, metrics, logs) = shutdown_results;
-
-    if let Err(error) = &trace {
-        eprintln!("Trace shutdown failed: {error}");
+    .await;
+    if shutdown.is_err() {
+        eprintln!("OpenTelemetry shutdown task failed");
     }
-
-    if let Err(error) = &metrics {
-        eprintln!("Metrics shutdown failed: {error}");
-    }
-
-    if let Err(error) = &logs {
-        eprintln!("Logs shutdown failed: {error}");
-    }
-
     result?;
-    trace?;
-    metrics?;
-    logs?;
-
     Ok(())
 }

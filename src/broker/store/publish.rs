@@ -41,6 +41,7 @@ impl SqliteMessageStore {
         tx.commit().map_err(StoreError::Publish)?;
         #[cfg(test)]
         checkpoint(CrashPoint::AfterPublishCommit);
+        self.record_publish(&outcome);
         Ok(outcome)
     }
 
@@ -77,7 +78,22 @@ impl SqliteMessageStore {
         }
         tx.commit().map_err(StoreError::Publish)?;
         checkpoint(CrashPoint::AfterGroupCommit);
+        for outcome in outcomes.iter().flatten() {
+            self.record_publish(outcome);
+        }
         Ok(outcomes)
+    }
+
+    fn record_publish(&self, outcome: &PublishOutcome) {
+        match outcome {
+            PublishOutcome::Created(receipt) => {
+                self.metrics.messages_created.add(1, &[]);
+                self.metrics
+                    .deliveries_created
+                    .add(receipt.delivery_count() as u64, &[]);
+            }
+            PublishOutcome::Existing(_) => self.metrics.messages_deduplicated.add(1, &[]),
+        }
     }
 }
 

@@ -6,14 +6,13 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{ApiToken, BrokerConfig};
+use crate::config::BrokerConfig;
 
 use super::{
     api,
-    security::{
-        authorization::AuthorizationPolicy,
-        oauth2::{OAuth2Config, OAuth2Verifier},
-    },
+    health::Health,
+    operations::Statistics,
+    security::oauth2::OAuth2Verifier,
     store::{
         StoreError,
         actor::{MessageStoreHandle, start_message_store},
@@ -50,17 +49,8 @@ pub(crate) async fn run_broker_on(
     if !bind_addr.ip().is_loopback() {
         return Err(io::Error::other("broker listener must use a loopback address").into());
     }
-    let (store, worker) = start_message_store(config.database_path).await?;
-    let result = serve_broker(
-        listener,
-        &store,
-        config.api_token,
-        config.webhook,
-        config.oauth2,
-        config.authorization,
-        shutdown,
-    )
-    .await;
+    let (store, worker) = start_message_store(config.database_path.clone()).await?;
+    let result = serve_broker(listener, &store, config, shutdown).await;
 
     drop(store);
     let joined = worker.join().await.map_err(ComponentError::from);
@@ -70,17 +60,30 @@ pub(crate) async fn run_broker_on(
 async fn serve_broker(
     listener: TcpListener,
     store: &MessageStoreHandle,
-    token: ApiToken,
-    webhook: Option<WebhookBinding>,
-    oauth2: Option<OAuth2Config>,
-    authorization: Option<AuthorizationPolicy>,
+    config: BrokerConfig,
     shutdown: CancellationToken,
 ) -> Result<(), ComponentError> {
+    let BrokerConfig {
+        database_path,
+        api_token,
+        webhook,
+        oauth2,
+        authorization,
+        monitoring,
+        ..
+    } = config;
+    if let Some(targets) = &monitoring {
+        for target in targets {
+            store
+                .require_delivery_target(target.namespace.clone(), target.target.clone())
+                .await?;
+        }
+    }
     {
         let namespaces = authorization
             .iter()
-            .flat_map(AuthorizationPolicy::namespaces)
-            .chain(oauth2.iter().flat_map(OAuth2Config::namespaces));
+            .flat_map(|policy| policy.namespaces())
+            .chain(oauth2.iter().flat_map(|config| config.namespaces()));
         let mut checked = HashSet::new();
         for namespace in namespaces {
             if checked.insert(namespace) {
@@ -96,16 +99,46 @@ async fn serve_broker(
         Some(binding) => Some(prepare_webhook(store, binding).await?),
         None => None,
     };
+    let health = Health::default();
+    let meter = super::metrics::meter();
+    let _channel_gauge = store.observe_channel(&meter);
+    let _ready_gauge = health.observe(&meter, shutdown.clone());
+    let statistics = if monitoring.is_some() {
+        Statistics::enabled()
+    } else {
+        Statistics::default()
+    };
+    let _statistics_gauges = statistics.observe(&meter);
     let router = api::router(
         store.clone(),
-        token,
+        api_token,
         shutdown.clone(),
         oauth2,
         authorization.unwrap_or_default(),
+        health.clone(),
+        statistics.clone(),
     );
     tracing::info!(bind_addr = %listener.local_addr()?, "broker listening");
 
     let mut components = JoinSet::new();
+    if let Some(targets) = monitoring {
+        let statistics_shutdown = shutdown.clone();
+        components.spawn(async move {
+            (
+                "statistics sampler",
+                statistics
+                    .run(database_path, targets, statistics_shutdown)
+                    .await
+                    .map_err(ComponentError::from),
+            )
+        });
+    }
+    let health_shutdown = shutdown.clone();
+    let health_store = store.clone();
+    components.spawn(async move {
+        health.monitor(health_store, health_shutdown).await;
+        ("health monitor", Ok(()))
+    });
     let server_shutdown = shutdown.clone();
     components.spawn(async move {
         let result = axum::serve(listener, router)

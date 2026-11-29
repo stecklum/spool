@@ -9,6 +9,7 @@ use super::super::tests::message;
 use super::*;
 
 mod long_poll;
+mod operations;
 
 #[test]
 fn worker_drains_queued_inserts_on_channel_close() {
@@ -26,7 +27,7 @@ fn worker_drains_queued_inserts_on_channel_close() {
             message: Box::new(message(target.clone(), Bytes::from_static(payload))),
             response,
         };
-        assert!(sender.try_send(command).is_ok());
+        assert!(sender.try_send(QueuedCommand::new(command)).is_ok());
         result
     });
     drop(sender);
@@ -115,7 +116,7 @@ fn abandoned_receive_response_is_recovered_after_restart() {
                 limit: 1,
                 response,
             };
-            assert!(handle.sender.try_send(command).is_ok());
+            assert!(handle.sender.try_send(QueuedCommand::new(command)).is_ok());
             drop(result);
             gate.rollback().unwrap();
             receipt.message_id()

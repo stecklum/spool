@@ -1,0 +1,16 @@
+services:
+  collector:
+    image: otel/opentelemetry-collector:0.165.0
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:9464:9464"
+    volumes:
+      - ./collector.yml:/etc/otelcol/config.yaml:ro
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    depends_on: [collector]
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/spool-alerts.yml:/etc/prometheus/spool-alerts.yml:ro

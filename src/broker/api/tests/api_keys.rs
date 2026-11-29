@@ -491,6 +491,8 @@ async fn broker_api_fails_closed_when_authentication_is_unavailable() {
         CancellationToken::new(),
         None,
         super::authorization_policy(super::OPERATIONAL_POLICY),
+        Default::default(),
+        Default::default(),
     ))
     .await;
     let response = broker

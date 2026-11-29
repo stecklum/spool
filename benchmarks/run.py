@@ -4,7 +4,7 @@
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 import http.client
 import json
@@ -387,7 +387,7 @@ def http_process_workload(args, address, credentials, samples, database):
 
 
 def process_runs(args, environment):
-    versions = {result["sqliteVersion"] for path in args.output.glob("rust-run-*.json")
+    versions = {result["sqliteVersion"] for path in (args.sqlite_results or args.output).glob("rust-run-*.json")
                 for result in json.loads(path.read_text())["results"]}
     if len(versions) != 1:
         raise RuntimeError("Run the Rust benchmarks first to record the bundled SQLite version.")
@@ -396,13 +396,23 @@ def process_runs(args, environment):
     subprocess.run((args.dotnet, "build", str(SDK_PROJECT), "--configuration", "Release", "--disable-build-servers"),
                    cwd=ROOT, check=True)
     binary = ROOT / "target/release/spool"
-    environment = environment | {"telemetry": "local loopback Kestrel h2c OTLP responder, RUST_LOG=spool=info"}
-    with running([args.dotnet, str(SDK_DLL), "--collector"], clean_environment()) as (collector, output):
-        collector_address = line_with(output, re.compile(r"^SPOOL_COLLECTOR (http://127\.0\.0\.1:\d+)$"), "Collector")
+    telemetry = "off" if args.telemetry == "off" else (
+        "local OpenTelemetry Collector" if args.otlp_endpoint else "local loopback Kestrel h2c OTLP responder"
+    )
+    environment = environment | {"telemetry": f"{telemetry}, RUST_LOG=spool=info"}
+    collector_context = (
+        running([args.dotnet, str(SDK_DLL), "--collector"], clean_environment())
+        if args.telemetry == "otlp" and not args.otlp_endpoint else nullcontext((None, None))
+    )
+    with collector_context as (collector, output):
+        collector_address = args.otlp_endpoint
+        if collector is not None:
+            collector_address = line_with(output, re.compile(r"^SPOOL_COLLECTOR (http://127\.0\.0\.1:\d+)$"), "Collector")
         sdk_workloads = tuple(
             (*workload, settlement) for workload in SDK_WORKLOADS
-            if not args.compare_settlement or workload[0] != "SDK-A"
-            for settlement in (("single", "batch") if args.compare_settlement else ("single",))
+            if (not args.compare_settlement or workload[0] != "SDK-A")
+            and (args.sdk_workload is None or workload[0] == args.sdk_workload)
+            for settlement in (("single", "batch") if args.compare_settlement else (args.sdk_settlement_mode,))
         )
         for repetition in range(1, args.runs + 1):
             for layer, workloads in (("sdk", sdk_workloads), ("http-process", (("HTTP-PROCESS",),))):
@@ -420,7 +430,8 @@ def process_runs(args, environment):
                     save(destination, record)
                 record["completed"] = True
                 save(destination, record)
-        stop(collector, "Collector")
+        if collector is not None:
+            stop(collector, "Collector")
 
 
 def run_process_case(args, binary, collector, layer, workload):
@@ -430,9 +441,13 @@ def run_process_case(args, binary, collector, layer, workload):
         token = secrets.token_hex(32)
         environment = clean_environment() | {
             "SPOOL_MODE": "broker", "SPOOL_BROKER_DB": str(database), "SPOOL_BIND_ADDR": "127.0.0.1:0",
-            "SPOOL_API_TOKEN": token, "OTEL_EXPORTER_OTLP_ENDPOINT": collector,
+            "SPOOL_API_TOKEN": token, "SPOOL_TELEMETRY": args.telemetry,
             "RUST_LOG": "spool=info", "NO_COLOR": "1",
         }
+        if collector is not None:
+            environment["OTEL_EXPORTER_OTLP_ENDPOINT"] = collector
+            if args.otlp_endpoint:
+                environment["OTEL_METRIC_EXPORT_INTERVAL"] = "1000"
         identities = {"producer": "publish", "consumer": "consume"} if layer == "sdk" else {
             f"producer-{index}": "publish" for index in range(6)}
         with running([str(binary)], environment) as (process, output):
@@ -474,6 +489,11 @@ def main():
     ), help="select Rust benchmarks in the given order")
     parser.add_argument("--compare-settlement", action="store_true",
                         help="run SDK-B, SDK-C and SDK-D with each settlement mode")
+    parser.add_argument("--sdk-workload", choices=[workload[0] for workload in SDK_WORKLOADS])
+    parser.add_argument("--sdk-settlement-mode", choices=["single", "batch"], default="single")
+    parser.add_argument("--telemetry", choices=["off", "otlp"], default="otlp")
+    parser.add_argument("--otlp-endpoint", help="use an already running OTLP/gRPC collector")
+    parser.add_argument("--sqlite-results", type=Path, help="directory with Rust results for this SQLite build")
     parser.add_argument("--seconds", type=int, default=30, help="process benchmark measurement seconds")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--dotnet", default=shutil.which("dotnet") or "dotnet")

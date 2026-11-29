@@ -9,6 +9,7 @@ use crate::{
 
 use super::{RequestPolicy, error::ApiError};
 
+#[tracing::instrument(name = "spool.broker.authenticate", skip_all)]
 pub(super) async fn authenticate(
     policy: &RequestPolicy,
     headers: &HeaderMap,

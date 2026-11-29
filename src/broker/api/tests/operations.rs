@@ -1,0 +1,229 @@
+use std::{fs, process::Command};
+
+use rusqlite::Connection;
+
+use crate::broker::crash_support::assert_database_integrity;
+
+use super::*;
+
+const RECEIVE: &str = "/v1/namespaces/demo/receive";
+
+async fn issue_key(broker: &HttpBroker, application: &str) -> Value {
+    ok_json(
+        broker
+            .post(
+                "/v1/namespaces/demo/api-keys",
+                json!({"application": application}),
+            )
+            .await,
+        StatusCode::CREATED,
+    )
+    .await
+}
+
+async fn revoke(broker: &HttpBroker, key: &Value) {
+    let id = key["keyId"].as_str().unwrap();
+    assert_eq!(
+        broker
+            .post(
+                &format!("/v1/namespaces/demo/api-keys/{id}/revoke"),
+                json!({})
+            )
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+}
+
+fn job(key: &str) -> Value {
+    let mut body = valid_publish();
+    body["target"] = json!({"kind":"queue","name":"jobs"});
+    body["deduplicationKey"] = json!(key);
+    body.as_object_mut().unwrap().remove("ttlMs");
+    body
+}
+
+#[tokio::test]
+#[ignore = "requires the sqlite3 command-line client"]
+async fn broker_backup_can_be_restored_consistently() {
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("source.db");
+    let destination = dir.path().join("backups with spaces");
+    let config = r#"
+        [[applications]]
+        namespace = "demo"
+        application = "worker"
+        publish = ["queue:jobs"]
+        consume = ["queue:jobs"]
+    "#;
+    let source =
+        HttpBroker::start_with_policy(&source_path, None, authorization_policy(config), |_| {})
+            .await;
+    source.namespace("demo").await;
+    source.queue("demo", "jobs").await;
+    let worker = issue_key(&source, "worker").await;
+    let token = worker["apiKey"].as_str().unwrap();
+    let revoked_before = issue_key(&source, "worker").await;
+    let revoked_after = issue_key(&source, "worker").await;
+    revoke(&source, &revoked_before).await;
+
+    let original = ok_json(
+        oauth2::post(&source, token, DEMO_PUBLISH, job("stable")).await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let receive = json!({"target":{"kind":"queue","name":"jobs"},"limit":1});
+    let reserved = ok_json(
+        oauth2::post(&source, token, RECEIVE, receive.clone()).await,
+        StatusCode::OK,
+    )
+    .await;
+    let lease = &reserved["deliveries"][0];
+    assert_eq!(lease["attemptCount"], 1);
+    assert!(source_path.with_extension("db-wal").exists());
+
+    let command_result = tokio::task::spawn_blocking(move || {
+        Command::new("bash")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/ops/backup.sh"))
+            .arg(source_path)
+            .arg(destination)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        command_result.status.success(),
+        "backup script failed: {}",
+        String::from_utf8_lossy(&command_result.stderr)
+    );
+    let backup = String::from_utf8(command_result.stdout).unwrap();
+    let backup = Path::new(backup.trim());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(backup).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    revoke(&source, &revoked_after).await;
+    ok_json(
+        oauth2::post(&source, token, DEMO_PUBLISH, job("after-backup")).await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let restore_dir = dir.path().join("restore");
+    fs::create_dir(&restore_dir).unwrap();
+    let restored_path = restore_dir.join("spool.db");
+    fs::copy(backup, &restored_path).unwrap();
+    let db = Connection::open(&restored_path).unwrap();
+    assert_database_integrity(&db, 10);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM messages", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(db.query_row("SELECT state, attempt_count, lease_owner_application, lease_expires_at_unix_ms FROM deliveries", [],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?))).unwrap(),
+        ("leased".into(), 1, "worker".into(), lease["lease"]["expiresAtUnixMs"].as_i64().unwrap()));
+    drop(db);
+
+    let restored =
+        HttpBroker::start_with_policy(&restored_path, None, authorization_policy(config), |_| {})
+            .await;
+    assert_ne!(
+        restored.server.endpoint.port(),
+        source.server.endpoint.port()
+    );
+    let replay = ok_json(
+        oauth2::post(&restored, token, DEMO_PUBLISH, job("stable")).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(replay["outcome"], "existing");
+    for field in ["messageId", "deliveryCount", "acceptedAtUnixMs"] {
+        assert_eq!(replay[field], original[field]);
+    }
+    assert_eq!(
+        oauth2::post(
+            &restored,
+            revoked_before["apiKey"].as_str().unwrap(),
+            DEMO_PUBLISH,
+            job("stable")
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        oauth2::post(
+            &restored,
+            revoked_after["apiKey"].as_str().unwrap(),
+            DEMO_PUBLISH,
+            job("stable")
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        ok_json(
+            restored
+                .request(Method::GET, "/v1/operations/statistics")
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK
+        )
+        .await["status"],
+        "disabled"
+    );
+    assert_eq!(
+        restored
+            .client
+            .get(restored.url("/v1/operations/statistics"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let prune = "/v1/namespaces/demo/maintenance/prune";
+    let options =
+        json!({"completedBeforeUnixMs":0,"afterMessageId":"0","scanLimit":100,"dryRun":true});
+    assert_eq!(
+        oauth2::post(&restored, token, prune, options.clone())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        ok_json(restored.post(prune, options).await, StatusCode::OK).await["deletedMessages"],
+        0
+    );
+
+    let empty = ok_json(
+        oauth2::post(&restored, token, RECEIVE, receive.clone()).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(empty["deliveries"], json!([]));
+    let db = Connection::open(&restored_path).unwrap();
+    db.execute("UPDATE deliveries SET available_at_unix_ms=0, lease_expires_at_unix_ms=1 WHERE state='leased'", []).unwrap();
+    drop(db);
+    let received = ok_json(
+        oauth2::post(&restored, token, RECEIVE, receive).await,
+        StatusCode::OK,
+    )
+    .await;
+    let recovered = &received["deliveries"][0];
+    assert_eq!(recovered["deliveryId"], lease["deliveryId"]);
+    assert_eq!(recovered["attemptCount"], 2);
+    assert_ne!(recovered["lease"]["token"], lease["lease"]["token"]);
+    restored.stop().await;
+    source.stop().await;
+}

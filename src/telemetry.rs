@@ -3,7 +3,7 @@ mod tests;
 
 use opentelemetry::{global, trace::TracerProvider};
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
-use opentelemetry_otlp::LogExporter;
+use opentelemetry_otlp::{LogExporter, WithExportConfig};
 use opentelemetry_sdk::{
     Resource,
     logs::{SdkLogger, SdkLoggerProvider},
@@ -11,11 +11,21 @@ use opentelemetry_sdk::{
     propagation::TraceContextPropagator,
     trace::{SdkTracer, SdkTracerProvider},
 };
+use std::{env, io, time::Duration};
 use tracing::Subscriber;
 use tracing_opentelemetry::OpenTelemetryLayer;
 use tracing_subscriber::{
-    EnvFilter, layer::SubscriberExt, registry::LookupSpan, util::SubscriberInitExt,
+    EnvFilter, Layer, filter::filter_fn, layer::SubscriberExt, registry::LookupSpan,
+    util::SubscriberInitExt,
 };
+
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn local_filter() -> EnvFilter {
+    EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new("spool=info,opentelemetry_sdk=warn,opentelemetry_otlp=warn")
+    })
+}
 
 pub struct Telemetry {
     pub trace_provider: SdkTracerProvider,
@@ -26,6 +36,28 @@ pub struct Telemetry {
 pub fn init_telemetry(
     service_name: String,
 ) -> Result<Telemetry, Box<dyn std::error::Error + Send + Sync>> {
+    match env::var("SPOOL_TELEMETRY").as_deref() {
+        Ok("off") => {
+            tracing_subscriber::registry()
+                .with(local_filter())
+                .with(tracing_subscriber::fmt::layer())
+                .try_init()?;
+            global::set_text_map_propagator(TraceContextPropagator::new());
+            return Ok(Telemetry {
+                trace_provider: SdkTracerProvider::builder().build(),
+                meter_provider: SdkMeterProvider::builder().build(),
+                logger_provider: SdkLoggerProvider::builder().build(),
+            });
+        }
+        Ok("otlp") | Err(env::VarError::NotPresent) => {}
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SPOOL_TELEMETRY must be otlp or off",
+            )
+            .into());
+        }
+    }
     let resource = Resource::builder().with_service_name(service_name).build();
 
     let meter_provider = init_metering(resource.clone())?;
@@ -43,15 +75,15 @@ fn init_tracing(
     resource: Resource,
     log_layer: OpenTelemetryTracingBridge<SdkLoggerProvider, SdkLogger>,
 ) -> Result<SdkTracerProvider, Box<dyn std::error::Error + Send + Sync>> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("spool=info"));
-
     let (otel_layer, provider) = init_otel_layer(resource)?;
 
     tracing_subscriber::registry()
-        .with(filter)
+        .with(local_filter())
         .with(tracing_subscriber::fmt::layer())
         .with(otel_layer)
-        .with(log_layer)
+        .with(log_layer.with_filter(filter_fn(|metadata| {
+            !metadata.target().starts_with("opentelemetry")
+        })))
         .try_init()?;
 
     Ok(provider)
@@ -68,6 +100,7 @@ where
 {
     let exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_tonic()
+        .with_timeout(EXPORT_TIMEOUT)
         .build()?;
 
     let provider = SdkTracerProvider::builder()
@@ -89,6 +122,7 @@ fn init_metering(
 ) -> Result<SdkMeterProvider, Box<dyn std::error::Error + Send + Sync>> {
     let exporter = opentelemetry_otlp::MetricExporter::builder()
         .with_tonic()
+        .with_timeout(EXPORT_TIMEOUT)
         .build()?;
 
     let meter_provider = SdkMeterProvider::builder()
@@ -110,7 +144,10 @@ fn init_logging(
     ),
     Box<dyn std::error::Error + Send + Sync>,
 > {
-    let exporter = LogExporter::builder().with_tonic().build()?;
+    let exporter = LogExporter::builder()
+        .with_tonic()
+        .with_timeout(EXPORT_TIMEOUT)
+        .build()?;
 
     let logger_provider = SdkLoggerProvider::builder()
         .with_resource(resource)

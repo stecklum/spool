@@ -1,0 +1,330 @@
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
+use opentelemetry::{metrics::MeterProvider, trace::TracerProvider};
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::prelude::*;
+
+use crate::{
+    broker::{
+        api, health::Health, message::MessageTtl, metrics::BrokerMetrics, operations::Statistics,
+        security::authorization::AuthorizationPolicy,
+    },
+    config::{Config, RawConfig},
+};
+
+use super::super::super::tests::message_with_key;
+use super::*;
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn router(store: MessageStoreHandle, shutdown: CancellationToken, health: Health) -> axum::Router {
+    let token = Config::try_from(RawConfig {
+        api_token: Some(TOKEN.into()),
+        ..Default::default()
+    })
+    .unwrap()
+    .api_token;
+    api::router(
+        store,
+        token,
+        shutdown,
+        None,
+        AuthorizationPolicy::default(),
+        health,
+        Statistics::default(),
+    )
+}
+
+fn readiness_probe() -> Request<Body> {
+    Request::builder()
+        .uri("/readyz")
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn broker_readiness_tracks_storage_and_shutdown() {
+    let (sender, mut receiver) = mpsc::channel(1);
+    let store = MessageStoreHandle {
+        sender,
+        availability: Arc::new(Notify::new()),
+    };
+    let health = Health::default();
+    let shutdown = CancellationToken::new();
+    let app = router(store.clone(), shutdown.clone(), health.clone());
+    let check = || async {
+        app.clone()
+            .oneshot(readiness_probe())
+            .await
+            .unwrap()
+            .status()
+    };
+    assert_eq!(check().await, StatusCode::SERVICE_UNAVAILABLE);
+
+    let monitor = tokio::spawn(health.monitor(store.clone(), shutdown.clone()));
+    let next = |queued: QueuedCommand| match queued.command {
+        MessageStoreCommand::HealthCheck { response } => response,
+        _ => panic!("expected a probe"),
+    };
+    next(receiver.recv().await.unwrap()).send(Ok(())).unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(check().await, StatusCode::OK);
+
+    let (sentinel, _) = oneshot::channel();
+    assert!(
+        store
+            .sender
+            .try_send(QueuedCommand::new(MessageStoreCommand::HealthCheck {
+                response: sentinel
+            }))
+            .is_ok()
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(receiver.len(), 1);
+    receiver
+        .try_recv()
+        .unwrap_or_else(|_| panic!("sentinel disappeared"));
+    let pending = next(receiver.recv().await.unwrap());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(check().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(receiver.len(), 0);
+    pending
+        .send(Err(StoreError::Read(rusqlite::Error::InvalidQuery)))
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(check().await, StatusCode::SERVICE_UNAVAILABLE);
+    next(receiver.recv().await.unwrap()).send(Ok(())).unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(check().await, StatusCode::OK);
+
+    drop(receiver);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(check().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/livez")
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    shutdown.cancel();
+    monitor.await.unwrap();
+    assert_eq!(check().await, StatusCode::SERVICE_UNAVAILABLE);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, worker) = start_message_store(dir.path().join("empty.db"))
+        .await
+        .unwrap();
+    assert!(matches!(store.check_health().await, Some(Ok(()))));
+    drop(store);
+    worker.join().await.unwrap();
+}
+
+#[test]
+fn broker_metrics_record_committed_transitions_only() {
+    use opentelemetry_sdk::metrics::{
+        InMemoryMetricExporter, SdkMeterProvider,
+        data::{AggregatedMetrics, MetricData},
+    };
+
+    let exporter = InMemoryMetricExporter::default();
+    let provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(exporter.clone())
+        .build();
+    let meter = provider.meter("spool.broker");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spool.db");
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    store.metrics = BrokerMetrics::new(&meter);
+    let namespace: EntityName = "demo".parse().unwrap();
+    let target = PublishTarget::Queue("jobs".parse().unwrap());
+    let delivery_target = DeliveryTarget::Queue("jobs".parse().unwrap());
+    store.create_namespace(&namespace).unwrap();
+    store
+        .create_entity(&EntityKey::new(namespace.clone(), target.clone()))
+        .unwrap();
+    let message = |payload: &'static [u8], key| {
+        message_with_key(target.clone(), Bytes::from_static(payload), key)
+    };
+    store
+        .publish(&namespace, message(b"stable", Some("dedup")))
+        .unwrap();
+    store
+        .publish(&namespace, message(b"stable", Some("dedup")))
+        .unwrap();
+    for _ in 0..2 {
+        store.publish(&namespace, message(b"work", None)).unwrap();
+    }
+    let ttl = MessageTtl::try_from(1000).unwrap();
+    store
+        .publish(&namespace, message(b"ttl", None).with_ttl(ttl))
+        .unwrap();
+    store.connection.execute_batch(
+        "UPDATE messages SET accepted_at_unix_ms=0, expires_at_unix_ms=1000 WHERE ttl_ms IS NOT NULL;
+         CREATE TEMP TRIGGER fail_publish BEFORE INSERT ON deliveries
+             WHEN (SELECT payload FROM messages WHERE id=NEW.message_id)=X'6661696c'
+             BEGIN SELECT RAISE(ABORT, 'test publish failure'); END;
+         CREATE TEMP TRIGGER fail_reserve BEFORE UPDATE OF state ON deliveries
+             WHEN NEW.state='leased' BEGIN SELECT RAISE(ABORT, 'test receive failure'); END;"
+    ).unwrap();
+    assert!(store.publish(&namespace, message(b"fail", None)).is_err());
+    let access = ConsumerAccess::Trusted;
+    assert!(
+        store
+            .receive_batch(&access, &namespace, &delivery_target, 3)
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .connection
+            .query_row(
+                "SELECT state FROM deliveries WHERE message_expires_at_unix_ms=1000",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+        "available"
+    );
+    store
+        .connection
+        .execute_batch("DROP TRIGGER fail_reserve")
+        .unwrap();
+    let batch = store
+        .receive_batch(&access, &namespace, &delivery_target, 3)
+        .unwrap();
+    assert_eq!(batch.len(), 3);
+    let mut settlements = batch
+        .iter()
+        .map(|item| LeaseSettlement::new(namespace.clone(), item.id(), item.lease().token()))
+        .collect::<Vec<_>>();
+    let valid = LeaseSettlement::new(namespace.clone(), batch[1].id(), batch[1].lease().token());
+    settlements[1].token = crate::broker::delivery::LeaseToken::generate();
+    store.connection.execute_batch(&format!(
+        "CREATE TEMP TRIGGER fail_settlement BEFORE UPDATE OF state ON deliveries
+         WHEN NEW.state='completed' AND OLD.id={} BEGIN SELECT RAISE(ABORT, 'test batch failure'); END;",
+        batch[2].id().as_u64())).unwrap();
+    assert!(
+        store
+            .complete_batch(&access, &namespace, &settlements)
+            .is_err()
+    );
+    store
+        .connection
+        .execute_batch("DROP TRIGGER fail_settlement")
+        .unwrap();
+    assert_eq!(
+        store
+            .complete_batch(&access, &namespace, &settlements)
+            .unwrap()
+            .len(),
+        3
+    );
+    store.renew(&access, &valid).unwrap();
+    store.abandon(&access, &valid).unwrap();
+
+    let (sender, receiver) = mpsc::channel(1);
+    let (response, result) = oneshot::channel();
+    drop(result);
+    assert!(
+        sender
+            .try_send(QueuedCommand::new(MessageStoreCommand::Publish(
+                PublishCommand {
+                    namespace,
+                    message: Box::new(message(b"lost response", None)),
+                    response,
+                }
+            )))
+            .is_ok()
+    );
+    drop(sender);
+    run_commands(store, receiver, &Notify::new());
+
+    provider.force_flush().unwrap();
+    let exported = exporter.get_finished_metrics().unwrap();
+    for (suffix, expected) in [
+        ("messages.created", 5),
+        ("messages.deduplicated", 1),
+        ("deliveries.created", 5),
+        ("deliveries.received", 3),
+        ("deliveries.completed", 2),
+        ("deliveries.lease_lost", 1),
+        ("deliveries.renewed", 1),
+        ("deliveries.abandoned", 1),
+        ("deliveries.dead_lettered", 1),
+        ("deliveries.retries_scheduled", 1),
+    ] {
+        let name = format!("spool.broker.{suffix}");
+        let metric = exported
+            .iter()
+            .flat_map(|r| r.scope_metrics())
+            .flat_map(|s| s.metrics())
+            .find(|m| m.name() == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+            panic!("expected counter {name}")
+        };
+        let points: Vec<_> = sum.data_points().collect();
+        assert_eq!(points.len(), 1, "{name}");
+        assert_eq!(points[0].value(), expected, "{name}");
+        let expected_attributes = usize::from(suffix == "deliveries.dead_lettered");
+        assert_eq!(points[0].attributes().count(), expected_attributes);
+    }
+    provider.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn broker_traces_preserve_context_across_actor_boundary() {
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    let exporter = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let dispatch = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("spool")));
+    let dir = tempfile::tempdir().unwrap();
+    let (store, worker) = start_message_store(dir.path().join("spool.db"))
+        .await
+        .unwrap();
+    let namespace: EntityName = "demo".parse().unwrap();
+    store.create_namespace(namespace.clone()).await.unwrap();
+    store
+        .create_entity(EntityKey::new(
+            namespace,
+            PublishTarget::Queue("jobs".parse().unwrap()),
+        ))
+        .await
+        .unwrap();
+    let request = Request::builder().method("POST").uri("/v1/namespaces/demo/publish")
+        .header("authorization", format!("Bearer {TOKEN}")).header("content-type", "application/json")
+        .body(Body::from(r#"{"target":{"kind":"queue","name":"jobs"},"subject":"jobs.created","contentType":"text/plain","payloadBase64":"YQ=="}"#)).unwrap();
+    let app = router(store, CancellationToken::new(), Health::default());
+    let response = app
+        .oneshot(request)
+        .with_subscriber(dispatch)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    worker.join().await.unwrap();
+    provider.force_flush().unwrap();
+    let spans = exporter.get_finished_spans().unwrap();
+    let span = |name| spans.iter().find(|span| span.name == name).unwrap();
+    let http = span("spool.broker.http_request");
+    for name in ["spool.broker.authenticate", "spool.broker.storage.command"] {
+        let child = span(name);
+        assert_eq!(child.parent_span_id, http.span_context.span_id());
+        assert_eq!(child.span_context.trace_id(), http.span_context.trace_id());
+    }
+    provider.shutdown().unwrap();
+}

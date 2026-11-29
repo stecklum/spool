@@ -1,5 +1,9 @@
 # SPOOL
 
+## Betrieb
+
+Der Broker bietet Readiness, OpenTelemetry-Metriken, Bootstrap-geschützte Statistiken und kontrollierte Retention. Der Betriebsleitfaden dokumentiert den geprüften Backup- und Restore-Ablauf sowie die lokalen Monitoring-Artefakte. [Betriebsleitfaden](docs/OPERATIONS.md)
+
 ## SQLite-Baseline aus Kapitel 39
 
 ```sh

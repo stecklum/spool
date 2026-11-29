@@ -1,0 +1,62 @@
+rule_files:
+  - spool-alerts.yml
+
+evaluation_interval: 15s
+
+tests:
+  - name: cached message age is suppressed after the target drains
+    interval: 15s
+    input_series:
+      - series: 'spool_broker_statistics_fresh{job="spool",instance="collector:9464"}'
+        values: "1 1 0"
+      - series: 'spool_broker_target_deliveries{job="spool",instance="collector:9464",namespace="demo",target="queue:jobs",state="available"}'
+        values: "50 0 0"
+      - series: 'spool_broker_target_deliveries{job="spool",instance="collector:9464",namespace="other",target="queue:jobs",state="leased"}'
+        values: "1 1 1"
+      - series: 'spool_broker_target_oldest_pending_age_seconds{job="spool",instance="collector:9464",namespace="demo",target="queue:jobs"}'
+        values: "90 90 90"
+      - series: 'spool_broker_target_oldest_pending_age_seconds{job="spool",instance="collector:9464",namespace="other",target="queue:jobs"}'
+        values: "90 90 90"
+    alert_rule_test:
+      - eval_time: 0s
+        alertname: MessageTooOld
+        exp_alerts:
+          - exp_labels:
+              job: spool
+              instance: collector:9464
+              namespace: demo
+              target: queue:jobs
+              severity: warning
+            exp_annotations:
+              summary: SPOOL oldest pending message is more than 60 seconds old
+          - exp_labels:
+              job: spool
+              instance: collector:9464
+              namespace: other
+              target: queue:jobs
+              severity: warning
+            exp_annotations:
+              summary: SPOOL oldest pending message is more than 60 seconds old
+      - eval_time: 15s
+        alertname: MessageTooOld
+        exp_alerts:
+          - exp_labels:
+              job: spool
+              instance: collector:9464
+              namespace: other
+              target: queue:jobs
+              severity: warning
+            exp_annotations:
+              summary: SPOOL oldest pending message is more than 60 seconds old
+      - eval_time: 30s
+        alertname: MessageTooOld
+        exp_alerts: []
+    promql_expr_test:
+      - expr: spool_broker_target_oldest_pending_age_seconds and on (job, instance, namespace, target) (spool:target_pending:deliveries > 0)
+        eval_time: 15s
+        exp_samples:
+          - labels: 'spool_broker_target_oldest_pending_age_seconds{job="spool",instance="collector:9464",namespace="other",target="queue:jobs"}'
+            value: 90
+      - expr: spool_broker_target_oldest_pending_age_seconds and on (job, instance, namespace, target) (spool:target_pending:deliveries > 0)
+        eval_time: 30s
+        exp_samples: []

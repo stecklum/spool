@@ -568,3 +568,31 @@ fn unix_millis(time: SystemTime) -> Result<i64, ApiError> {
         .map_err(|_| ApiError::Internal)?;
     i64::try_from(elapsed.as_millis()).map_err(|_| ApiError::Internal)
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct PruneRequest {
+    completed_before_unix_ms: i64,
+    after_message_id: String,
+    scan_limit: usize,
+    pub(super) dry_run: bool,
+}
+
+impl TryFrom<PruneRequest> for crate::broker::store::retention::PruneOptions {
+    type Error = ApiError;
+
+    fn try_from(request: PruneRequest) -> Result<Self, ApiError> {
+        let cursor = &request.after_message_id;
+        if !cursor.bytes().all(|byte| byte.is_ascii_digit())
+            || (cursor.len() > 1 && cursor.starts_with('0'))
+        {
+            return Err(ApiError::InvalidRequest);
+        }
+        Ok(Self {
+            completed_before_unix_ms: request.completed_before_unix_ms,
+            after_message_id: cursor.parse().map_err(|_| ApiError::InvalidRequest)?,
+            scan_limit: request.scan_limit,
+            dry_run: request.dry_run,
+        })
+    }
+}

@@ -37,6 +37,7 @@ impl Runtime {
         let bind_addr = listener.local_addr().unwrap();
         let url = Url::parse(&format!("http://{bind_addr}/")).unwrap();
         let config = BrokerConfig {
+            monitoring: None,
             bind_addr,
             database_path: database_path.to_owned(),
             api_token: TOKEN.parse().unwrap(),
