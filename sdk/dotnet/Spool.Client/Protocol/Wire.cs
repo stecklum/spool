@@ -26,6 +26,10 @@ internal sealed record PublishDto(TargetDto Target, string Subject, string Conte
 
 internal sealed record ReceiveDto(TargetDto Target, int Limit, long WaitMs);
 internal sealed record SettlementDto(string LeaseToken);
+internal sealed record BatchSettlementDto(string DeliveryId, string LeaseToken);
+internal sealed record CompleteBatchDto(BatchSettlementDto[] Settlements);
+internal sealed record CompleteBatchResponseDto(CompleteResultDto[] Results);
+internal sealed record CompleteResultDto(string DeliveryId, string Status);
 internal sealed record DeadLetterQueryDto(TargetDto Target, int Limit);
 internal sealed record CreateApiKeyDto(string Application);
 

@@ -290,11 +290,11 @@ async fn long_poll_does_not_lose_notification() {
         assert!(
             handle
                 .sender
-                .try_send(MessageStoreCommand::Publish {
+                .try_send(MessageStoreCommand::Publish(PublishCommand {
                     namespace: namespace.clone(),
                     message: Box::new(message),
                     response,
-                })
+                }))
                 .is_ok()
         );
         // This command replies only after the publish has committed and sent its notification.

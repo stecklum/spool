@@ -89,7 +89,7 @@ def rust_runs(args, environment):
     for repetition in range(1, args.runs + 1):
         destination = args.output / f"rust-run-{repetition}.json"
         record = {"run": repetition, "environment": environment, "completed": False, "results": []}
-        for workload in RUST_TESTS:
+        for workload in args.test or RUST_TESTS:
             invocation = ["cargo", "test", "--release", "--locked", workload,
                           "--", "--ignored", "--nocapture", "--test-threads=1"]
             print(f"Rust run {repetition}: {workload}", flush=True)
@@ -247,10 +247,10 @@ class Samples:
 
 
 def sdk_workload(args, address, credentials, samples, database, workload):
-    label, producers, consumers, batch, payload = workload
+    label, producers, consumers, batch, payload, settlement = workload
     invocation = [args.dotnet, str(SDK_DLL), "--address", address, "--producers", str(producers),
                   "--consumers", str(consumers), "--batch", str(batch), "--payload-bytes", str(payload),
-                  "--seconds", str(args.seconds)]
+                  "--seconds", str(args.seconds), "--settlement-mode", settlement]
     environment = clean_environment() | {
         "SPOOL_BENCH_PRODUCER_API_KEY": credentials[0], "SPOOL_BENCH_CONSUMER_API_KEY": credentials[1],
     }
@@ -273,7 +273,7 @@ def sdk_workload(args, address, credentials, samples, database, workload):
     result = record["result"]
     warmup = record["configuration"]["warmupOperations"]
     assert result["publish"]["measured"] + result["publish"]["drain"] + warmup <= snapshots["afterDrain"]["messages"]
-    assert result["complete"]["measured"] + result["complete"]["drain"] + warmup <= snapshots["afterDrain"]["completed"]
+    assert result["completedDeliveries"] + warmup <= snapshots["afterDrain"]["completed"]
     return record, snapshots
 
 
@@ -399,15 +399,21 @@ def process_runs(args, environment):
     environment = environment | {"telemetry": "local loopback Kestrel h2c OTLP responder, RUST_LOG=spool=info"}
     with running([args.dotnet, str(SDK_DLL), "--collector"], clean_environment()) as (collector, output):
         collector_address = line_with(output, re.compile(r"^SPOOL_COLLECTOR (http://127\.0\.0\.1:\d+)$"), "Collector")
+        sdk_workloads = tuple(
+            (*workload, settlement) for workload in SDK_WORKLOADS
+            if not args.compare_settlement or workload[0] != "SDK-A"
+            for settlement in (("single", "batch") if args.compare_settlement else ("single",))
+        )
         for repetition in range(1, args.runs + 1):
-            for layer, workloads in (("sdk", SDK_WORKLOADS), ("http-process", (("HTTP-PROCESS",),))):
+            for layer, workloads in (("sdk", sdk_workloads), ("http-process", (("HTTP-PROCESS",),))):
                 if args.layer not in (layer, "process"):
                     continue
                 destination = args.output / f"{layer}-run-{repetition}.json"
                 record = {"run": repetition, "environment": environment, "completed": False, "results": []}
                 for workload in workloads:
                     label = workload[0]
-                    print(f"{label} run {repetition}", flush=True)
+                    mode = f" ({workload[-1]})" if layer == "sdk" else ""
+                    print(f"{label}{mode} run {repetition}", flush=True)
                     result = run_process_case(args, binary, collector_address, layer, workload)
                     result["sqliteVersion"] = sqlite_version
                     record["results"].append(result)
@@ -463,12 +469,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("layer", choices=["rust", "sdk", "http-process", "process"])
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--test", action="append", choices=RUST_TESTS + (
+        "benchmark_batch_complete", "benchmark_actor_publish_group_commit", "benchmark_http_batch_complete",
+    ), help="select Rust benchmarks in the given order")
+    parser.add_argument("--compare-settlement", action="store_true",
+                        help="run SDK-B, SDK-C and SDK-D with each settlement mode")
     parser.add_argument("--seconds", type=int, default=30, help="process benchmark measurement seconds")
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--dotnet", default=shutil.which("dotnet") or "dotnet")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
+    if args.test and args.layer != "rust":
+        parser.error("--test applies to the rust layer")
+    if args.compare_settlement and args.layer not in ("sdk", "process"):
+        parser.error("--compare-settlement requires the sdk or process layer")
+    if args.output is None:
+        if args.compare_settlement:
+            args.output = DEFAULT_OUTPUT.parent / "batch-complete"
+        elif args.test:
+            args.output = DEFAULT_OUTPUT.parent / "local"
+        else:
+            args.output = DEFAULT_OUTPUT
     args.output.mkdir(parents=True, exist_ok=True)
     environment = system_info(args.dotnet)
     if args.layer == "rust":

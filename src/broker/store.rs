@@ -69,8 +69,11 @@ pub(crate) enum StoreError {
     NoMatchingSubscriptions,
     DeduplicationConflict,
     Publish(Error),
+    #[cfg(test)]
+    PublishGroup(std::sync::Arc<StoreError>),
     Receive(Error),
     InvalidReceiveLimit,
+    InvalidCompleteBatch,
     Forbidden,
     ReadLeaseScope(Error),
     InvalidReceiveWait,
@@ -145,6 +148,8 @@ impl Display for StoreError {
             Self::DeduplicationConflict => {
                 f.write_str("deduplication key already refers to different message content")
             }
+            #[cfg(test)]
+            Self::PublishGroup(error) => write!(f, "publish group failed: {error}"),
             Self::Publish(error) => write!(f, "failed to publish message in SQLite: {error}"),
             Self::Receive(error) => write!(f, "failed to reserve delivery in SQLite: {error}"),
             Self::Forbidden => f.write_str("consumer access is forbidden"),
@@ -152,6 +157,9 @@ impl Display for StoreError {
                 write!(f, "failed to read delivery lease scope: {error}")
             }
             Self::InvalidReceiveLimit => f.write_str("receive batch limit must be in 1..=100"),
+            Self::InvalidCompleteBatch => f.write_str(
+                "complete batch must contain 1..=100 unique delivery IDs in one namespace",
+            ),
             Self::InvalidReceiveWait => f.write_str("receive wait must be at most 30 seconds"),
             Self::Complete(error) => write!(f, "failed to complete delivery in SQLite: {error}"),
             Self::Renew(error) => write!(f, "failed to renew delivery lease in SQLite: {error}"),
@@ -195,6 +203,8 @@ impl std::error::Error for StoreError {
                 Some(error)
             }
             Self::ReadLeaseScope(error) => Some(error),
+            #[cfg(test)]
+            Self::PublishGroup(error) => Some(error.as_ref()),
             Self::Publish(error) | Self::Receive(error) | Self::Complete(error) => Some(error),
             Self::Renew(error) | Self::Abandon(error) | Self::ReadDeadLetters(error) => Some(error),
             Self::Retry(error) => Some(error),
@@ -222,6 +232,7 @@ impl std::error::Error for StoreError {
             | Self::InvalidDeadLetterLimit
             | Self::Forbidden
             | Self::InvalidReceiveLimit
+            | Self::InvalidCompleteBatch
             | Self::InvalidReceiveWait
             | Self::LeaseLost
             | Self::InvalidStoredData { source: None, .. }
@@ -458,10 +469,11 @@ struct InsertedMessage {
     id: MessageId,
     accepted_at: SystemTime,
     accepted_at_unix_ms: i64,
+    expires_at_unix_ms: Option<i64>,
 }
 
 fn insert_message_on(
-    tx: &Transaction<'_>,
+    connection: &Connection,
     namespace: &EntityName,
     message: &NewMessage,
 ) -> Result<InsertedMessage, StoreError> {
@@ -483,30 +495,32 @@ fn insert_message_on(
     let metadata = message.metadata();
     let header_entries: Vec<_> = metadata.headers().values().iter().collect();
     let headers_json = serde_json::to_string(&header_entries).map_err(StoreError::EncodeHeaders)?;
-    tx.execute(
-        INSERT_MESSAGE,
-        rusqlite::params![
-            namespace.as_str(),
-            message.target().kind(),
-            message.target().entity_name(),
-            message.subject().as_str(),
-            message.content_type().to_string(),
-            payload,
-            headers_json,
-            metadata.correlation_id().as_deref(),
-            metadata.deduplication_key().as_deref(),
-            accepted_at_unix_ms,
-            ttl_ms,
-            expires_at_unix_ms,
-        ],
-    )
-    .map_err(StoreError::Insert)?;
-    let id = message_id_from_sql(tx.last_insert_rowid()).map_err(StoreError::Message)?;
+    connection
+        .execute(
+            INSERT_MESSAGE,
+            rusqlite::params![
+                namespace.as_str(),
+                message.target().kind(),
+                message.target().entity_name(),
+                message.subject().as_str(),
+                message.content_type().to_string(),
+                payload,
+                headers_json,
+                metadata.correlation_id().as_deref(),
+                metadata.deduplication_key().as_deref(),
+                accepted_at_unix_ms,
+                ttl_ms,
+                expires_at_unix_ms,
+            ],
+        )
+        .map_err(StoreError::Insert)?;
+    let id = message_id_from_sql(connection.last_insert_rowid()).map_err(StoreError::Message)?;
 
     Ok(InsertedMessage {
         id,
         accepted_at,
         accepted_at_unix_ms,
+        expires_at_unix_ms,
     })
 }
 

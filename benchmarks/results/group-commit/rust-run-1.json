@@ -1,0 +1,397 @@
+{
+  "run": 1,
+  "environment": {
+    "measuredAtUtc": "2026-11-28T22:50:45.987666+00:00",
+    "gitCommit": "20cc42225f5b51186ae5e07b1187628967359071",
+    "hardware": {
+      "cpu": "Apple M4 Pro",
+      "logicalCpuCount": 14,
+      "ramBytes": 25769803776
+    },
+    "os": {
+      "name": "Darwin",
+      "version": "27.2.1",
+      "architecture": "arm64"
+    },
+    "rust": "rustc 1.99.0 (b940084d7 2026-09-28)",
+    "dotnet": "10.0.404",
+    "temporaryFilesystem": "apfs",
+    "build": "release",
+    "tokio": "current_thread",
+    "journalMode": "wal",
+    "synchronous": "full",
+    "checkpoint": "SQLite automatic default"
+  },
+  "completed": true,
+  "results": [
+    {
+      "chapter": 56,
+      "configuration": {
+        "channelCapacity": 32,
+        "measuredOperations": 12800,
+        "mode": "single",
+        "payloadBytes": 1024,
+        "producers": 1,
+        "warmupOperations": 100
+      },
+      "result": {
+        "deliveries": 12800,
+        "deliveriesPerSecond": 10332.534742486145,
+        "elapsedMs": 1238.805416,
+        "groupSize": {
+          "1": 12800
+        },
+        "latencyUs": {
+          "max": 809.75,
+          "mean": 96.71807117187501,
+          "min": 73.375,
+          "p50": 91.375,
+          "p95": 113.083,
+          "p99": 140.584,
+          "samples": 12800
+        },
+        "messages": 12800,
+        "messagesPerSecond": 10332.534742486145,
+        "operations": 12800,
+        "operationsPerSecond": 10332.534742486145,
+        "publishTransactions": 12800
+      },
+      "scenario": "actor-publish-group-commit",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "channelCapacity": 32,
+        "measuredOperations": 12800,
+        "mode": "grouped",
+        "payloadBytes": 1024,
+        "producers": 1,
+        "warmupOperations": 100
+      },
+      "result": {
+        "deliveries": 12800,
+        "deliveriesPerSecond": 9849.053005820444,
+        "elapsedMs": 1299.6173330000001,
+        "groupSize": {
+          "1": 12800
+        },
+        "latencyUs": {
+          "max": 1035.792,
+          "mean": 101.47085757812494,
+          "min": 74.0,
+          "p50": 93.708,
+          "p95": 119.0,
+          "p99": 416.625,
+          "samples": 12800
+        },
+        "messages": 12800,
+        "messagesPerSecond": 9849.053005820444,
+        "operations": 12800,
+        "operationsPerSecond": 9849.053005820444,
+        "publishTransactions": 12800
+      },
+      "scenario": "actor-publish-group-commit",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "channelCapacity": 32,
+        "measuredOperations": 12800,
+        "mode": "single",
+        "payloadBytes": 1024,
+        "producers": 4,
+        "warmupOperations": 100
+      },
+      "result": {
+        "deliveries": 12800,
+        "deliveriesPerSecond": 10086.286669514697,
+        "elapsedMs": 1269.049792,
+        "groupSize": {
+          "1": 12800
+        },
+        "latencyUs": {
+          "max": 1094.583,
+          "mean": 396.45284585937645,
+          "min": 123.87499999999999,
+          "p50": 376.375,
+          "p95": 439.958,
+          "p99": 942.4169999999999,
+          "samples": 12800
+        },
+        "messages": 12800,
+        "messagesPerSecond": 10086.286669514697,
+        "operations": 12800,
+        "operationsPerSecond": 10086.286669514697,
+        "publishTransactions": 12800
+      },
+      "scenario": "actor-publish-group-commit",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "channelCapacity": 32,
+        "measuredOperations": 12800,
+        "mode": "grouped",
+        "payloadBytes": 1024,
+        "producers": 4,
+        "warmupOperations": 100
+      },
+      "result": {
+        "deliveries": 12800,
+        "deliveriesPerSecond": 15046.527418696222,
+        "elapsedMs": 850.694625,
+        "groupSize": {
+          "1": 2397,
+          "3": 2397,
+          "4": 803
+        },
+        "latencyUs": {
+          "max": 5740.5,
+          "mean": 265.7465964843755,
+          "min": 170.375,
+          "p50": 251.41600000000003,
+          "p95": 311.375,
+          "p99": 964.916,
+          "samples": 12800
+        },
+        "messages": 12800,
+        "messagesPerSecond": 15046.527418696222,
+        "operations": 12800,
+        "operationsPerSecond": 15046.527418696222,
+        "publishTransactions": 5597
+      },
+      "scenario": "actor-publish-group-commit",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "channelCapacity": 32,
+        "measuredOperations": 12800,
+        "mode": "single",
+        "payloadBytes": 1024,
+        "producers": 16,
+        "warmupOperations": 100
+      },
+      "result": {
+        "deliveries": 12800,
+        "deliveriesPerSecond": 9901.985498246726,
+        "elapsedMs": 1292.6700409999999,
+        "groupSize": {
+          "1": 12800
+        },
+        "latencyUs": {
+          "max": 2516.625,
+          "mean": 1614.821380937499,
+          "min": 124.33299999999998,
+          "p50": 1545.334,
+          "p95": 2142.8329999999996,
+          "p99": 2360.709,
+          "samples": 12800
+        },
+        "messages": 12800,
+        "messagesPerSecond": 9901.985498246726,
+        "operations": 12800,
+        "operationsPerSecond": 9901.985498246726,
+        "publishTransactions": 12800
+      },
+      "scenario": "actor-publish-group-commit",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "channelCapacity": 32,
+        "measuredOperations": 12800,
+        "mode": "grouped",
+        "payloadBytes": 1024,
+        "producers": 16,
+        "warmupOperations": 100
+      },
+      "result": {
+        "deliveries": 12800,
+        "deliveriesPerSecond": 23294.898043700105,
+        "elapsedMs": 549.476541,
+        "groupSize": {
+          "1": 97,
+          "10": 82,
+          "11": 66,
+          "12": 22,
+          "13": 56,
+          "14": 34,
+          "15": 128,
+          "16": 48,
+          "2": 27,
+          "3": 53,
+          "4": 20,
+          "5": 65,
+          "6": 78,
+          "7": 251,
+          "8": 234,
+          "9": 254
+        },
+        "latencyUs": {
+          "max": 3344.9170000000004,
+          "mean": 686.5409513281276,
+          "min": 149.958,
+          "p50": 623.208,
+          "p95": 1120.166,
+          "p99": 2031.209,
+          "samples": 12800
+        },
+        "messages": 12800,
+        "messagesPerSecond": 23294.898043700105,
+        "operations": 12800,
+        "operationsPerSecond": 23294.898043700105,
+        "publishTransactions": 1515
+      },
+      "scenario": "actor-publish-group-commit",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "channelCapacity": 32,
+        "measuredOperations": 12800,
+        "mode": "single",
+        "payloadBytes": 1024,
+        "producers": 32,
+        "warmupOperations": 100
+      },
+      "result": {
+        "deliveries": 12800,
+        "deliveriesPerSecond": 9958.239577739521,
+        "elapsedMs": 1285.36775,
+        "groupSize": {
+          "1": 12800
+        },
+        "latencyUs": {
+          "max": 4469.125,
+          "mean": 3208.8915357812493,
+          "min": 125.91699999999999,
+          "p50": 3130.7079999999996,
+          "p95": 3766.875,
+          "p99": 3947.9579999999996,
+          "samples": 12800
+        },
+        "messages": 12800,
+        "messagesPerSecond": 9958.239577739521,
+        "operations": 12800,
+        "operationsPerSecond": 9958.239577739521,
+        "publishTransactions": 12800
+      },
+      "scenario": "actor-publish-group-commit",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "channelCapacity": 32,
+        "measuredOperations": 12800,
+        "mode": "grouped",
+        "payloadBytes": 1024,
+        "producers": 32,
+        "warmupOperations": 100
+      },
+      "result": {
+        "deliveries": 12800,
+        "deliveriesPerSecond": 25856.942610705762,
+        "elapsedMs": 495.031458,
+        "groupSize": {
+          "16": 800
+        },
+        "latencyUs": {
+          "max": 2972.958,
+          "mean": 1236.7976790624984,
+          "min": 705.3330000000001,
+          "p50": 1112.083,
+          "p95": 1901.375,
+          "p99": 2838.3340000000003,
+          "samples": 12800
+        },
+        "messages": 12800,
+        "messagesPerSecond": 25856.942610705762,
+        "operations": 12800,
+        "operationsPerSecond": 25856.942610705762,
+        "publishTransactions": 800
+      },
+      "scenario": "actor-publish-group-commit",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "channelCapacity": 32,
+        "measuredOperations": 12800,
+        "mode": "single",
+        "payloadBytes": 1024,
+        "producers": 64,
+        "warmupOperations": 100
+      },
+      "result": {
+        "deliveries": 12800,
+        "deliveriesPerSecond": 9996.413396209211,
+        "elapsedMs": 1280.45925,
+        "groupSize": {
+          "1": 12800
+        },
+        "latencyUs": {
+          "max": 9466.709,
+          "mean": 6384.684996406224,
+          "min": 145.16600000000003,
+          "p50": 6368.167,
+          "p95": 7100.042,
+          "p99": 7466.915999999999,
+          "samples": 12800
+        },
+        "messages": 12800,
+        "messagesPerSecond": 9996.413396209211,
+        "operations": 12800,
+        "operationsPerSecond": 9996.413396209211,
+        "publishTransactions": 12800
+      },
+      "scenario": "actor-publish-group-commit",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "channelCapacity": 32,
+        "measuredOperations": 12800,
+        "mode": "grouped",
+        "payloadBytes": 1024,
+        "producers": 64,
+        "warmupOperations": 100
+      },
+      "result": {
+        "deliveries": 12800,
+        "deliveriesPerSecond": 25192.27358243859,
+        "elapsedMs": 508.092291,
+        "groupSize": {
+          "16": 799,
+          "7": 1,
+          "9": 1
+        },
+        "latencyUs": {
+          "max": 4853.333,
+          "mean": 2532.506392656251,
+          "min": 460.167,
+          "p50": 2275.833,
+          "p95": 3931.708,
+          "p99": 4577.791,
+          "samples": 12800
+        },
+        "messages": 12800,
+        "messagesPerSecond": 25192.27358243859,
+        "operations": 12800,
+        "operationsPerSecond": 25192.27358243859,
+        "publishTransactions": 801
+      },
+      "scenario": "actor-publish-group-commit",
+      "sqliteVersion": "3.54.1"
+    }
+  ]
+}

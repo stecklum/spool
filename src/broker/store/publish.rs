@@ -1,4 +1,4 @@
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::broker::{
     delivery::DeliveryTarget,
@@ -32,20 +32,64 @@ impl SqliteMessageStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(StoreError::Publish)?;
-        require_namespace(&tx, namespace)?;
-        let key = message.metadata().deduplication_key().as_deref();
-        if let Some(key) = key
-            && let Some(receipt) = existing_receipt(&tx, namespace, &message, key)?
-        {
-            tx.commit().map_err(StoreError::Publish)?;
-            return Ok(PublishOutcome::Existing(receipt));
-        }
+        let outcome = publish_on(&tx, namespace, &message)?;
+        tx.commit().map_err(StoreError::Publish)?;
+        Ok(outcome)
+    }
 
-        let targets = delivery_targets(&tx, namespace, &message)?;
-        let inserted = insert_message_on(&tx, namespace, &message)?;
-        insert_deliveries(&tx, namespace, &inserted, &targets)?;
-        if let Some(key) = key {
-            tx.execute(
+    #[cfg(test)]
+    pub(super) fn publish_group<'a>(
+        &mut self,
+        requests: impl ExactSizeIterator<Item = (&'a EntityName, &'a NewMessage)>,
+    ) -> Result<Vec<Result<PublishOutcome, StoreError>>, StoreError> {
+        let mut tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::Publish)?;
+        let mut outcomes = Vec::with_capacity(requests.len());
+        for (namespace, message) in requests {
+            let mut savepoint = tx.savepoint().map_err(StoreError::Publish)?;
+            let result = match publish_on(&savepoint, namespace, message) {
+                Ok(outcome) => Ok(outcome),
+                Err(
+                    error @ (StoreError::NamespaceNotFound
+                    | StoreError::TargetNotFound
+                    | StoreError::NoMatchingSubscriptions
+                    | StoreError::DeduplicationConflict),
+                ) => {
+                    savepoint.rollback().map_err(StoreError::Publish)?;
+                    Err(error)
+                }
+                Err(error) => return Err(error),
+            };
+            savepoint.commit().map_err(StoreError::Publish)?;
+            outcomes.push(result);
+        }
+        tx.commit().map_err(StoreError::Publish)?;
+        Ok(outcomes)
+    }
+}
+
+/// Run the publish writes under the caller's immediate transaction or savepoint.
+fn publish_on(
+    connection: &Connection,
+    namespace: &EntityName,
+    message: &NewMessage,
+) -> Result<PublishOutcome, StoreError> {
+    require_namespace(connection, namespace)?;
+    let key = message.metadata().deduplication_key().as_deref();
+    if let Some(key) = key
+        && let Some(receipt) = existing_receipt(connection, namespace, message, key)?
+    {
+        return Ok(PublishOutcome::Existing(receipt));
+    }
+
+    let targets = delivery_targets(connection, namespace, message)?;
+    let inserted = insert_message_on(connection, namespace, message)?;
+    insert_deliveries(connection, namespace, &inserted, &targets)?;
+    if let Some(key) = key {
+        connection
+            .execute(
                 INSERT_DEDUPLICATION,
                 params![
                     namespace.as_str(),
@@ -56,21 +100,22 @@ impl SqliteMessageStore {
                 ],
             )
             .map_err(StoreError::Publish)?;
-        }
-        let receipt = PublishReceipt::new(inserted.id, inserted.accepted_at, targets.len());
-        tx.commit().map_err(StoreError::Publish)?;
-        Ok(PublishOutcome::Created(receipt))
     }
+    Ok(PublishOutcome::Created(PublishReceipt::new(
+        inserted.id,
+        inserted.accepted_at,
+        targets.len(),
+    )))
 }
 
 fn existing_receipt(
-    tx: &Transaction<'_>,
+    connection: &Connection,
     namespace: &EntityName,
     incoming: &NewMessage,
     key: &str,
 ) -> Result<Option<PublishReceipt>, StoreError> {
     let target = incoming.target();
-    let sql_id: Option<i64> = tx
+    let sql_id: Option<i64> = connection
         .query_row(
             FIND_DEDUPLICATION,
             params![namespace.as_str(), target.kind(), target.entity_name(), key],
@@ -84,7 +129,7 @@ fn existing_receipt(
     let id = message_id_from_sql(sql_id).map_err(|error| {
         StoreError::invalid_stored_data("publish_deduplication.message_id", Some(error))
     })?;
-    let stored = get_message_on(tx, namespace, id)?
+    let stored = get_message_on(connection, namespace, id)?
         .ok_or_else(|| StoreError::invalid_stored_data("publish_deduplication.message_id", None))?;
     let original = stored.message();
     if original.target() != target
@@ -96,7 +141,7 @@ fn existing_receipt(
         ));
     }
 
-    let count: i64 = tx
+    let count: i64 = connection
         .query_row(
             COUNT_DELIVERIES,
             params![namespace.as_str(), sql_id],
@@ -126,21 +171,21 @@ fn has_same_content(original: &NewMessage, incoming: &NewMessage) -> bool {
 }
 
 fn delivery_targets(
-    tx: &Transaction<'_>,
+    connection: &Connection,
     namespace: &EntityName,
     message: &NewMessage,
 ) -> Result<Vec<DeliveryTarget>, StoreError> {
     match message.target() {
         PublishTarget::Queue(name) => {
             let key = EntityKey::new(namespace.clone(), message.target().clone());
-            if !entity_exists_on(tx, &key)? {
+            if !entity_exists_on(connection, &key)? {
                 return Err(StoreError::TargetNotFound);
             }
             Ok(vec![DeliveryTarget::Queue(name.clone())])
         }
         PublishTarget::Topic(topic) => {
             let subscriptions =
-                load_subscriptions(tx, namespace, topic).map_err(|error| match error {
+                load_subscriptions(connection, namespace, topic).map_err(|error| match error {
                     StoreError::TopicNotFound => StoreError::TargetNotFound,
                     error => error,
                 })?;
@@ -161,13 +206,15 @@ fn delivery_targets(
 }
 
 fn insert_deliveries(
-    tx: &Transaction<'_>,
+    connection: &Connection,
     namespace: &EntityName,
     inserted: &InsertedMessage,
     targets: &[DeliveryTarget],
 ) -> Result<(), StoreError> {
     let id = message_id_to_sql(inserted.id)?;
-    let mut statement = tx.prepare(INSERT_DELIVERY).map_err(StoreError::Publish)?;
+    let mut statement = connection
+        .prepare(INSERT_DELIVERY)
+        .map_err(StoreError::Publish)?;
     for target in targets {
         let (kind, name, subscription) = super::delivery_target_params(target);
         statement
@@ -177,7 +224,8 @@ fn insert_deliveries(
                 kind,
                 name,
                 subscription,
-                inserted.accepted_at_unix_ms
+                inserted.accepted_at_unix_ms,
+                inserted.expires_at_unix_ms,
             ])
             .map_err(StoreError::Publish)?;
     }

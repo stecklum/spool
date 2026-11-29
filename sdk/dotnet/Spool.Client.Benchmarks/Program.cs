@@ -61,7 +61,7 @@ static async Task RunLocalCollectorAsync()
 }
 
 internal sealed record BenchmarkOptions(Uri Address, string Namespace, string Queue, int PayloadBytes,
-    int Producers, int Consumers, int BatchSize, int DurationSeconds, int DrainSeconds)
+    int Producers, int Consumers, int BatchSize, int DurationSeconds, int DrainSeconds, string SettlementMode)
 {
     internal static BenchmarkOptions Parse(string[] arguments)
     {
@@ -76,7 +76,10 @@ internal sealed record BenchmarkOptions(Uri Address, string Namespace, string Qu
             Get("--namespace", "benchmark"), Get("--queue", "jobs"),
             Number("--payload-bytes", 1024, 1, 256 * 1024), Number("--producers", 1, 1, 8),
             Number("--consumers", 1, 1, 2), Number("--batch", 16, 1, 16),
-            Number("--seconds", 30, 1, 300), Number("--drain-seconds", 45, 1, 120));
+            Number("--seconds", 30, 1, 300), Number("--drain-seconds", 45, 1, 120),
+            Get("--settlement-mode", "single"));
+        if (options.SettlementMode is not ("single" or "batch"))
+            throw new ArgumentException("--settlement-mode must be single or batch.");
         if (values.Count > 0)
             throw new ArgumentException("An unknown benchmark option was supplied.");
         return options;

@@ -1,9 +1,12 @@
-use std::{num::NonZeroU64, time::SystemTime};
+use std::{collections::HashSet, num::NonZeroU64, time::SystemTime};
 
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::broker::{
-    delivery::{DeliveryId, DeliveryTarget, Lease, LeaseSettlement, LeaseToken, LeasedDelivery},
+    delivery::{
+        CompleteResult, CompleteStatus, DeliveryId, DeliveryTarget, Lease, LeaseSettlement,
+        LeaseToken, LeasedDelivery,
+    },
     message::EntityName,
     retry::MAX_ATTEMPTS,
     security::authorization::ConsumerAccess,
@@ -46,19 +49,51 @@ impl SqliteMessageStore {
         now: impl FnOnce() -> SystemTime,
     ) -> Result<(), StoreError> {
         let (tx, now_ms) = self.begin_settlement(now, StoreError::Complete)?;
-        let id = authorized_settlement_id(&tx, settlement, now_ms, access, StoreError::Complete)?;
-        let token_bytes: &[u8] = settlement.token.as_bytes();
-        let affected = tx
-            .execute(
-                COMPLETE_DELIVERY,
-                params![now_ms, settlement.namespace.as_str(), id, token_bytes],
-            )
-            .map_err(StoreError::Complete)?;
-        match affected {
-            0 => Err(StoreError::LeaseLost),
-            1 => tx.commit().map_err(StoreError::Complete),
-            _ => Err(StoreError::invalid_stored_data("deliveries.complete", None)),
+        complete_on(&tx, access, settlement, now_ms)?;
+        tx.commit().map_err(StoreError::Complete)
+    }
+
+    pub(crate) fn complete_batch(
+        &mut self,
+        access: &ConsumerAccess,
+        namespace: &EntityName,
+        settlements: &[LeaseSettlement],
+    ) -> Result<Vec<CompleteResult>, StoreError> {
+        self.complete_batch_with_clock(access, namespace, settlements, SystemTime::now)
+    }
+
+    fn complete_batch_with_clock(
+        &mut self,
+        access: &ConsumerAccess,
+        namespace: &EntityName,
+        settlements: &[LeaseSettlement],
+        now: impl FnOnce() -> SystemTime,
+    ) -> Result<Vec<CompleteResult>, StoreError> {
+        if !(1..=100).contains(&settlements.len()) {
+            return Err(StoreError::InvalidCompleteBatch);
         }
+        let mut ids = HashSet::with_capacity(settlements.len());
+        for settlement in settlements {
+            if &settlement.namespace != namespace || !ids.insert(settlement.delivery_id) {
+                return Err(StoreError::InvalidCompleteBatch);
+            }
+        }
+
+        let (tx, now_ms) = self.begin_settlement(now, StoreError::Complete)?;
+        let mut results = Vec::with_capacity(settlements.len());
+        for settlement in settlements {
+            let status = match complete_on(&tx, access, settlement, now_ms) {
+                Ok(()) => CompleteStatus::Completed,
+                Err(StoreError::LeaseLost) => CompleteStatus::LeaseLost,
+                Err(error) => return Err(error),
+            };
+            results.push(CompleteResult {
+                delivery_id: settlement.delivery_id,
+                status,
+            });
+        }
+        tx.commit().map_err(StoreError::Complete)?;
+        Ok(results)
     }
 
     pub(crate) fn renew(
@@ -396,6 +431,27 @@ fn reserve_delivery(
 fn delivery_id_to_sql(id: DeliveryId) -> rusqlite::Result<i64> {
     i64::try_from(id.as_u64())
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
+fn complete_on(
+    tx: &Transaction<'_>,
+    access: &ConsumerAccess,
+    settlement: &LeaseSettlement,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let id = authorized_settlement_id(tx, settlement, now_ms, access, StoreError::Complete)?;
+    let token_bytes: &[u8] = settlement.token.as_bytes();
+    let affected = tx
+        .execute(
+            COMPLETE_DELIVERY,
+            params![now_ms, settlement.namespace.as_str(), id, token_bytes],
+        )
+        .map_err(StoreError::Complete)?;
+    match affected {
+        0 => Err(StoreError::LeaseLost),
+        1 => Ok(()),
+        _ => Err(StoreError::invalid_stored_data("deliveries.complete", None)),
+    }
 }
 
 fn authorized_settlement_id(

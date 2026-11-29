@@ -1,0 +1,176 @@
+{
+  "run": 1,
+  "environment": {
+    "measuredAtUtc": "2026-11-28T22:38:21.038757+00:00",
+    "gitCommit": "20cc42225f5b51186ae5e07b1187628967359071",
+    "hardware": {
+      "cpu": "Apple M4 Pro",
+      "logicalCpuCount": 14,
+      "ramBytes": 25769803776
+    },
+    "os": {
+      "name": "Darwin",
+      "version": "27.2.1",
+      "architecture": "arm64"
+    },
+    "rust": "rustc 1.99.0 (b940084d7 2026-09-28)",
+    "dotnet": "10.0.404",
+    "temporaryFilesystem": "apfs",
+    "build": "release",
+    "tokio": "current_thread",
+    "journalMode": "wal",
+    "synchronous": "full",
+    "checkpoint": "SQLite automatic default"
+  },
+  "completed": true,
+  "results": [
+    {
+      "chapter": 56,
+      "configuration": {
+        "measuredDeliveries": 3200,
+        "payloadBytes": 1024,
+        "receiveBatchSize": 16,
+        "settlementMode": "single",
+        "warmupOperations": 100
+      },
+      "result": {
+        "completeLatencyUs": {
+          "max": 613.958,
+          "mean": 51.91532718749994,
+          "min": 39.583999999999996,
+          "p50": 50.083,
+          "p95": 61.541,
+          "p99": 72.541,
+          "samples": 3200
+        },
+        "completeTransactions": 3200,
+        "completed": 3200,
+        "completedPerSecond": 12621.205877181263,
+        "elapsedMs": 253.54154200000002,
+        "receiveLatencyUs": {
+          "max": 807.167,
+          "mean": 434.62582000000003,
+          "min": 393.33299999999997,
+          "p50": 424.91700000000003,
+          "p95": 488.833,
+          "p99": 527.5,
+          "samples": 200
+        },
+        "receiveTransactions": 200
+      },
+      "scenario": "sqlite-batch-complete",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "measuredDeliveries": 3200,
+        "payloadBytes": 1024,
+        "receiveBatchSize": 16,
+        "settlementMode": "batch",
+        "warmupOperations": 100
+      },
+      "result": {
+        "completeLatencyUs": {
+          "max": 1544.125,
+          "mean": 271.5520399999999,
+          "min": 239.166,
+          "p50": 265.20899999999995,
+          "p95": 283.0,
+          "p99": 305.958,
+          "samples": 200
+        },
+        "completeTransactions": 200,
+        "completed": 3200,
+        "completedPerSecond": 22739.466119972003,
+        "elapsedMs": 140.7245,
+        "receiveLatencyUs": {
+          "max": 526.667,
+          "mean": 430.81560499999995,
+          "min": 389.125,
+          "p50": 426.5,
+          "p95": 463.66700000000003,
+          "p99": 523.9580000000001,
+          "samples": 200
+        },
+        "receiveTransactions": 200
+      },
+      "scenario": "sqlite-batch-complete",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "measuredDeliveries": 3200,
+        "payloadBytes": 1024,
+        "receiveBatchSize": 100,
+        "settlementMode": "single",
+        "warmupOperations": 100
+      },
+      "result": {
+        "completeLatencyUs": {
+          "max": 543.0,
+          "mean": 50.675223125,
+          "min": 38.041,
+          "p50": 49.208,
+          "p95": 59.917,
+          "p99": 67.5,
+          "samples": 3200
+        },
+        "completeTransactions": 3200,
+        "completed": 3200,
+        "completedPerSecond": 14416.947121341136,
+        "elapsedMs": 221.96099999999998,
+        "receiveLatencyUs": {
+          "max": 2087.208,
+          "mean": 1853.1861875,
+          "min": 1764.166,
+          "p50": 1834.1670000000001,
+          "p95": 1951.583,
+          "p99": 2087.208,
+          "samples": 32
+        },
+        "receiveTransactions": 32
+      },
+      "scenario": "sqlite-batch-complete",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "measuredDeliveries": 3200,
+        "payloadBytes": 1024,
+        "receiveBatchSize": 100,
+        "settlementMode": "batch",
+        "warmupOperations": 100
+      },
+      "result": {
+        "completeLatencyUs": {
+          "max": 1606.0,
+          "mean": 1453.2511874999998,
+          "min": 1365.125,
+          "p50": 1457.708,
+          "p95": 1485.625,
+          "p99": 1606.0,
+          "samples": 32
+        },
+        "completeTransactions": 32,
+        "completed": 3200,
+        "completedPerSecond": 29898.83458360449,
+        "elapsedMs": 107.02758299999999,
+        "receiveLatencyUs": {
+          "max": 2000.2079999999999,
+          "mean": 1885.0701874999995,
+          "min": 1807.4160000000002,
+          "p50": 1878.666,
+          "p95": 1973.3329999999999,
+          "p99": 2000.2079999999999,
+          "samples": 32
+        },
+        "receiveTransactions": 32
+      },
+      "scenario": "sqlite-batch-complete",
+      "sqliteVersion": "3.54.1"
+    }
+  ]
+}

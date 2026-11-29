@@ -26,6 +26,11 @@ const WATCHDOG: Duration = Duration::from_secs(120);
 
 async fn setup(path: &Path) -> (MessageStoreHandle, MessageStoreWorker, EntityName) {
     let (store, worker) = start_message_store(path.into()).await.unwrap();
+    let namespace = provision(&store).await;
+    (store, worker, namespace)
+}
+
+async fn provision(store: &MessageStoreHandle) -> EntityName {
     let namespace: EntityName = NAMESPACE.parse().unwrap();
     store.create_namespace(namespace.clone()).await.unwrap();
     for name in ["jobs", "warmup"] {
@@ -34,7 +39,7 @@ async fn setup(path: &Path) -> (MessageStoreHandle, MessageStoreWorker, EntityNa
             .await
             .unwrap();
     }
-    (store, worker, namespace)
+    namespace
 }
 
 async fn warmup(store: &MessageStoreHandle, ns: &EntityName, target: &str, drain: bool) {
@@ -96,62 +101,109 @@ async fn produce(
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "manual actor performance benchmark"]
 async fn benchmark_actor_publish_concurrency() {
-    let count = 12_800;
     for producers in [1, 4, 16, 32, 64] {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("spool.db");
-        let (store, worker, ns) = setup(&path).await;
-        warmup(&store, &ns, "jobs", false).await;
-        let barrier = Arc::new(Barrier::new(producers + 1));
-        let message = bench::message(bench::queue("jobs"), PAYLOAD);
-        let mut tasks = JoinSet::new();
-        for _ in 0..producers {
-            tasks.spawn(produce(
-                store.clone(),
-                ns.clone(),
-                message.clone(),
-                count / producers,
-                barrier.clone(),
-            ));
-        }
-        let (started, results) = timeout(WATCHDOG, async {
-            barrier.wait().await;
-            let started = Instant::now();
-            barrier.wait().await;
-            let mut results = Vec::with_capacity(producers);
-            while let Some(result) = tasks.join_next().await {
-                results.push(result.unwrap());
-            }
-            (started, results)
-        })
-        .await
-        .expect("actor publish benchmark exceeded watchdog");
-
-        let mut merged = Measurements::default();
-        let mut ids = HashSet::with_capacity(count);
-        let mut last = started;
-        for (samples, messages, finished) in results {
-            merged.merge(samples);
-            ids.extend(messages);
-            last = last.max(finished);
-        }
-        assert_eq!(ids.len(), count);
-        drop(store);
-        timeout(WATCHDOG, worker.join()).await.unwrap().unwrap();
-        let connection = Connection::open(path).unwrap();
-        assert_eq!(
-            bench::database_counts(&connection, "jobs"),
-            [count + WARMUP, count + WARMUP, 0, 0, 0]
-        );
-        bench::report(
-            "actor-publish-concurrency",
-            json!({
-                "producers": producers, "channelCapacity": STORE_CHANNEL_CAPACITY, "payloadBytes": PAYLOAD,
-                "warmupOperations": WARMUP, "measuredOperations": count
-            }),
-            merged.summary(last.duration_since(started)),
-        );
+        measure_actor_publish(producers, false, "actor-publish-concurrency").await;
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "manual actor group commit benchmark"]
+async fn benchmark_actor_publish_group_commit() {
+    for producers in [1, 4, 16, 32, 64] {
+        for grouped in [false, true] {
+            measure_actor_publish(producers, grouped, "actor-publish-group-commit").await;
+        }
+    }
+}
+
+async fn measure_actor_publish(producers: usize, grouped: bool, scenario: &str) {
+    let count = 12_800;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.db");
+    let (store, worker, ns, histogram) = if grouped {
+        let (store, worker, histogram) = group_commit::start_grouped_message_store(path.clone())
+            .await
+            .unwrap();
+        let ns = provision(&store).await;
+        (store, worker, ns, Some(histogram))
+    } else {
+        let (store, worker, ns) = setup(&path).await;
+        (store, worker, ns, None)
+    };
+    warmup(&store, &ns, "jobs", false).await;
+    let warmup_histogram = histogram.as_ref().map(|counts| *counts.lock().unwrap());
+    let barrier = Arc::new(Barrier::new(producers + 1));
+    let message = bench::message(bench::queue("jobs"), PAYLOAD);
+    let mut tasks = JoinSet::new();
+    for _ in 0..producers {
+        tasks.spawn(produce(
+            store.clone(),
+            ns.clone(),
+            message.clone(),
+            count / producers,
+            barrier.clone(),
+        ));
+    }
+    let (started, results) = timeout(WATCHDOG, async {
+        barrier.wait().await;
+        let started = Instant::now();
+        barrier.wait().await;
+        let mut results = Vec::with_capacity(producers);
+        while let Some(result) = tasks.join_next().await {
+            results.push(result.unwrap());
+        }
+        (started, results)
+    })
+    .await
+    .expect("actor publish benchmark exceeded watchdog");
+
+    let mut merged = Measurements::default();
+    let mut ids = HashSet::with_capacity(count);
+    let mut last = started;
+    for (samples, messages, finished) in results {
+        merged.merge(samples);
+        ids.extend(messages);
+        last = last.max(finished);
+    }
+    assert_eq!(ids.len(), count);
+    drop(store);
+    timeout(WATCHDOG, worker.join()).await.unwrap().unwrap();
+    let connection = Connection::open(path).unwrap();
+    assert_eq!(
+        bench::database_counts(&connection, "jobs"),
+        [count + WARMUP, count + WARMUP, 0, 0, 0]
+    );
+    let mut result = merged.summary(last.duration_since(started));
+    let mut configuration = json!({
+        "producers": producers, "channelCapacity": STORE_CHANNEL_CAPACITY, "payloadBytes": PAYLOAD,
+        "warmupOperations": WARMUP, "measuredOperations": count
+    });
+    if scenario == "actor-publish-group-commit" {
+        configuration["mode"] = json!(if grouped { "grouped" } else { "single" });
+        let sizes = if let (Some(counts), Some(warmup)) = (histogram, warmup_histogram) {
+            counts
+                .lock()
+                .unwrap()
+                .iter()
+                .zip(warmup)
+                .enumerate()
+                .filter(|(_, (total, warmup))| **total > *warmup)
+                .map(|(size, (total, warmup))| (size, total - warmup))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        } else {
+            std::collections::BTreeMap::from([(1, count)])
+        };
+        assert_eq!(
+            sizes
+                .iter()
+                .map(|(size, groups)| size * groups)
+                .sum::<usize>(),
+            count
+        );
+        result["publishTransactions"] = json!(sizes.values().sum::<usize>());
+        result["groupSize"] = json!(sizes);
+    }
+    bench::report(scenario, configuration, result);
 }
 
 struct Consumed {

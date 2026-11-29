@@ -272,6 +272,7 @@ impl From<StoreError> for ApiError {
             StoreError::Forbidden => Self::Forbidden,
             StoreError::LeaseLost => Self::LeaseLost,
             StoreError::InvalidReceiveLimit
+            | StoreError::InvalidCompleteBatch
             | StoreError::InvalidReceiveWait
             | StoreError::InvalidDeadLetterLimit
             | StoreError::InvalidPageLimit => Self::InvalidRequest,

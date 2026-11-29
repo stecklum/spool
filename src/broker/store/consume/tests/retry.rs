@@ -83,7 +83,7 @@ fn assert_empty(store: &mut SqliteMessageStore, ns: &EntityName, target: &Delive
 }
 
 #[test]
-fn store_migrates_v5_to_v8_preserving_existing_deliveries() {
+fn store_migrates_from_v5_preserving_existing_deliveries() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -158,7 +158,7 @@ fn store_migrates_v5_to_v8_preserving_existing_deliveries() {
             .connection
             .pragma_query_one::<i64>(None, "user_version")
             .unwrap(),
-        9
+        10
     );
     for (id, sql_id, previous) in &fixtures {
         assert!(delivery_state(&store.connection, *id).as_ref() == Some(previous));
@@ -813,4 +813,86 @@ fn message_store_actor_lists_dead_letters_in_target_scope() {
         .list_dead_letters(&namespace, &notifications, 100)
         .unwrap();
     assert!(notifications_list.is_empty());
+}
+
+#[test]
+fn optimized_recovery_preserves_delivery_semantics() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&dir.path().join("spool.db")).unwrap();
+    let ns: EntityName = "demo".parse().unwrap();
+    store.create_namespace(&ns).unwrap();
+    let target = create_topic(&mut store, &ns, &["audit", "notifications"]);
+    let audit = subscription_target("audit");
+    let (expiring, _) = publish_ttl_at(&mut store, &ns, &target, b"expiring", 100_000, 1_000);
+    let (retry, _) = publish_ttl_at(&mut store, &ns, &target, b"retry", 100_000, 60_000);
+    let (exhausted, _) = publish_ttl_at(&mut store, &ns, &target, b"exhausted", 100_000, 60_000);
+    let expiring_id = find_delivery(&store.connection, expiring, Some("audit"));
+    let retry_id = find_delivery(&store.connection, retry, Some("audit"));
+    let exhausted_id = find_delivery(&store.connection, exhausted, Some("audit"));
+    let sibling = find_delivery(&store.connection, expiring, Some("notifications"));
+    let token = LeaseToken::generate();
+    let conn = &store.connection;
+    for (id, attempts) in [(expiring_id, 5), (retry_id, 1)] {
+        conn.execute(
+            "UPDATE deliveries SET state='leased', lease_token=?1, lease_expires_at_unix_ms=101000,
+                 lease_owner_application='worker', attempt_count=?2 WHERE id=?3",
+            params![
+                token.as_bytes().as_slice(),
+                attempts,
+                delivery_id_to_sql(id).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "UPDATE deliveries SET attempt_count=5 WHERE id=?1",
+        [delivery_id_to_sql(exhausted_id).unwrap()],
+    )
+    .unwrap();
+    for (sql, index) in [
+        (
+            include_str!("../../scripts/expire_deliveries.sql"),
+            "deliveries_active_ttl",
+        ),
+        (
+            include_str!("../../scripts/dead_letter_exhausted.sql"),
+            "deliveries_exhausted",
+        ),
+    ] {
+        for (kind, name, subscription) in
+            [("queue", "jobs", None), ("topic", "work", Some("audit"))]
+        {
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(params!["demo", kind, name, subscription, 101_000], |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(plan.iter().any(|row| row.contains(index)), "{plan:?}");
+            println!("SQLite {} {kind} {index}: {plan:?}", rusqlite::version());
+        }
+    }
+    assert_empty(&mut store, &ns, &audit, 101_000);
+    let conn = &store.connection;
+    assert_dead_letter(conn, expiring_id, 5, DeadLetterReason::TtlExpired, 101_000);
+    assert_dead_letter(
+        conn,
+        exhausted_id,
+        5,
+        DeadLetterReason::MaxAttemptsExceeded,
+        101_000,
+    );
+    assert!(assert_available(conn, retry_id, 1) > 101_000);
+    assert_available(conn, sibling, 0);
+    let owners: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM deliveries WHERE lease_owner_application IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(owners, 0);
 }

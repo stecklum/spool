@@ -141,6 +141,18 @@ impl LeaseSettlement {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompleteStatus {
+    Completed,
+    LeaseLost,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompleteResult {
+    pub(crate) delivery_id: DeliveryId,
+    pub(crate) status: CompleteStatus,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Lease {
     token: LeaseToken,

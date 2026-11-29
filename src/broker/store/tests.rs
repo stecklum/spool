@@ -59,7 +59,7 @@ fn store_initializes_wal_and_schema_version() {
         ("synchronous", 2_i64),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
-        ("user_version", 9),
+        ("user_version", 10),
     ] {
         let actual: i64 = connection.pragma_query_one(None, setting).unwrap();
         assert_eq!(actual, expected, "{setting}");
@@ -79,7 +79,7 @@ fn store_initializes_wal_and_schema_version() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     drop(store);
 
     let connection = Connection::open(&path).unwrap();
@@ -202,7 +202,7 @@ fn store_migrates_v6_to_v7_registering_existing_namespaces() {
             connection
                 .pragma_query_one::<i64>(None, "user_version")
                 .unwrap(),
-            9
+            10
         );
         let names = connection
             .prepare("SELECT name FROM namespaces ORDER BY name")
@@ -250,7 +250,7 @@ fn snapshot_rows(connection: &Connection, sql: &str) -> Vec<Vec<rusqlite::types:
 }
 
 #[test]
-fn store_migrates_v7_to_v8_without_changing_broker_data() {
+fn store_migrates_from_v7_without_changing_broker_data() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let mut connection = version_six_database(&path);
@@ -284,7 +284,7 @@ fn store_migrates_v7_to_v8_without_changing_broker_data() {
         connection
             .pragma_query_one::<i64>(None, "user_version")
             .unwrap(),
-        9
+        10
     );
     assert_eq!(broker_data_snapshot(connection), before);
     assert_eq!(snapshot_rows(connection, namespaces_sql), namespaces);
@@ -386,7 +386,7 @@ fn store_migrates_v1_to_v8_without_losing_messages() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     for table in [
         "messages",
         "queues",
@@ -474,7 +474,7 @@ fn store_migrates_v2_to_v8_without_losing_existing_data() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     for sql in [
         "SELECT COUNT(*) FROM deliveries",
         "SELECT COUNT(*) FROM publish_deduplication",
@@ -1016,7 +1016,7 @@ fn benchmark_single_message_commits() {
 }
 
 #[test]
-fn store_migrates_v8_to_v9_preserving_existing_deliveries() {
+fn store_migrates_from_v8_preserving_existing_deliveries() {
     use crate::broker::security::{
         ApiKey, ApiKeyIdentity, Principal,
         authorization::{AuthorizationPolicy, ConsumerAccess},
@@ -1024,38 +1024,7 @@ fn store_migrates_v8_to_v9_preserving_existing_deliveries() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("spool.db");
-    let mut connection = version_six_database(&path);
-    let tx = connection.transaction().unwrap();
-    tx.execute_batch(include_str!("migrations/007_namespaces.sql"))
-        .unwrap();
-    tx.execute_batch(include_str!("migrations/008_api_keys.sql"))
-        .unwrap();
-    tx.pragma_update(None, "user_version", 8).unwrap();
-    let token = crate::broker::delivery::LeaseToken::generate();
-    tx.execute_batch(
-        "INSERT INTO namespaces VALUES ('demo');
-         INSERT INTO queues VALUES ('demo', 'jobs');
-         INSERT INTO messages
-             (id, namespace, target_kind, target_name, subject, content_type, payload, headers_json, accepted_at_unix_ms)
-         VALUES (1, 'demo', 'queue', 'jobs', 'work.started', 'text/plain', X'01', '[]', 1000),
-                (2, 'demo', 'queue', 'jobs', 'work.started', 'text/plain', X'02', '[]', 1000),
-                (3, 'demo', 'queue', 'jobs', 'work.started', 'text/plain', X'03', '[]', 1000),
-                (4, 'demo', 'queue', 'jobs', 'work.started', 'text/plain', X'04', '[]', 1000);
-         INSERT INTO deliveries
-             (id, namespace, message_id, target_kind, target_name, state, attempt_count, available_at_unix_ms,
-              completed_at_unix_ms, dead_letter_reason, dead_lettered_at_unix_ms)
-         VALUES (1, 'demo', 1, 'queue', 'jobs', 'available', 0, 90000, NULL, NULL, NULL),
-                (3, 'demo', 3, 'queue', 'jobs', 'completed', 1, 1000, 1100, NULL, NULL),
-                (4, 'demo', 4, 'queue', 'jobs', 'dead_lettered', 5, 1000, NULL, 'max_attempts', 2000);",
-    ).unwrap();
-    tx.execute(
-        "INSERT INTO deliveries
-             (id, namespace, message_id, target_kind, target_name, state, attempt_count, available_at_unix_ms,
-              lease_token, lease_expires_at_unix_ms)
-         VALUES (2, 'demo', 2, 'queue', 'jobs', 'leased', 1, 1000, ?1, 31000)",
-        [token.as_bytes().as_slice()],
-    ).unwrap();
-    tx.commit().unwrap();
+    let (connection, token) = version_eight_delivery_database(&path);
     let before = broker_data_snapshot(&connection);
     drop(connection);
 
@@ -1065,7 +1034,7 @@ fn store_migrates_v8_to_v9_preserving_existing_deliveries() {
             .connection
             .pragma_query_one::<i64>(None, "user_version")
             .unwrap(),
-        9
+        10
     );
     assert_eq!(broker_data_snapshot(&store.connection), before);
     assert_eq!(
@@ -1112,4 +1081,85 @@ fn store_migrates_v8_to_v9_preserving_existing_deliveries() {
     assert_eq!(recovered.deliveries[0].id(), id);
     assert_eq!(recovered.deliveries[0].attempt_count().get(), 2);
     assert_ne!(recovered.deliveries[0].lease().token(), token);
+}
+
+fn version_eight_delivery_database(
+    path: &Path,
+) -> (Connection, crate::broker::delivery::LeaseToken) {
+    let mut connection = version_six_database(path);
+    let tx = connection.transaction().unwrap();
+    tx.execute_batch(include_str!("migrations/007_namespaces.sql"))
+        .unwrap();
+    tx.execute_batch(include_str!("migrations/008_api_keys.sql"))
+        .unwrap();
+    tx.pragma_update(None, "user_version", 8).unwrap();
+    let token = crate::broker::delivery::LeaseToken::generate();
+    tx.execute_batch(
+        "INSERT INTO namespaces VALUES ('demo');
+         INSERT INTO queues VALUES ('demo', 'jobs');
+         INSERT INTO messages
+             (id, namespace, target_kind, target_name, subject, content_type, payload, headers_json, accepted_at_unix_ms)
+         VALUES (1, 'demo', 'queue', 'jobs', 'work.started', 'text/plain', X'01', '[]', 1000),
+                (2, 'demo', 'queue', 'jobs', 'work.started', 'text/plain', X'02', '[]', 1000),
+                (3, 'demo', 'queue', 'jobs', 'work.started', 'text/plain', X'03', '[]', 1000),
+                (4, 'demo', 'queue', 'jobs', 'work.started', 'text/plain', X'04', '[]', 1000);
+         INSERT INTO deliveries
+             (id, namespace, message_id, target_kind, target_name, state, attempt_count, available_at_unix_ms,
+              completed_at_unix_ms, dead_letter_reason, dead_lettered_at_unix_ms)
+         VALUES (1, 'demo', 1, 'queue', 'jobs', 'available', 0, 90000, NULL, NULL, NULL),
+                (3, 'demo', 3, 'queue', 'jobs', 'completed', 1, 1000, 1100, NULL, NULL),
+                (4, 'demo', 4, 'queue', 'jobs', 'dead_lettered', 5, 1000, NULL, 'max_attempts', 2000);",
+    ).unwrap();
+    tx.execute(
+        "INSERT INTO deliveries
+             (id, namespace, message_id, target_kind, target_name, state, attempt_count, available_at_unix_ms,
+              lease_token, lease_expires_at_unix_ms)
+         VALUES (2, 'demo', 2, 'queue', 'jobs', 'leased', 1, 1000, ?1, 31000)",
+        [token.as_bytes().as_slice()],
+    ).unwrap();
+    tx.commit().unwrap();
+    (connection, token)
+}
+
+#[test]
+fn migration_010_backfills_delivery_expiration() {
+    use rusqlite::types::Value::{Integer, Null, Text};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spool.db");
+    let (mut connection, _) = version_eight_delivery_database(&path);
+    let tx = connection.transaction().unwrap();
+    tx.execute_batch(include_str!("migrations/009_lease_ownership.sql"))
+        .unwrap();
+    tx.execute_batch(
+        "UPDATE messages SET ttl_ms = 60000, expires_at_unix_ms = 61000 WHERE id <> 1;
+         UPDATE deliveries SET lease_owner_application = 'worker' WHERE state = 'leased';",
+    )
+    .unwrap();
+    tx.pragma_update(None, "user_version", 9).unwrap();
+    tx.commit().unwrap();
+    let before = broker_data_snapshot(&connection);
+    drop(connection);
+
+    let store = SqliteMessageStore::open(&path).unwrap();
+    assert_eq!(
+        store
+            .connection
+            .pragma_query_one::<i64>(None, "user_version")
+            .unwrap(),
+        10
+    );
+    assert_eq!(broker_data_snapshot(&store.connection), before);
+    assert_eq!(
+        snapshot_rows(
+            &store.connection,
+            "SELECT lease_owner_application, message_expires_at_unix_ms FROM deliveries ORDER BY id"
+        ),
+        [
+            vec![Null, Null],
+            vec![Text("worker".into()), Integer(61_000)],
+            vec![Null, Integer(61_000)],
+            vec![Null, Integer(61_000)],
+        ],
+    );
 }

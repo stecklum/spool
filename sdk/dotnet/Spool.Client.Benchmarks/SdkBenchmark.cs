@@ -43,6 +43,7 @@ internal sealed class SdkBenchmark(BenchmarkOptions options, ISpoolClient produc
         var empty = new OperationSamples();
         var complete = new OperationSamples();
         var lifecycle = new OperationSamples();
+        var settlementBatchSizes = new int[17];
         foreach (var result in results)
         {
             publish.Merge(result.Publish);
@@ -50,6 +51,8 @@ internal sealed class SdkBenchmark(BenchmarkOptions options, ISpoolClient produc
             empty.Merge(result.EmptyReceive);
             complete.Merge(result.Complete);
             lifecycle.Merge(result.Lifecycle);
+            for (int size = 1; size < settlementBatchSizes.Length; size++)
+                settlementBatchSizes[size] += result.SettlementBatchSizes[size];
         }
 
         int retriedDeliveries = results.Sum(result => result.Retried);
@@ -59,10 +62,10 @@ internal sealed class SdkBenchmark(BenchmarkOptions options, ISpoolClient produc
 
         return new
         {
-            chapter = 56,
+            chapter = 57,
             scenario = "sdk-end-to-end",
             configuration = new { options.Producers, options.Consumers, options.BatchSize, options.PayloadBytes,
-                options.DurationSeconds, options.DrainSeconds, warmupOperations = 1, maxCorrelationEntries = MaxCorrelationEntries },
+                options.DurationSeconds, options.DrainSeconds, options.SettlementMode, warmupOperations = 1, maxCorrelationEntries = MaxCorrelationEntries },
             result = new
             {
                 measurementMs = duration.TotalMilliseconds,
@@ -71,11 +74,18 @@ internal sealed class SdkBenchmark(BenchmarkOptions options, ISpoolClient produc
                 outstandingCorrelations = _correlations.Count,
                 droppedCorrelations = results.Sum(result => result.CorrelationCapacity),
                 retriedDeliveries,
+                completeRequests = settlementBatchSizes.Sum(),
+                completedDeliveries = complete.Deliveries,
+                leaseLost = results.Sum(result => result.LeaseLost),
+                settlementRateLimits = results.Sum(result => result.SettlementRateLimits),
+                settlementBatchSize = Enumerable.Range(1, 16).Where(size => settlementBatchSizes[size] != 0)
+                    .ToDictionary(size => size, size => settlementBatchSizes[size]),
                 publish = publish.Summary(duration),
                 receive = receive.Summary(duration),
                 emptyReceive = empty.Summary(duration),
                 complete = complete.Summary(duration),
-                lifecycle = lifecycle.Summary(duration)
+                lifecycle = lifecycle.Summary(duration),
+                lifecycleIncludingDrainLatencyUs = lifecycle.CombinedLatency()
             }
         };
     }
@@ -165,11 +175,16 @@ internal sealed class SdkBenchmark(BenchmarkOptions options, ISpoolClient produc
                 }
                 Record(batch.Count > 0 ? output.Receive : output.EmptyReceive, started, before, Stopwatch.GetTimestamp(), batch.Count);
 
-                foreach (var delivery in batch)
+                output.Retried += batch.Count(delivery => delivery.AttemptCount != 1);
+                if (options.SettlementMode == "batch")
                 {
-                    if (delivery.AttemptCount != 1)
-                        output.Retried++;
-                    await CompleteAsync(output, started, delivery, slots, abort);
+                    if (batch.Count != 0)
+                        await SettleAsync(output, started, batch, slots, abort);
+                }
+                else
+                {
+                    foreach (var delivery in batch)
+                        await SettleAsync(output, started, [delivery], slots, abort);
                 }
             }
         }
@@ -177,42 +192,79 @@ internal sealed class SdkBenchmark(BenchmarkOptions options, ISpoolClient produc
         return output;
     }
 
-    private async Task CompleteAsync(TaskSamples output, long started, LeasedMessage delivery,
+    private async Task SettleAsync(TaskSamples output, long started, IReadOnlyList<LeasedMessage> deliveries,
         SemaphoreSlim slots, CancellationToken abort)
     {
-        var correlation = delivery.Message.CorrelationId;
-        bool tracked = correlation is not null && _correlations.ContainsKey(correlation);
-        if (!tracked)
-            output.Uncorrelated++;
+        foreach (var delivery in deliveries)
+        {
+            if (delivery.Message.CorrelationId is not { } correlation || !_correlations.ContainsKey(correlation))
+                output.Uncorrelated++;
+        }
+        var leases = deliveries.Select(delivery => delivery.Lease).ToArray();
+        var earliestExpiry = leases.Min(lease => lease.ExpiresAt);
 
         for (int attempt = 1; !abort.IsCancellationRequested; attempt++)
         {
             long before = Stopwatch.GetTimestamp();
-            try { await consumer.CompleteAsync(delivery.Lease, abort); }
+            IReadOnlyList<CompleteResult> results;
+            try
+            {
+                if (options.SettlementMode == "batch")
+                    results = await consumer.CompleteBatchAsync(leases, abort);
+                else
+                {
+                    await consumer.CompleteAsync(leases[0], abort);
+                    results = [new(leases[0].DeliveryId, CompleteStatus.Completed)];
+                }
+            }
             catch (SpoolRateLimitedException error)
             {
+                output.SettlementBatchSizes[leases.Length]++;
+                output.SettlementRateLimits++;
                 output.Complete.Error(error);
                 var delay = RateLimitDelay(error);
-                if (attempt >= 3 || DateTimeOffset.UtcNow + delay + TimeSpan.FromSeconds(1) >= delivery.Lease.ExpiresAt)
+                if (attempt >= 3 || DateTimeOffset.UtcNow + delay + TimeSpan.FromSeconds(1) >= earliestExpiry)
                     return;
                 await Task.Delay(delay, abort);
                 continue;
             }
             catch (SpoolException error)
             {
+                if (error.Outcome != SpoolFailureOutcome.NotSubmitted)
+                    output.SettlementBatchSizes[leases.Length]++;
+                if (error is SpoolLeaseLostException)
+                    output.LeaseLost++;
                 output.Complete.Error(error);
                 if (error is SpoolAuthenticationException or SpoolForbiddenException)
                     throw;
                 return;
             }
-
-            long finished = Stopwatch.GetTimestamp();
-            Record(output.Complete, started, before, finished, 1);
-            if (tracked && _correlations.TryRemove(correlation!, out long sent))
+            catch (SpoolOperationCanceledException error)
             {
-                slots.Release();
-                Record(output.Lifecycle, started, sent, finished, 1);
+                if (error.Outcome != SpoolFailureOutcome.NotSubmitted)
+                    output.SettlementBatchSizes[leases.Length]++;
+                throw;
             }
+
+            output.SettlementBatchSizes[leases.Length]++;
+            long finished = Stopwatch.GetTimestamp();
+            int completed = 0;
+            for (int index = 0; index < results.Count; index++)
+            {
+                if (results[index].Status == CompleteStatus.LeaseLost)
+                {
+                    output.LeaseLost++;
+                    continue;
+                }
+                completed++;
+                if (deliveries[index].Message.CorrelationId is { } correlation
+                    && _correlations.TryRemove(correlation, out long sent))
+                {
+                    slots.Release();
+                    Record(output.Lifecycle, started, sent, finished, 1);
+                }
+            }
+            Record(output.Complete, started, before, finished, completed);
             return;
         }
     }
@@ -251,6 +303,9 @@ internal sealed class TaskSamples
     internal int CorrelationCapacity { get; set; }
     internal int Retried { get; set; }
     internal int Uncorrelated { get; set; }
+    internal int LeaseLost { get; set; }
+    internal int SettlementRateLimits { get; set; }
+    internal int[] SettlementBatchSizes { get; } = new int[17];
 }
 
 internal sealed class OperationSamples
@@ -260,6 +315,10 @@ internal sealed class OperationSamples
     private readonly Dictionary<string, int> _errors = new(StringComparer.Ordinal);
     private int _measurementDeliveries;
     private int _drainDeliveries;
+
+    internal int Deliveries => _measurementDeliveries + _drainDeliveries;
+
+    internal object? CombinedLatency() => Latencies([.. _measurement, .. _drain]);
 
     internal void Record(TimeSpan duration, bool inMeasurement, int deliveries)
     {

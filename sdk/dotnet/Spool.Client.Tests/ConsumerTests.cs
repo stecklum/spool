@@ -402,6 +402,8 @@ public sealed class ConsumerTests
             Renew?.Invoke(lease, cancellationToken) ?? throw new InvalidOperationException("Unexpected Renew");
         public Task CompleteAsync(LeaseHandle lease, CancellationToken cancellationToken = default) =>
             Complete?.Invoke(lease, cancellationToken) ?? throw new InvalidOperationException("Unexpected Complete");
+        public Task<IReadOnlyList<CompleteResult>> CompleteBatchAsync(IReadOnlyList<LeaseHandle> leases,
+            CancellationToken cancellationToken = default) => throw new InvalidOperationException("Unexpected CompleteBatch");
         public Task AbandonAsync(LeaseHandle lease, CancellationToken cancellationToken = default) =>
             Abandon?.Invoke(lease, cancellationToken) ?? throw new InvalidOperationException("Unexpected Abandon");
     }

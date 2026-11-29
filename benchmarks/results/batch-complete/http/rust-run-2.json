@@ -1,0 +1,192 @@
+{
+  "run": 2,
+  "environment": {
+    "measuredAtUtc": "2026-11-28T22:48:33.278039+00:00",
+    "gitCommit": "20cc42225f5b51186ae5e07b1187628967359071",
+    "hardware": {
+      "cpu": "Apple M4 Pro",
+      "logicalCpuCount": 14,
+      "ramBytes": 25769803776
+    },
+    "os": {
+      "name": "Darwin",
+      "version": "27.2.1",
+      "architecture": "arm64"
+    },
+    "rust": "rustc 1.99.0 (b940084d7 2026-09-28)",
+    "dotnet": "10.0.404",
+    "temporaryFilesystem": "apfs",
+    "build": "release",
+    "tokio": "current_thread",
+    "journalMode": "wal",
+    "synchronous": "full",
+    "checkpoint": "SQLite automatic default"
+  },
+  "completed": true,
+  "results": [
+    {
+      "chapter": 56,
+      "configuration": {
+        "authentication": "api-key",
+        "batchSize": 16,
+        "payloadBytes": 1024,
+        "preparedDeliveries": 640,
+        "profile": "standard",
+        "settlementMode": "single",
+        "warmupDeliveries": 16
+      },
+      "result": {
+        "completeLatencyUs": {
+          "max": 1005083.041,
+          "mean": 50716.835810937504,
+          "min": 251.125,
+          "p50": 514.375,
+          "p95": 1397.791,
+          "p99": 1004499.7499999999,
+          "samples": 640
+        },
+        "completeRequests": 672,
+        "completed": 640,
+        "completedPerSecond": 19.64304610578184,
+        "elapsedMs": 32581.50475,
+        "receiveLatencyUs": {
+          "max": 5724.75,
+          "mean": 2977.5603499999997,
+          "min": 1879.291,
+          "p50": 2719.083,
+          "p95": 4277.291,
+          "p99": 5724.75,
+          "samples": 40
+        },
+        "receiveRateLimits": 0,
+        "receiveRequests": 40,
+        "settlementRateLimits": 32
+      },
+      "scenario": "http-batch-complete",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "authentication": "api-key",
+        "batchSize": 16,
+        "payloadBytes": 1024,
+        "preparedDeliveries": 640,
+        "profile": "standard",
+        "settlementMode": "batch",
+        "warmupDeliveries": 16
+      },
+      "result": {
+        "completeLatencyUs": {
+          "max": 1005983.541,
+          "mean": 51399.37087500001,
+          "min": 636.666,
+          "p50": 1087.3339999999998,
+          "p95": 2941.916,
+          "p99": 1005983.541,
+          "samples": 40
+        },
+        "completeRequests": 42,
+        "completed": 640,
+        "completedPerSecond": 300.5039193420886,
+        "elapsedMs": 2129.755916,
+        "receiveLatencyUs": {
+          "max": 5379.125,
+          "mean": 1808.855225,
+          "min": 888.625,
+          "p50": 1500.666,
+          "p95": 4015.0000000000005,
+          "p99": 5379.125,
+          "samples": 40
+        },
+        "receiveRateLimits": 0,
+        "receiveRequests": 40,
+        "settlementRateLimits": 2
+      },
+      "scenario": "http-batch-complete",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "authentication": "api-key",
+        "batchSize": 16,
+        "payloadBytes": 1024,
+        "preparedDeliveries": 640,
+        "profile": "capacity",
+        "settlementMode": "single",
+        "warmupDeliveries": 16
+      },
+      "result": {
+        "completeLatencyUs": {
+          "max": 519.8340000000001,
+          "mean": 153.92482031250003,
+          "min": 136.041,
+          "p50": 152.75,
+          "p95": 162.5,
+          "p99": 183.667,
+          "samples": 640
+        },
+        "completeRequests": 640,
+        "completed": 640,
+        "completedPerSecond": 5237.346219649128,
+        "elapsedMs": 122.199292,
+        "receiveLatencyUs": {
+          "max": 667.333,
+          "mean": 582.5197499999999,
+          "min": 549.625,
+          "p50": 579.208,
+          "p95": 627.0409999999999,
+          "p99": 667.333,
+          "samples": 40
+        },
+        "receiveRateLimits": 0,
+        "receiveRequests": 40,
+        "settlementRateLimits": 0
+      },
+      "scenario": "http-batch-complete",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "authentication": "api-key",
+        "batchSize": 16,
+        "payloadBytes": 1024,
+        "preparedDeliveries": 640,
+        "profile": "capacity",
+        "settlementMode": "batch",
+        "warmupDeliveries": 16
+      },
+      "result": {
+        "completeLatencyUs": {
+          "max": 440.209,
+          "mean": 423.11052499999994,
+          "min": 397.33299999999997,
+          "p50": 423.66700000000003,
+          "p95": 439.25,
+          "p99": 440.209,
+          "samples": 40
+        },
+        "completeRequests": 40,
+        "completed": 640,
+        "completedPerSecond": 15958.789617570548,
+        "elapsedMs": 40.103291999999996,
+        "receiveLatencyUs": {
+          "max": 605.0,
+          "mean": 569.9447749999999,
+          "min": 547.917,
+          "p50": 568.792,
+          "p95": 593.875,
+          "p99": 605.0,
+          "samples": 40
+        },
+        "receiveRateLimits": 0,
+        "receiveRequests": 40,
+        "settlementRateLimits": 0
+      },
+      "scenario": "http-batch-complete",
+      "sqliteVersion": "3.54.1"
+    }
+  ]
+}

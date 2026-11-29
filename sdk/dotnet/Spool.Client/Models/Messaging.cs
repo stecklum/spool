@@ -112,6 +112,14 @@ public sealed class LeaseHandle
     public override string ToString() => $"Lease {DeliveryId} (token redacted)";
 }
 
+public enum CompleteStatus
+{
+    Completed,
+    LeaseLost
+}
+
+public sealed record CompleteResult(string DeliveryId, CompleteStatus Status);
+
 public sealed record LeasedMessage(
     DeliveryTarget Target,
     LeaseHandle Lease,

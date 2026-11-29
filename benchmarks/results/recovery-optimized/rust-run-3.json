@@ -1,0 +1,300 @@
+{
+  "run": 3,
+  "environment": {
+    "measuredAtUtc": "2026-11-28T22:32:37.012324+00:00",
+    "gitCommit": "20cc42225f5b51186ae5e07b1187628967359071",
+    "hardware": {
+      "cpu": "Apple M4 Pro",
+      "logicalCpuCount": 14,
+      "ramBytes": 25769803776
+    },
+    "os": {
+      "name": "Darwin",
+      "version": "27.2.1",
+      "architecture": "arm64"
+    },
+    "rust": "rustc 1.99.0 (b940084d7 2026-09-28)",
+    "dotnet": "10.0.404",
+    "temporaryFilesystem": "apfs",
+    "build": "release",
+    "tokio": "current_thread",
+    "journalMode": "wal",
+    "synchronous": "full",
+    "checkpoint": "SQLite automatic default"
+  },
+  "completed": true,
+  "results": [
+    {
+      "chapter": 56,
+      "configuration": {
+        "available": 1000,
+        "batchSize": 16,
+        "expiredTtl": 0,
+        "historicalCompleted": 0,
+        "measuredDeliveries": 1000,
+        "payloadBytes": 1024,
+        "warmupOperations": 100
+      },
+      "result": {
+        "completeLatencyUs": {
+          "max": 643.0840000000001,
+          "mean": 53.140432999999994,
+          "min": 41.166,
+          "p50": 50.042,
+          "p95": 64.75,
+          "p99": 93.417,
+          "samples": 1000
+        },
+        "completed": 1000,
+        "completedPerSecond": 11827.770021454748,
+        "elapsedMs": 84.546791,
+        "firstRecoveryReceiveUs": null,
+        "receiveLatencyUs": {
+          "max": 604.1659999999999,
+          "mean": 494.82211111111127,
+          "min": 291.0,
+          "p50": 487.875,
+          "p95": 576.9590000000001,
+          "p99": 604.1659999999999,
+          "samples": 63
+        },
+        "receiveTransactions": 63
+      },
+      "scenario": "sqlite-receive-with-large-backlog",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "available": 10000,
+        "batchSize": 16,
+        "expiredTtl": 0,
+        "historicalCompleted": 0,
+        "measuredDeliveries": 1000,
+        "payloadBytes": 1024,
+        "warmupOperations": 100
+      },
+      "result": {
+        "completeLatencyUs": {
+          "max": 449.20799999999997,
+          "mean": 44.63470299999998,
+          "min": 37.459,
+          "p50": 44.125,
+          "p95": 49.875,
+          "p99": 54.666999999999994,
+          "samples": 1000
+        },
+        "completed": 1000,
+        "completedPerSecond": 13788.63402896992,
+        "elapsedMs": 72.5235,
+        "firstRecoveryReceiveUs": null,
+        "receiveLatencyUs": {
+          "max": 985.3749999999999,
+          "mean": 440.5602063492064,
+          "min": 271.0,
+          "p50": 422.584,
+          "p95": 514.875,
+          "p99": 985.3749999999999,
+          "samples": 63
+        },
+        "receiveTransactions": 63
+      },
+      "scenario": "sqlite-receive-with-large-backlog",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "available": 1000,
+        "batchSize": 16,
+        "expiredTtl": 0,
+        "historicalCompleted": 10000,
+        "measuredDeliveries": 1000,
+        "payloadBytes": 1024,
+        "warmupOperations": 100
+      },
+      "result": {
+        "completeLatencyUs": {
+          "max": 456.959,
+          "mean": 51.33713400000001,
+          "min": 40.417,
+          "p50": 49.542,
+          "p95": 60.541000000000004,
+          "p99": 69.75,
+          "samples": 1000
+        },
+        "completed": 1000,
+        "completedPerSecond": 12701.161310362553,
+        "elapsedMs": 78.73295800000001,
+        "firstRecoveryReceiveUs": null,
+        "receiveLatencyUs": {
+          "max": 534.917,
+          "mean": 432.14214285714286,
+          "min": 269.5,
+          "p50": 427.917,
+          "p95": 491.709,
+          "p99": 534.917,
+          "samples": 63
+        },
+        "receiveTransactions": 63
+      },
+      "scenario": "sqlite-receive-with-large-backlog",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "available": 1000,
+        "batchSize": 16,
+        "expiredTtl": 10000,
+        "historicalCompleted": 0,
+        "measuredDeliveries": 1000,
+        "payloadBytes": 1024,
+        "warmupOperations": 100
+      },
+      "result": {
+        "completeLatencyUs": {
+          "max": 5528.042,
+          "mean": 51.476709,
+          "min": 37.75,
+          "p50": 45.041,
+          "p95": 53.542,
+          "p99": 66.708,
+          "samples": 1000
+        },
+        "completed": 1000,
+        "completedPerSecond": 9773.109159188829,
+        "elapsedMs": 102.32158299999999,
+        "firstRecoveryReceiveUs": 24513.541999999998,
+        "receiveLatencyUs": {
+          "max": 482.75,
+          "mean": 422.448177419355,
+          "min": 297.20799999999997,
+          "p50": 420.875,
+          "p95": 452.66700000000003,
+          "p99": 482.75,
+          "samples": 62
+        },
+        "receiveTransactions": 63
+      },
+      "scenario": "sqlite-receive-with-large-backlog",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "measuredOperations": 5000,
+        "payloadBytes": 128,
+        "warmupOperations": 100
+      },
+      "result": {
+        "deliveries": 5000,
+        "deliveriesPerSecond": 12113.15136957346,
+        "elapsedMs": 412.7745,
+        "latencyUs": {
+          "max": 383.625,
+          "mean": 82.49388120000002,
+          "min": 68.125,
+          "p50": 78.54199999999999,
+          "p95": 98.375,
+          "p99": 123.79200000000002,
+          "samples": 5000
+        },
+        "messages": 5000,
+        "messagesPerSecond": 12113.15136957346,
+        "operations": 5000,
+        "operationsPerSecond": 12113.15136957346,
+        "payloadMiBPerSecond": 1.4786561730436352
+      },
+      "scenario": "sqlite-publish-payload-sizes",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "measuredOperations": 5000,
+        "payloadBytes": 1024,
+        "warmupOperations": 100
+      },
+      "result": {
+        "deliveries": 5000,
+        "deliveriesPerSecond": 11220.303363342035,
+        "elapsedMs": 445.62075,
+        "latencyUs": {
+          "max": 4591.3330000000005,
+          "mean": 89.06628600000006,
+          "min": 68.125,
+          "p50": 82.708,
+          "p95": 102.959,
+          "p99": 127.417,
+          "samples": 5000
+        },
+        "messages": 5000,
+        "messagesPerSecond": 11220.303363342035,
+        "operations": 5000,
+        "operationsPerSecond": 11220.303363342035,
+        "payloadMiBPerSecond": 10.957327503263706
+      },
+      "scenario": "sqlite-publish-payload-sizes",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "measuredOperations": 5000,
+        "payloadBytes": 65536,
+        "warmupOperations": 100
+      },
+      "result": {
+        "deliveries": 5000,
+        "deliveriesPerSecond": 4294.826065986566,
+        "elapsedMs": 1164.1915,
+        "latencyUs": {
+          "max": 9970.5,
+          "mean": 232.7774120000001,
+          "min": 130.125,
+          "p50": 151.042,
+          "p95": 187.875,
+          "p99": 3531.4159999999997,
+          "samples": 5000
+        },
+        "messages": 5000,
+        "messagesPerSecond": 4294.826065986566,
+        "operations": 5000,
+        "operationsPerSecond": 4294.826065986566,
+        "payloadMiBPerSecond": 268.4266291241604
+      },
+      "scenario": "sqlite-publish-payload-sizes",
+      "sqliteVersion": "3.54.1"
+    },
+    {
+      "chapter": 56,
+      "configuration": {
+        "measuredOperations": 1000,
+        "payloadBytes": 262144,
+        "warmupOperations": 100
+      },
+      "result": {
+        "deliveries": 1000,
+        "deliveriesPerSecond": 1541.0316022139934,
+        "elapsedMs": 648.915959,
+        "latencyUs": {
+          "max": 5940.542,
+          "mean": 648.8314910000004,
+          "min": 296.792,
+          "p50": 332.834,
+          "p95": 4625.667,
+          "p99": 4858.292,
+          "samples": 1000
+        },
+        "messages": 1000,
+        "messagesPerSecond": 1541.0316022139934,
+        "operations": 1000,
+        "operationsPerSecond": 1541.0316022139934,
+        "payloadMiBPerSecond": 385.25790055349836
+      },
+      "scenario": "sqlite-publish-payload-sizes",
+      "sqliteVersion": "3.54.1"
+    }
+  ]
+}

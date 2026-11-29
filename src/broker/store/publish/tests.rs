@@ -119,7 +119,8 @@ fn publishing_to_queue_creates_exactly_one_delivery() {
             "queue",
             "exports",
             Option::<&str>::None,
-            available_at
+            available_at,
+            None::<i64>
         ],
     );
     assert!(
@@ -186,7 +187,8 @@ fn topic_publish_creates_deliveries_only_for_matching_subscriptions() {
             "topic",
             "work",
             "audit",
-            available_at
+            available_at,
+            None::<i64>
         ],
     );
     assert!(
@@ -201,7 +203,8 @@ fn topic_publish_creates_deliveries_only_for_matching_subscriptions() {
             "topic",
             "work",
             "missing",
-            available_at
+            available_at,
+            None::<i64>
         ],
     );
     assert!(
@@ -222,7 +225,8 @@ fn topic_publish_creates_deliveries_only_for_matching_subscriptions() {
             "topic",
             "other",
             "other-audit",
-            available_at
+            available_at,
+            None::<i64>
         ],
     );
     assert!(
@@ -685,4 +689,151 @@ fn publish_preserves_original_ttl_across_deduplication_and_restart() {
         .unwrap();
     assert_eq!(fetched.accepted_at(), low_level.accepted_at());
     assert!(fetched.message() == &original);
+}
+
+#[test]
+fn delivery_expiration_remains_consistent() {
+    use crate::broker::message::MessageTtl;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&dir.path().join("spool.db")).unwrap();
+    let ns: EntityName = "demo".parse().unwrap();
+    store.create_namespace(&ns).unwrap();
+    let queue = PublishTarget::Queue("jobs".parse().unwrap());
+    store
+        .create_entity(&EntityKey::new(ns.clone(), queue.clone()))
+        .unwrap();
+    let topic = create_topic(&mut store, &ns, "work", &[("a", &["*"]), ("b", &["*"])]);
+    for (target, ttl) in [
+        (queue.clone(), None),
+        (queue, Some(1_000)),
+        (topic, Some(3_000)),
+    ] {
+        let mut input = message(target, b"payload", None);
+        if let Some(ttl) = ttl {
+            input = input.with_ttl(MessageTtl::try_from(ttl).unwrap());
+        }
+        store.publish(&ns, input).unwrap();
+    }
+    let inconsistent = |store: &SqliteMessageStore| {
+        store
+            .connection
+            .query_row(
+                "SELECT count(*) FROM deliveries d JOIN messages m ON m.id=d.message_id
+             WHERE d.message_expires_at_unix_ms IS NOT m.expires_at_unix_ms",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(counts(&store.connection), [3, 4, 0]);
+    assert_eq!(inconsistent(&store), 0);
+    assert!(matches!(
+        store.connection.execute(
+            INSERT_DELIVERY,
+            params!["demo", 2, "queue", "jobs", None::<String>, 0, None::<i64>],
+        ),
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
+    ));
+    for sql in [
+        "UPDATE deliveries SET message_expires_at_unix_ms=NULL WHERE message_id=3",
+        "UPDATE deliveries SET message_id=1 WHERE message_id=2",
+    ] {
+        assert!(store.connection.execute(sql, []).is_err());
+    }
+    assert_eq!(
+        store
+            .connection
+            .execute(
+                "UPDATE messages SET ttl_ms=NULL, expires_at_unix_ms=NULL WHERE id=3",
+                [],
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(store.connection.execute(
+        "UPDATE messages SET ttl_ms=5000, expires_at_unix_ms=accepted_at_unix_ms+5000 WHERE id=3", [],
+    ).unwrap(), 1);
+    assert_eq!(inconsistent(&store), 0);
+}
+
+#[test]
+fn publish_group_preserves_independent_outcomes() {
+    use crate::broker::message::MessageTtl;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spool.db");
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    let ns: EntityName = "demo".parse().unwrap();
+    let missing_ns = "missing".parse().unwrap();
+    store.create_namespace(&ns).unwrap();
+    let fanout = create_topic(&mut store, &ns, "work", &[("a", &["*"]), ("b", &["*"])]);
+    let unmatched = create_topic(&mut store, &ns, "other", &[("c", &["other.*"])]);
+    let ttl = MessageTtl::try_from(60_000).unwrap();
+    let input = message(fanout.clone(), b"first", Some("stable")).with_ttl(ttl);
+    let conflict = message(fanout.clone(), b"different", Some("stable")).with_ttl(ttl);
+    let missing = message(
+        PublishTarget::Queue("missing".parse().unwrap()),
+        b"missing",
+        None,
+    );
+    let no_match = message(unmatched, b"unmatched", None);
+    let second = message(fanout.clone(), b"second", None);
+    let results = store
+        .publish_group(
+            [
+                (&ns, &input),
+                (&ns, &input),
+                (&ns, &conflict),
+                (&ns, &missing),
+                (&missing_ns, &input),
+                (&ns, &no_match),
+                (&ns, &second),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+    let Ok(PublishOutcome::Created(receipt)) = &results[0] else {
+        panic!("expected Created")
+    };
+    assert_eq!(receipt.delivery_count(), 2);
+    assert!(matches!(&results[1], Ok(PublishOutcome::Existing(existing)) if existing == receipt));
+    assert!(matches!(results[2], Err(StoreError::DeduplicationConflict)));
+    assert!(matches!(results[3], Err(StoreError::TargetNotFound)));
+    assert!(matches!(results[4], Err(StoreError::NamespaceNotFound)));
+    assert!(matches!(
+        results[5],
+        Err(StoreError::NoMatchingSubscriptions)
+    ));
+    assert!(
+        matches!(&results[6], Ok(PublishOutcome::Created(receipt)) if receipt.delivery_count() == 2)
+    );
+    assert_eq!(counts(&store.connection), [2, 4, 1]);
+    assert!(
+        store
+            .get_message(&ns, receipt.message_id())
+            .unwrap()
+            .unwrap()
+            .message()
+            == &input
+    );
+
+    store
+        .connection
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_insert BEFORE INSERT ON deliveries
+         WHEN EXISTS (SELECT 1 FROM messages WHERE id=NEW.message_id AND payload=X'6661696c')
+         BEGIN SELECT RAISE(ABORT, 'test group failure'); END;",
+        )
+        .unwrap();
+    let good = message(fanout.clone(), b"good", Some("rolled-back"));
+    let failure = message(fanout, b"fail", None);
+    assert!(matches!(
+        store.publish_group([(&ns, &good), (&ns, &failure)].into_iter()),
+        Err(StoreError::Publish(_))
+    ));
+    drop(store);
+    let store = SqliteMessageStore::open(&path).unwrap();
+    assert_eq!(counts(&store.connection), [2, 4, 1]);
 }

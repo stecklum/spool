@@ -10,12 +10,5 @@ WHERE namespace = ?1
   AND target_name = ?3
   AND subscription_name IS ?4
   AND state IN ('available', 'leased')
-  AND message_id IN (
-      SELECT id
-      FROM messages
-      WHERE namespace = ?1
-        AND target_kind = ?2
-        AND target_name = ?3
-        AND expires_at_unix_ms IS NOT NULL
-        AND expires_at_unix_ms <= ?5
-  );
+  AND message_expires_at_unix_ms IS NOT NULL
+  AND message_expires_at_unix_ms <= ?5;

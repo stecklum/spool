@@ -52,6 +52,12 @@ Am 28. November 2026 wurden die historischen SQLite-Workloads auf dem aktuellen 
 
 Die vollständige Baseline enthält zusätzlich Payload- und Receive-Workloads, Actor-Nebenläufigkeit, HTTP mit Standard- und Capacity-Profil sowie SDK-Latenzen, Backlog und Ressourcenmessungen für den separaten Broker-Prozess. [Performance-Report](benchmarks/BASELINE.md)
 
+## Storage-Optimierung und Batch-Complete
+
+Schema-Version 10 übernimmt bestehende Message-Ablaufzeitpunkte in die Deliveries. Zwei Partial Indexes unterstützen die TTL- und Max-Attempts-Recovery. Der Vergleich umfasst SQLite, den StorageActor, HTTP und das .NET-SDK. [Optimierungsreport](benchmarks/OPTIMIZATION.md)
+
+Der operative Endpunkt `POST /v1/namespaces/{namespace}/deliveries/complete-batch` akzeptiert 1 bis 16 eindeutige Delivery-IDs mit dem jeweiligen LeaseToken. Der Batch verbraucht einen Request-Token. Nach erfolgreichem Commit antwortet der Broker mit HTTP 200 und je Eintrag mit `completed` oder `lease_lost` in Request-Reihenfolge. Im .NET-SDK steht die Operation als `ISpoolClient.CompleteBatchAsync` zur Verfügung. Bei einer verlorenen Antwort signalisiert das SDK `SpoolFailureOutcome.Unknown`. Der gehostete Consumer bestätigt seine Deliveries weiterhin direkt über den LeaseCoordinator.
+
 ## SQLite-Abfragepläne für Receive aus Kapitel 42
 
 `EXPLAIN QUERY PLAN` lief mit der gebündelten SQLite-Version 3.54.1 auf einer In-Memory-Datenbank mit den Migrationen 001 bis 004. Die Testdatenbank enthielt 4.000 Deliveries, davon 500 im Zustand `available`. Vor der Analyse der Abfragepläne lief `ANALYZE`.

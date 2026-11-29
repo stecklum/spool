@@ -10,12 +10,15 @@ public interface ISpoolClient
     Task<IReadOnlyList<LeasedMessage>> ReceiveAsync(DeliveryTarget target, ReceiveOptions options,
         CancellationToken cancellationToken = default);
     Task CompleteAsync(LeaseHandle lease, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<CompleteResult>> CompleteBatchAsync(IReadOnlyList<LeaseHandle> leases,
+        CancellationToken cancellationToken = default);
     Task<LeaseHandle> RenewAsync(LeaseHandle lease, CancellationToken cancellationToken = default);
     Task AbandonAsync(LeaseHandle lease, CancellationToken cancellationToken = default);
 }
 
 public sealed class SpoolClient : ISpoolClient
 {
+    private static readonly TimeSpan SettlementBudget = TimeSpan.FromSeconds(5);
     private static readonly SettlementOperation<bool> CompleteSettlement = new("complete", ReadNoContent);
     private static readonly SettlementOperation<bool> AbandonSettlement = new("abandon", ReadNoContent);
     private static readonly SettlementOperation<LeaseHandle> RenewSettlement = new("renew", ReadRenewedLease);
@@ -89,6 +92,33 @@ public sealed class SpoolClient : ISpoolClient
     public Task CompleteAsync(LeaseHandle lease, CancellationToken cancellationToken = default) =>
         SettleAsync(lease, CompleteSettlement, cancellationToken);
 
+    public Task<IReadOnlyList<CompleteResult>> CompleteBatchAsync(IReadOnlyList<LeaseHandle> leases,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(leases);
+        int count = BrokerValue.Limit(leases.Count, 16, nameof(leases));
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        var settlements = new BatchSettlementDto[count];
+        var budget = SettlementBudget;
+        for (int i = 0; i < settlements.Length; i++)
+        {
+            var lease = leases[i];
+            RequireLeaseScope(lease);
+            if (!ids.Add(lease.DeliveryId))
+                throw new ArgumentException("The batch contains a duplicate delivery ID.", nameof(leases));
+            settlements[i] = new(lease.DeliveryId, lease.Token);
+            var remaining = lease.Remaining;
+            if (remaining < budget)
+                budget = remaining;
+        }
+
+        if (budget <= TimeSpan.Zero)
+            return Task.FromException<IReadOnlyList<CompleteResult>>(new SpoolLeaseExpiredException());
+        return _transport.ExecuteAsync(HttpMethod.Post, $"{_scope}/deliveries/complete-batch",
+            HttpJson.Snapshot(new CompleteBatchDto(settlements)), BrokerOperation.Consumer, budget,
+            (status, body) => ReadCompletedBatch(status, body, settlements), cancellationToken);
+    }
+
     public Task AbandonAsync(LeaseHandle lease, CancellationToken cancellationToken = default) =>
         SettleAsync(lease, AbandonSettlement, cancellationToken);
 
@@ -98,16 +128,44 @@ public sealed class SpoolClient : ISpoolClient
     private Task<TResult> SettleAsync<TResult>(LeaseHandle lease, SettlementOperation<TResult> operation,
         CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(lease);
-        if (lease.Namespace != Namespace || !lease.Broker.Equals(_address))
-            throw new ArgumentException("The lease belongs to a different broker or namespace.", nameof(lease));
+        RequireLeaseScope(lease);
         var remaining = lease.Remaining;
         if (remaining <= TimeSpan.Zero)
             return Task.FromException<TResult>(new SpoolLeaseExpiredException());
-        var budget = remaining < TimeSpan.FromSeconds(5) ? remaining : TimeSpan.FromSeconds(5);
+        var budget = remaining < SettlementBudget ? remaining : SettlementBudget;
         return _transport.ExecuteAsync(HttpMethod.Post, $"{_scope}/deliveries/{lease.DeliveryId}/{operation.PathSegment}",
             HttpJson.Snapshot(new SettlementDto(lease.Token)), BrokerOperation.Consumer, budget,
             (status, body) => operation.ReadResponse(lease, status, body), cancellationToken);
+    }
+
+    private void RequireLeaseScope(LeaseHandle lease)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        if (lease.Namespace != Namespace || !lease.Broker.Equals(_address))
+            throw new ArgumentException("The lease belongs to a different broker or namespace.", nameof(lease));
+    }
+
+    private static IReadOnlyList<CompleteResult> ReadCompletedBatch(
+        HttpStatusCode status, ReadOnlyMemory<byte> body, BatchSettlementDto[] requested)
+    {
+        var results = Expect.Json<CompleteBatchResponseDto>(status, HttpStatusCode.OK, body).Results;
+        if (results is null || results.Length != requested.Length)
+            throw new JsonException();
+        var completed = new CompleteResult[results.Length];
+        for (int i = 0; i < results.Length; i++)
+        {
+            var entry = results[i];
+            if (entry is null || entry.DeliveryId != requested[i].DeliveryId)
+                throw new JsonException();
+            var outcome = entry.Status switch
+            {
+                "completed" => CompleteStatus.Completed,
+                "lease_lost" => CompleteStatus.LeaseLost,
+                _ => throw new JsonException()
+            };
+            completed[i] = new(entry.DeliveryId, outcome);
+        }
+        return Array.AsReadOnly(completed);
     }
 
     private static bool ReadNoContent(LeaseHandle _, HttpStatusCode status, ReadOnlyMemory<byte> body) =>

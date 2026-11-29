@@ -571,6 +571,124 @@ public sealed class ClientTests
         Assert.Equal(2, attempts);
     }
 
+    [Fact]
+    public async Task Client_preserves_batch_complete_wire_contract()
+    {
+        var time = new TestClock();
+        var leases = new[] { Lease(time, id: "102"), Lease(time, id: "101") };
+        int calls = 0;
+        int response = 0;
+        var client = Make(new Factory(async (_, request, token) =>
+        {
+            calls++;
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.Equal("/v1/namespaces/demo/deliveries/complete-batch", request.RequestUri!.AbsolutePath);
+            Assert.Equal(ApiKey, request.Headers.Authorization!.Parameter);
+            using var json = JsonDocument.Parse(await request.Content!.ReadAsByteArrayAsync(token));
+            var entries = json.RootElement.GetProperty("settlements").EnumerateArray().ToArray();
+            Assert.Equal(new[] { "102", "101" }, entries.Select(entry => entry.GetProperty("deliveryId").GetString()));
+            Assert.All(entries, entry => Assert.Equal(LeaseToken, entry.GetProperty("leaseToken").GetString()));
+            var result = response switch
+            {
+                1 => new[] { ("101", "completed"), ("102", "lease_lost") },
+                2 => new[] { ("102", "unknown"), ("101", "lease_lost") },
+                3 => new[] { ("102", "completed") },
+                _ => new[] { ("102", "completed"), ("101", "lease_lost") }
+            };
+            return Json(new { results = result.Select(item => new { deliveryId = item.Item1, status = item.Item2 }) });
+        }), time);
+
+        Assert.Equal(new[]
+        {
+            new CompleteResult("102", CompleteStatus.Completed),
+            new CompleteResult("101", CompleteStatus.LeaseLost)
+        }, await client.CompleteBatchAsync(leases));
+
+        Assert.Throws<ArgumentException>(() => { _ = client.CompleteBatchAsync([leases[0], leases[0]]); });
+        Assert.ThrowsAny<ArgumentException>(() => { _ = client.CompleteBatchAsync([]); });
+        Assert.ThrowsAny<ArgumentException>(() =>
+        {
+            _ = client.CompleteBatchAsync(Enumerable.Repeat(leases[0], 17).ToArray());
+        });
+        Assert.Throws<ArgumentException>(() =>
+        {
+            _ = client.CompleteBatchAsync(
+                [new(Address, "other", "103", LeaseToken, time.GetUtcNow().AddSeconds(30), time)]);
+        });
+        Assert.Throws<ArgumentException>(() =>
+        {
+            _ = client.CompleteBatchAsync(
+                [new(new Uri("https://another.example.test"), "demo", "103", LeaseToken, time.GetUtcNow().AddSeconds(30), time)]);
+        });
+        Assert.Equal(1, calls);
+
+        for (response = 1; response <= 3; response++)
+        {
+            var invalid = await Assert.ThrowsAsync<SpoolProtocolException>(() => client.CompleteBatchAsync(leases));
+            Assert.Equal(SpoolFailureOutcome.Unknown, invalid.Outcome);
+            Assert.DoesNotContain(LeaseToken, invalid.ToString());
+        }
+        Assert.Equal(4, calls);
+    }
+
+    [Fact]
+    public async Task Client_preserves_batch_settlement_deadlines_and_outcomes()
+    {
+        var time = new TestClock();
+        int calls = 0;
+        var entered = Signal();
+        var client = Make(new Factory(async (_, _, token) =>
+        {
+            Interlocked.Increment(ref calls);
+            entered.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            throw new InvalidOperationException("The request should have been canceled.");
+        }), time);
+
+        var leases = new[] { Lease(time, 30, "102"), Lease(time, 2, "101") };
+        var pending = client.CompleteBatchAsync(leases);
+        await Await(entered.Task);
+        await time.WaitForTimerAsync(duration => duration == TimeSpan.FromSeconds(2));
+        time.Adjust(Now.AddSeconds(-60));
+        time.Advance(2);
+        var timeout = await Assert.ThrowsAsync<SpoolTransportException>(() => Await(pending));
+        Assert.True(timeout.TimedOut);
+        Assert.Equal(SpoolFailureOutcome.Unknown, timeout.Outcome);
+
+        var expired = await Assert.ThrowsAsync<SpoolLeaseExpiredException>(() => client.CompleteBatchAsync(leases));
+        Assert.Equal(SpoolFailureOutcome.NotSubmitted, expired.Outcome);
+        Assert.Equal(1, calls);
+
+        entered = Signal();
+        using var caller = new CancellationTokenSource();
+        pending = client.CompleteBatchAsync([Lease(time)], caller.Token);
+        await Await(entered.Task);
+        await time.WaitForTimerAsync(duration => duration == TimeSpan.FromSeconds(5));
+        caller.Cancel();
+        var canceled = await Assert.ThrowsAsync<SpoolOperationCanceledException>(() => Await(pending));
+        Assert.Equal(SpoolFailureOutcome.Unknown, canceled.Outcome);
+        var preCanceled = await Assert.ThrowsAsync<SpoolOperationCanceledException>(
+            () => client.CompleteBatchAsync([Lease(time)], caller.Token));
+        Assert.Equal(SpoolFailureOutcome.NotSubmitted, preCanceled.Outcome);
+        Assert.Equal(2, calls);
+
+        var lost = Make(Factory.From(_ =>
+        {
+            calls++;
+            throw new HttpRequestException("lost response");
+        }), time);
+        var transport = await Assert.ThrowsAsync<SpoolTransportException>(() => lost.CompleteBatchAsync([Lease(time)]));
+        Assert.Equal(SpoolFailureOutcome.Unknown, transport.Outcome);
+        var rateLimited = Make(Factory.From(_ =>
+        {
+            calls++;
+            return Error(HttpStatusCode.TooManyRequests, "rate_limited");
+        }), time);
+        var limited = await Assert.ThrowsAsync<SpoolRateLimitedException>(() => rateLimited.CompleteBatchAsync([Lease(time)]));
+        Assert.Equal(SpoolFailureOutcome.Rejected, limited.Outcome);
+        Assert.Equal(4, calls);
+    }
+
     private sealed class UnresponsiveProvider(Task<string> pending) : ICredentialProvider
     {
         public ValueTask<string> GetTokenAsync(CancellationToken cancellationToken = default) => new(pending);

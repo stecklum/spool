@@ -109,7 +109,7 @@ fn publish_queue_at(
 }
 
 #[test]
-fn store_migrates_v3_to_v8_preserving_available_deliveries() {
+fn store_migrates_from_v3_preserving_available_deliveries() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -149,7 +149,9 @@ fn store_migrates_v3_to_v8_preserving_available_deliveries() {
     .unwrap();
     let message_id = tx.last_insert_rowid();
     tx.execute(
-        include_str!("../scripts/insert_delivery.sql"),
+        "INSERT INTO deliveries (namespace, message_id, target_kind, target_name,
+             subscription_name, state, attempt_count, available_at_unix_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'available', 0, ?6)",
         params![
             namespace.as_str(),
             message_id,
@@ -181,7 +183,7 @@ fn store_migrates_v3_to_v8_preserving_available_deliveries() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     let deduplicated_id: i64 = store
         .connection
         .query_row(
@@ -568,7 +570,7 @@ fn create_queue(
 }
 
 #[test]
-fn store_migrates_v4_to_v8_preserving_delivery_states() {
+fn store_migrates_from_v4_preserving_delivery_states() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let namespace: EntityName = "veyra".parse().unwrap();
@@ -647,7 +649,7 @@ fn store_migrates_v4_to_v8_preserving_delivery_states() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     for name in [
         "deliveries_expired_queue",
         "deliveries_expired_subscription",
@@ -1209,4 +1211,174 @@ fn abandon_rolls_back_when_sqlite_update_fails() {
         "{error}"
     );
     assert!(delivery_state(&store.connection, id) == Some(previous));
+}
+
+#[test]
+fn complete_batch_returns_individual_lease_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&dir.path().join("spool.db")).unwrap();
+    let ns: EntityName = "demo".parse().unwrap();
+    store.create_namespace(&ns).unwrap();
+    let target = PublishTarget::Queue("jobs".parse().unwrap());
+    store
+        .create_entity(&EntityKey::new(ns.clone(), target.clone()))
+        .unwrap();
+    for _ in 0..4 {
+        publish_queue_at(&mut store, &ns, &target, b"job", 90_000);
+    }
+    let queue = DeliveryTarget::Queue("jobs".parse().unwrap());
+    let access = ConsumerAccess::Trusted;
+    let batch = store
+        .receive_batch_with_clock(&access, &ns, &queue, 4, || time(100_000))
+        .unwrap();
+    let delivery = &batch.deliveries;
+    let at = || time(101_000);
+    store
+        .connection
+        .execute(
+            "UPDATE deliveries SET lease_expires_at_unix_ms=101000 WHERE id=?1",
+            [delivery_id_to_sql(delivery[2].id()).unwrap()],
+        )
+        .unwrap();
+    let settlement = |index: usize| {
+        LeaseSettlement::new(
+            ns.clone(),
+            delivery[index].id(),
+            delivery[index].lease().token(),
+        )
+    };
+    let wrong_token = LeaseSettlement::new(ns.clone(), delivery[1].id(), LeaseToken::generate());
+    let missing = LeaseSettlement::new(
+        ns.clone(),
+        DeliveryId::try_from(999_u64).unwrap(),
+        LeaseToken::generate(),
+    );
+    for invalid in [
+        vec![],
+        vec![settlement(0), settlement(0)],
+        (0..101).map(|_| settlement(0)).collect(),
+        vec![LeaseSettlement::new(
+            "other".parse().unwrap(),
+            delivery[0].id(),
+            delivery[0].lease().token(),
+        )],
+    ] {
+        assert!(matches!(
+            store.complete_batch_with_clock(&access, &ns, &invalid, || panic!(
+                "invalid batch entered transaction"
+            )),
+            Err(StoreError::InvalidCompleteBatch)
+        ));
+    }
+    let requests = [
+        settlement(3),
+        wrong_token,
+        settlement(2),
+        missing,
+        settlement(0),
+    ];
+    let results = store
+        .complete_batch_with_clock(&access, &ns, &requests, at)
+        .unwrap();
+    assert_eq!(
+        results
+            .iter()
+            .map(|item| item.delivery_id)
+            .collect::<Vec<_>>(),
+        requests
+            .iter()
+            .map(|item| item.delivery_id)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        results.iter().map(|item| item.status).collect::<Vec<_>>(),
+        [
+            CompleteStatus::Completed,
+            CompleteStatus::LeaseLost,
+            CompleteStatus::LeaseLost,
+            CompleteStatus::LeaseLost,
+            CompleteStatus::Completed
+        ]
+    );
+    for index in [0, 3] {
+        assert_eq!(
+            assert_completed(&store.connection, delivery[index].id(), 1),
+            101_000
+        );
+    }
+    for index in [1, 2] {
+        assert_eq!(
+            delivery_state(&store.connection, delivery[index].id())
+                .unwrap()
+                .state,
+            "leased"
+        );
+    }
+}
+
+#[test]
+fn complete_batch_rolls_back_on_storage_failure() {
+    use crate::broker::security::{
+        ApiKey, ApiKeyIdentity, Principal, authorization::AuthorizationPolicy,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spool.db");
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    let ns: EntityName = "demo".parse().unwrap();
+    store.create_namespace(&ns).unwrap();
+    let target = PublishTarget::Queue("jobs".parse().unwrap());
+    store
+        .create_entity(&EntityKey::new(ns.clone(), target.clone()))
+        .unwrap();
+    for _ in 0..3 {
+        publish_queue_at(&mut store, &ns, &target, b"job", 90_000);
+    }
+    let queue = DeliveryTarget::Queue("jobs".parse().unwrap());
+    let policy = AuthorizationPolicy::parse(
+        br#"
+        [[applications]]
+        namespace = "demo"
+        application = "worker"
+        consume = ["queue:jobs"]
+    "#,
+    )
+    .unwrap();
+    let principal = Principal::ApiKey(ApiKeyIdentity {
+        namespace: ns.clone(),
+        application: "worker".parse().unwrap(),
+        key_id: ApiKey::generate().unwrap().id(),
+    });
+    let access = policy.consumer_access(&principal, &ns).unwrap();
+    let batch = store
+        .receive_batch_with_clock(&access, &ns, &queue, 3, || time(100_000))
+        .unwrap();
+    let requests = batch
+        .deliveries
+        .iter()
+        .map(|entry| LeaseSettlement::new(ns.clone(), entry.id(), entry.lease().token()))
+        .collect::<Vec<_>>();
+    let snapshot = |connection: &Connection| {
+        connection.prepare(
+            "SELECT state, lease_token, lease_expires_at_unix_ms, lease_owner_application FROM deliveries ORDER BY id",
+        ).unwrap().query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?,
+            row.get::<_, i64>(2)?, row.get::<_, String>(3)?))).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    };
+    let before = snapshot(&store.connection);
+    store
+        .connection
+        .execute_batch(&format!(
+            "CREATE TEMP TRIGGER fail_complete BEFORE UPDATE OF state ON deliveries
+        WHEN NEW.state='completed' AND OLD.id={} BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+            requests[2].delivery_id.as_u64(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        store.complete_batch_with_clock(&access, &ns, &requests, || time(101_000)),
+        Err(StoreError::Complete(_))
+    ));
+    drop(store);
+    let store = SqliteMessageStore::open(&path).unwrap();
+    assert_eq!(snapshot(&store.connection), before);
 }

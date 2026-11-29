@@ -9,7 +9,9 @@ use std::{
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
-use crate::broker::delivery::{DeadLetter, DeliveryTarget, Lease, LeaseSettlement, LeasedDelivery};
+use crate::broker::delivery::{
+    CompleteResult, DeadLetter, DeliveryTarget, Lease, LeaseSettlement, LeasedDelivery,
+};
 use crate::broker::message::{EntityName, NewMessage};
 #[cfg(test)]
 use crate::broker::message::{MessageId, StoredMessage};
@@ -26,10 +28,18 @@ use super::{
 #[cfg(test)]
 mod benchmarks;
 #[cfg(test)]
+mod group_commit;
+#[cfg(test)]
 mod tests;
 
 const STORE_CHANNEL_CAPACITY: usize = 32;
 const MAX_RECEIVE_WAIT: Duration = Duration::from_secs(30);
+
+struct PublishCommand {
+    namespace: EntityName,
+    message: Box<NewMessage>,
+    response: oneshot::Sender<Result<PublishOutcome, StoreError>>,
+}
 
 enum MessageStoreCommand {
     #[cfg(test)]
@@ -38,11 +48,7 @@ enum MessageStoreCommand {
         message: Box<NewMessage>,
         response: oneshot::Sender<Result<StoredMessage, StoreError>>,
     },
-    Publish {
-        namespace: EntityName,
-        message: Box<NewMessage>,
-        response: oneshot::Sender<Result<PublishOutcome, StoreError>>,
-    },
+    Publish(PublishCommand),
     ReceiveBatch {
         access: ConsumerAccess,
         namespace: EntityName,
@@ -54,6 +60,12 @@ enum MessageStoreCommand {
         access: ConsumerAccess,
         settlement: LeaseSettlement,
         response: oneshot::Sender<Result<(), StoreError>>,
+    },
+    CompleteBatch {
+        access: ConsumerAccess,
+        namespace: EntityName,
+        settlements: Vec<LeaseSettlement>,
+        response: oneshot::Sender<Result<Vec<CompleteResult>, StoreError>>,
     },
     Renew {
         access: ConsumerAccess,
@@ -284,6 +296,21 @@ impl MessageStoreHandle {
         .await
     }
 
+    pub(crate) async fn complete_batch(
+        &self,
+        access: ConsumerAccess,
+        namespace: EntityName,
+        settlements: Vec<LeaseSettlement>,
+    ) -> Result<Vec<CompleteResult>, StoreError> {
+        self.request(|response| MessageStoreCommand::CompleteBatch {
+            access,
+            namespace,
+            settlements,
+            response,
+        })
+        .await
+    }
+
     pub(crate) async fn renew(
         &self,
         access: ConsumerAccess,
@@ -330,10 +357,12 @@ impl MessageStoreHandle {
         namespace: EntityName,
         message: NewMessage,
     ) -> Result<PublishOutcome, StoreError> {
-        self.request(|response| MessageStoreCommand::Publish {
-            namespace,
-            message: Box::new(message),
-            response,
+        self.request(|response| {
+            MessageStoreCommand::Publish(PublishCommand {
+                namespace,
+                message: Box::new(message),
+                response,
+            })
         })
         .await
     }
@@ -584,6 +613,13 @@ impl MessageStoreWorker {
 pub(crate) async fn start_message_store(
     path: PathBuf,
 ) -> Result<(MessageStoreHandle, MessageStoreWorker), StoreError> {
+    start_message_store_with(path, run_commands).await
+}
+
+async fn start_message_store_with(
+    path: PathBuf,
+    run: impl FnOnce(SqliteMessageStore, mpsc::Receiver<MessageStoreCommand>, &Notify) + Send + 'static,
+) -> Result<(MessageStoreHandle, MessageStoreWorker), StoreError> {
     let (sender, receiver) = mpsc::channel(STORE_CHANNEL_CAPACITY);
     let (ready_tx, ready_rx) = oneshot::channel();
     let availability = Arc::new(Notify::new());
@@ -603,7 +639,7 @@ pub(crate) async fn start_message_store(
                 return;
             }
 
-            run_commands(store, receiver, &worker_availability);
+            run(store, receiver, &worker_availability);
         })
         .map_err(StoreError::ThreadStart)?;
     let worker = MessageStoreWorker { thread };
@@ -634,172 +670,188 @@ fn run_commands(
     availability: &Notify,
 ) {
     while let Some(command) = receiver.blocking_recv() {
-        match command {
-            #[cfg(test)]
-            MessageStoreCommand::Insert {
-                namespace,
-                message,
-                response,
-            } => {
-                let _ = response.send(store.insert_message(&namespace, *message));
+        run_command(&mut store, availability, command);
+    }
+}
+
+fn run_command(
+    store: &mut SqliteMessageStore,
+    availability: &Notify,
+    command: MessageStoreCommand,
+) {
+    match command {
+        #[cfg(test)]
+        MessageStoreCommand::Insert {
+            namespace,
+            message,
+            response,
+        } => {
+            let _ = response.send(store.insert_message(&namespace, *message));
+        }
+        MessageStoreCommand::Publish(PublishCommand {
+            namespace,
+            message,
+            response,
+        }) => {
+            let result = store.publish(&namespace, *message);
+            if matches!(&result, Ok(PublishOutcome::Created(_))) {
+                availability.notify_waiters();
             }
-            MessageStoreCommand::Publish {
-                namespace,
-                message,
-                response,
-            } => {
-                let result = store.publish(&namespace, *message);
-                if matches!(&result, Ok(PublishOutcome::Created(_))) {
-                    availability.notify_waiters();
-                }
-                let _ = response.send(result);
+            let _ = response.send(result);
+        }
+        MessageStoreCommand::ReceiveBatch {
+            access,
+            namespace,
+            target,
+            limit,
+            response,
+        } => {
+            let _ =
+                response.send(store.receive_batch_with_wakeup(&access, &namespace, &target, limit));
+        }
+        MessageStoreCommand::Complete {
+            access,
+            settlement,
+            response,
+        } => {
+            let _ = response.send(store.complete(&access, &settlement));
+        }
+        MessageStoreCommand::CompleteBatch {
+            access,
+            namespace,
+            settlements,
+            response,
+        } => {
+            let _ = response.send(store.complete_batch(&access, &namespace, &settlements));
+        }
+        MessageStoreCommand::Renew {
+            access,
+            settlement,
+            response,
+        } => {
+            let result = store.renew(&access, &settlement);
+            if result.is_ok() {
+                availability.notify_waiters();
             }
-            MessageStoreCommand::ReceiveBatch {
-                access,
-                namespace,
-                target,
-                limit,
-                response,
-            } => {
-                let _ = response
-                    .send(store.receive_batch_with_wakeup(&access, &namespace, &target, limit));
+            let _ = response.send(result);
+        }
+        MessageStoreCommand::Abandon {
+            access,
+            settlement,
+            response,
+        } => {
+            let result = store.abandon(&access, &settlement);
+            if result.is_ok() {
+                availability.notify_waiters();
             }
-            MessageStoreCommand::Complete {
-                access,
-                settlement,
-                response,
-            } => {
-                let _ = response.send(store.complete(&access, &settlement));
-            }
-            MessageStoreCommand::Renew {
-                access,
-                settlement,
-                response,
-            } => {
-                let result = store.renew(&access, &settlement);
-                if result.is_ok() {
-                    availability.notify_waiters();
-                }
-                let _ = response.send(result);
-            }
-            MessageStoreCommand::Abandon {
-                access,
-                settlement,
-                response,
-            } => {
-                let result = store.abandon(&access, &settlement);
-                if result.is_ok() {
-                    availability.notify_waiters();
-                }
-                let _ = response.send(result);
-            }
-            MessageStoreCommand::ListDeadLetters {
-                namespace,
-                target,
-                limit,
-                response,
-            } => {
-                let _ = response.send(store.list_dead_letters(&namespace, &target, limit));
-            }
-            #[cfg(test)]
-            MessageStoreCommand::Get {
-                namespace,
-                id,
-                response,
-            } => {
-                let _ = response.send(store.get_message(&namespace, id));
-            }
-            MessageStoreCommand::CreateNamespace {
-                namespace,
-                response,
-            } => {
-                let _ = response.send(store.create_namespace(&namespace));
-            }
-            MessageStoreCommand::GetNamespace {
-                namespace,
-                response,
-            } => {
-                let _ = response.send(store.get_namespace(&namespace));
-            }
-            MessageStoreCommand::ListNamespaces {
-                after,
-                limit,
-                response,
-            } => {
-                let _ = response.send(store.list_namespaces(after.as_ref(), limit));
-            }
-            MessageStoreCommand::ListQueues {
-                namespace,
-                after,
-                limit,
-                response,
-            } => {
-                let _ = response.send(store.list_queues(&namespace, after.as_ref(), limit));
-            }
-            MessageStoreCommand::ListTopics {
-                namespace,
-                after,
-                limit,
-                response,
-            } => {
-                let _ = response.send(store.list_topics(&namespace, after.as_ref(), limit));
-            }
-            MessageStoreCommand::CreateEntity { key, response } => {
-                let _ = response.send(store.create_entity(&key));
-            }
-            #[cfg(test)]
-            MessageStoreCommand::EntityExists { key, response } => {
-                let _ = response.send(store.entity_exists(&key));
-            }
-            MessageStoreCommand::RequireDeliveryTarget {
-                namespace,
-                target,
-                response,
-            } => {
-                let _ = response.send(store.require_delivery_target(&namespace, &target));
-            }
-            MessageStoreCommand::CreateSubscription {
-                definition,
-                response,
-            } => {
-                let _ = response.send(store.create_subscription(&definition));
-            }
-            MessageStoreCommand::ListSubscriptions {
-                namespace,
-                topic,
-                response,
-            } => {
-                let _ = response.send(store.list_subscriptions(&namespace, &topic));
-            }
-            MessageStoreCommand::CreateApiKey {
-                namespace,
-                application,
-                response,
-            } => {
-                let _ = response.send(store.create_api_key(&namespace, application));
-            }
-            MessageStoreCommand::ListApiKeys {
-                namespace,
-                after,
-                limit,
-                response,
-            } => {
-                let _ = response.send(store.list_api_keys(&namespace, after, limit));
-            }
-            MessageStoreCommand::RevokeApiKey {
-                namespace,
-                id,
-                response,
-            } => {
-                let _ = response.send(store.revoke_api_key(&namespace, id));
-            }
-            MessageStoreCommand::AuthenticateApiKey {
-                id,
-                digest,
-                response,
-            } => {
-                let _ = response.send(store.authenticate_api_key(id, &digest));
-            }
+            let _ = response.send(result);
+        }
+        MessageStoreCommand::ListDeadLetters {
+            namespace,
+            target,
+            limit,
+            response,
+        } => {
+            let _ = response.send(store.list_dead_letters(&namespace, &target, limit));
+        }
+        #[cfg(test)]
+        MessageStoreCommand::Get {
+            namespace,
+            id,
+            response,
+        } => {
+            let _ = response.send(store.get_message(&namespace, id));
+        }
+        MessageStoreCommand::CreateNamespace {
+            namespace,
+            response,
+        } => {
+            let _ = response.send(store.create_namespace(&namespace));
+        }
+        MessageStoreCommand::GetNamespace {
+            namespace,
+            response,
+        } => {
+            let _ = response.send(store.get_namespace(&namespace));
+        }
+        MessageStoreCommand::ListNamespaces {
+            after,
+            limit,
+            response,
+        } => {
+            let _ = response.send(store.list_namespaces(after.as_ref(), limit));
+        }
+        MessageStoreCommand::ListQueues {
+            namespace,
+            after,
+            limit,
+            response,
+        } => {
+            let _ = response.send(store.list_queues(&namespace, after.as_ref(), limit));
+        }
+        MessageStoreCommand::ListTopics {
+            namespace,
+            after,
+            limit,
+            response,
+        } => {
+            let _ = response.send(store.list_topics(&namespace, after.as_ref(), limit));
+        }
+        MessageStoreCommand::CreateEntity { key, response } => {
+            let _ = response.send(store.create_entity(&key));
+        }
+        #[cfg(test)]
+        MessageStoreCommand::EntityExists { key, response } => {
+            let _ = response.send(store.entity_exists(&key));
+        }
+        MessageStoreCommand::RequireDeliveryTarget {
+            namespace,
+            target,
+            response,
+        } => {
+            let _ = response.send(store.require_delivery_target(&namespace, &target));
+        }
+        MessageStoreCommand::CreateSubscription {
+            definition,
+            response,
+        } => {
+            let _ = response.send(store.create_subscription(&definition));
+        }
+        MessageStoreCommand::ListSubscriptions {
+            namespace,
+            topic,
+            response,
+        } => {
+            let _ = response.send(store.list_subscriptions(&namespace, &topic));
+        }
+        MessageStoreCommand::CreateApiKey {
+            namespace,
+            application,
+            response,
+        } => {
+            let _ = response.send(store.create_api_key(&namespace, application));
+        }
+        MessageStoreCommand::ListApiKeys {
+            namespace,
+            after,
+            limit,
+            response,
+        } => {
+            let _ = response.send(store.list_api_keys(&namespace, after, limit));
+        }
+        MessageStoreCommand::RevokeApiKey {
+            namespace,
+            id,
+            response,
+        } => {
+            let _ = response.send(store.revoke_api_key(&namespace, id));
+        }
+        MessageStoreCommand::AuthenticateApiKey {
+            id,
+            digest,
+            response,
+        } => {
+            let _ = response.send(store.authenticate_api_key(id, &digest));
         }
     }
 }

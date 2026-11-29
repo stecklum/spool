@@ -374,3 +374,200 @@ async fn benchmark_http_rate_limit_saturation() {
         }
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "manual HTTP batch complete benchmark"]
+async fn benchmark_http_batch_complete() {
+    use crate::broker::{message::EntityName, security::rate_limit::RateLimits};
+
+    const COUNT: usize = 640;
+    const RECEIVE: &str = "/v1/namespaces/benchmark/receive";
+    const COMPLETE: &str = "/v1/namespaces/benchmark/deliveries";
+    let ns: EntityName = "benchmark".parse().unwrap();
+    for profile in ["standard", "capacity"] {
+        for mode in ["single", "batch"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("spool.db");
+            let policy = authorization_policy(
+                r#"
+            [[applications]]
+            namespace = "benchmark"
+            application = "producer-0"
+            consume = ["queue:jobs", "queue:warmup"]
+            "#,
+            );
+            let broker = HttpBroker::start_with_policy(&path, None, policy, |state| {
+                if profile == "capacity" {
+                    state.limits = Arc::new(RateLimits::with_limits(
+                        &state.authorization,
+                        (100_000, 100_000),
+                        (100_000, 100_000),
+                        Instant::now,
+                    ));
+                }
+            })
+            .await;
+            provision(&broker).await;
+            let token = key(&broker, 0).await;
+            for (target, count) in [("jobs", COUNT), ("warmup", 16)] {
+                let message = bench::message(bench::queue(target), PAYLOAD);
+                for _ in 0..count {
+                    bench::created(
+                        broker
+                            .store
+                            .publish(ns.clone(), message.clone())
+                            .await
+                            .unwrap(),
+                    );
+                }
+            }
+            async fn process(
+                broker: &HttpBroker,
+                token: &str,
+                mode: &str,
+                target: &str,
+                count: usize,
+            ) -> (Duration, SettlementTimings, SettlementTimings) {
+                let mut receive = SettlementTimings::default();
+                let mut settle = SettlementTimings::default();
+                let start = Instant::now();
+                for _ in 0..count / 16 {
+                    let response = receive
+                        .post(
+                            broker,
+                            token,
+                            RECEIVE,
+                            &json!({"target":{"kind":"queue","name":target},"limit":16}),
+                            StatusCode::OK,
+                        )
+                        .await;
+                    let deliveries = response["deliveries"].as_array().unwrap();
+                    assert_eq!(deliveries.len(), 16);
+                    if mode == "single" {
+                        for delivery in deliveries {
+                            let id = delivery["deliveryId"].as_str().unwrap();
+                            settle
+                                .post(
+                                    broker,
+                                    token,
+                                    &format!("{COMPLETE}/{id}/complete"),
+                                    &json!({"leaseToken":delivery["lease"]["token"]}),
+                                    StatusCode::NO_CONTENT,
+                                )
+                                .await;
+                        }
+                    } else {
+                        let entries = deliveries
+                            .iter()
+                            .map(|d| {
+                                json!({
+                                    "deliveryId":d["deliveryId"],"leaseToken":d["lease"]["token"]
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        let response = settle
+                            .post(
+                                broker,
+                                token,
+                                &format!("{COMPLETE}/complete-batch"),
+                                &json!({"settlements":entries}),
+                                StatusCode::OK,
+                            )
+                            .await;
+                        let results = response["results"].as_array().unwrap();
+                        assert_eq!(results.len(), entries.len());
+                        for (actual, expected) in results.iter().zip(entries) {
+                            assert_eq!(actual["deliveryId"], expected["deliveryId"]);
+                            assert_eq!(actual["status"], "completed");
+                        }
+                    }
+                }
+                (start.elapsed(), receive, settle)
+            }
+            process(&broker, &token, mode, "warmup", 16).await;
+            if profile == "standard" {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            let (elapsed, receive, complete) = timeout(
+                Duration::from_secs(120),
+                process(&broker, &token, mode, "jobs", COUNT),
+            )
+            .await
+            .unwrap();
+            broker.stop().await;
+            let database = Connection::open(path).unwrap();
+            assert_eq!(
+                bench::database_counts(&database, "jobs"),
+                [COUNT, 0, 0, COUNT, 0]
+            );
+            bench::report(
+                "http-batch-complete",
+                json!({"profile":profile,"settlementMode":mode,"batchSize":16,"payloadBytes":PAYLOAD,
+                    "preparedDeliveries":COUNT,"warmupDeliveries":16,"authentication":"api-key"}),
+                json!({"elapsedMs":elapsed.as_secs_f64()*1000.0,"completed":COUNT,
+                    "completedPerSecond":bench::per_second(COUNT, elapsed),
+                    "receiveRequests":receive.requests,"completeRequests":complete.requests,
+                    "receiveRateLimits":receive.rate_limits,"settlementRateLimits":complete.rate_limits,
+                    "receiveLatencyUs":bench::LatencySummary::from_samples(receive.latencies),
+                    "completeLatencyUs":bench::LatencySummary::from_samples(complete.latencies)}),
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct SettlementTimings {
+    requests: usize,
+    rate_limits: usize,
+    latencies: Vec<Duration>,
+}
+
+impl SettlementTimings {
+    async fn post(
+        &mut self,
+        broker: &HttpBroker,
+        token: &str,
+        route: &str,
+        body: &Value,
+        status: StatusCode,
+    ) -> Value {
+        let start = Instant::now();
+        loop {
+            self.requests += 1;
+            let response = broker
+                .client
+                .post(broker.url(route))
+                .bearer_auth(token)
+                .json(body)
+                .send()
+                .await
+                .unwrap();
+            if response.status() == status {
+                let body = if status == StatusCode::NO_CONTENT {
+                    assert!(response.bytes().await.unwrap().is_empty());
+                    Value::Null
+                } else {
+                    response.json::<Value>().await.unwrap()
+                };
+                self.latencies.push(start.elapsed());
+                return body;
+            }
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            let delay = response
+                .headers()
+                .get("retry-after")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["code"],
+                "rate_limited"
+            );
+            self.rate_limits += 1;
+            assert!(start.elapsed() < Duration::from_secs(25));
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+        }
+    }
+}

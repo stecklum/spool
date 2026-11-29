@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::broker::{
     delivery::{
-        DeadLetter, DeliveryId, DeliveryTarget, Lease, LeaseSettlement, LeaseToken, LeasedDelivery,
+        CompleteResult, CompleteStatus, DeadLetter, DeliveryId, DeliveryTarget, Lease,
+        LeaseSettlement, LeaseToken, LeasedDelivery,
     },
     message::{
         EntityName, MAX_PAYLOAD_BYTES, MessageError, MessageHeaders, MessageMetadata, MessageTtl,
@@ -469,6 +470,63 @@ impl SettlementRequest {
         let token = LeaseToken::try_from_wire(&self.lease_token)
             .map_err(|_| ApiError::InvalidLeaseToken)?;
         Ok(LeaseSettlement::new(namespace, id, token))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CompleteBatchRequest {
+    settlements: Vec<BatchSettlementDto>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BatchSettlementDto {
+    delivery_id: String,
+    lease_token: String,
+}
+
+impl CompleteBatchRequest {
+    pub(super) fn into_settlements(
+        self,
+        namespace: &EntityName,
+    ) -> Result<Vec<LeaseSettlement>, ApiError> {
+        if !(1..=MAX_CONSUMER_LIMIT).contains(&self.settlements.len()) {
+            return Err(ApiError::InvalidRequest);
+        }
+        self.settlements
+            .into_iter()
+            .map(|entry| {
+                SettlementRequest {
+                    lease_token: entry.lease_token,
+                }
+                .into_settlement(namespace.clone(), &entry.delivery_id)
+            })
+            .collect()
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct CompleteBatchResponse {
+    pub(super) results: Vec<CompleteResultDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CompleteResultDto {
+    delivery_id: String,
+    status: &'static str,
+}
+
+impl From<CompleteResult> for CompleteResultDto {
+    fn from(result: CompleteResult) -> Self {
+        Self {
+            delivery_id: result.delivery_id.as_u64().to_string(),
+            status: match result.status {
+                CompleteStatus::Completed => "completed",
+                CompleteStatus::LeaseLost => "lease_lost",
+            },
+        }
     }
 }
 

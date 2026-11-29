@@ -17,6 +17,9 @@ const TRANSITION_FAILED_DELIVERY: &str = include_str!("scripts/transition_failed
 const EXPIRE_DELIVERIES: &str = include_str!("scripts/expire_deliveries.sql");
 const DEAD_LETTER_EXHAUSTED: &str = include_str!("scripts/dead_letter_exhausted.sql");
 
+// Keep the SQL predicate and its partial index aligned with the retry policy.
+const _: () = assert!(MAX_ATTEMPTS == 5);
+
 struct FailureCandidate {
     id: i64,
     attempt_count: i64,
@@ -130,14 +133,7 @@ pub(super) fn dead_letter_exhausted_on(
     let (kind, name, subscription) = delivery_target_params(target);
     tx.execute(
         DEAD_LETTER_EXHAUSTED,
-        params![
-            namespace.as_str(),
-            kind,
-            name,
-            subscription,
-            now_ms,
-            MAX_ATTEMPTS as i64
-        ],
+        params![namespace.as_str(), kind, name, subscription, now_ms],
     )
     .map_err(StoreError::Receive)?;
     Ok(())

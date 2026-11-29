@@ -483,3 +483,155 @@ async fn broker_api_bounds_bearer_tokens_and_strips_credentials_before_dispatch(
     assert_api_error(rejected, StatusCode::UNAUTHORIZED, "unauthorized").await;
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn broker_api_enforces_batch_complete_authorization() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("spool.db");
+    let server = oauth2::jwks_server(Arc::new(AtomicBool::new(false))).await;
+    let policy = authorization_policy(
+        r#"
+        [[applications]]
+        namespace = "demo"
+        application = "export-worker"
+        consume = ["queue:jobs"]
+        [[applications]]
+        namespace = "demo"
+        application = "peer"
+        consume = ["queue:jobs"]
+    "#,
+    );
+    let broker =
+        HttpBroker::start_with_policy(&db, Some(oauth2::verifier(&server).await), policy, |_| {})
+            .await;
+    broker.namespace("demo").await;
+    broker.namespace("other").await;
+    for name in ["jobs", "billing"] {
+        broker.queue("demo", name).await;
+        let mut input = valid_publish();
+        input["target"] = json!({"kind":"queue","name":name});
+        input.as_object_mut().unwrap().remove("deduplicationKey");
+        assert_eq!(
+            broker
+                .post("/v1/namespaces/demo/publish", input)
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+    }
+    let consumer = issue(&broker, "export-worker").await;
+    let peer = issue(&broker, "peer").await;
+    let unconfigured = issue(&broker, "unconfigured").await;
+    let token = oauth2::token("service-account", "batch-complete");
+    let receive = "/v1/namespaces/demo/receive";
+    let jobs = ok_json(
+        oauth2::post(
+            &broker,
+            &consumer,
+            receive,
+            json!({"target":{"kind":"queue","name":"jobs"},"limit":1}),
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    let billing = ok_json(
+        broker
+            .post(
+                receive,
+                json!({"target":{"kind":"queue","name":"billing"},"limit":1}),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    let entry = |body: &Value| {
+        json!({
+            "deliveryId": body["deliveries"][0]["deliveryId"],
+            "leaseToken": body["deliveries"][0]["lease"]["token"]
+        })
+    };
+    let allowed = entry(&jobs);
+    let denied = entry(&billing);
+    {
+        // A persisted lease can predate a narrower authorization policy.
+        let db = rusqlite::Connection::open(&db).unwrap();
+        let id = denied["deliveryId"]
+            .as_str()
+            .unwrap()
+            .parse::<i64>()
+            .unwrap();
+        db.execute(
+            "UPDATE deliveries SET lease_owner_application='export-worker' WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+    }
+    let route = "/v1/namespaces/demo/deliveries/complete-batch";
+    let snapshot = delivery_snapshot(&db);
+    for (auth, path, status) in [
+        (&unconfigured, route, StatusCode::FORBIDDEN),
+        (
+            &consumer,
+            "/v1/namespaces/other/deliveries/complete-batch",
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        assert_eq!(
+            oauth2::post(&broker, auth, path, json!({"settlements":[allowed]}))
+                .await
+                .status(),
+            status
+        );
+    }
+    for entries in [
+        vec![],
+        vec![allowed.clone(), allowed.clone()],
+        vec![allowed.clone(); 17],
+        vec![
+            allowed.clone(),
+            json!({"deliveryId":"99","leaseToken":"invalid"}),
+        ],
+    ] {
+        assert_eq!(
+            oauth2::post(&broker, &consumer, route, json!({"settlements":entries}))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let response = ok_json(
+        oauth2::post(&broker, &peer, route, json!({"settlements":[allowed]})).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        response["results"],
+        json!([{"deliveryId":allowed["deliveryId"],"status":"lease_lost"}])
+    );
+    assert_eq!(delivery_snapshot(&db), snapshot);
+
+    let response = ok_json(
+        oauth2::post(
+            &broker,
+            &token,
+            route,
+            json!({"settlements":[denied,allowed]}),
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        response["results"],
+        json!([
+            {"deliveryId":denied["deliveryId"],"status":"lease_lost"},
+            {"deliveryId":allowed["deliveryId"],"status":"completed"}
+        ])
+    );
+    let after = delivery_snapshot(&db);
+    assert_eq!(after.0, snapshot.0);
+    assert_eq!(after.1[1], snapshot.1[1]);
+    broker.stop().await;
+    server.shutdown().await;
+}

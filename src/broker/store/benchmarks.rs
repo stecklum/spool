@@ -246,3 +246,70 @@ fn report_consumer(
         }),
     );
 }
+
+#[test]
+#[ignore = "manual SQLite batch complete benchmark"]
+fn benchmark_batch_complete() {
+    use crate::broker::delivery::CompleteStatus;
+
+    let count = 3_200;
+    for batch in [16, 100] {
+        for mode in ["single", "batch"] {
+            let (_directory, mut store, ns) = setup();
+            warm_consumer(&mut store, &ns, batch);
+            seed(
+                &mut store,
+                &ns,
+                &bench::message(bench::queue("jobs"), PAYLOAD),
+                count,
+            );
+            let target = DeliveryTarget::Queue("jobs".parse().unwrap());
+            let access = ConsumerAccess::Trusted;
+            let mut receive = Vec::with_capacity(count / batch);
+            let mut complete = Vec::with_capacity(count);
+            let started = Instant::now();
+            for _ in 0..count / batch {
+                let before = Instant::now();
+                let deliveries = store.receive_batch(&access, &ns, &target, batch).unwrap();
+                receive.push(before.elapsed());
+                assert_eq!(deliveries.len(), batch);
+                if mode == "single" {
+                    for delivery in &deliveries {
+                        let settlement = bench::settlement(&ns, delivery);
+                        let before = Instant::now();
+                        store.complete(&access, &settlement).unwrap();
+                        complete.push(before.elapsed());
+                    }
+                } else {
+                    let settlements = deliveries
+                        .iter()
+                        .map(|delivery| bench::settlement(&ns, delivery))
+                        .collect::<Vec<_>>();
+                    let before = Instant::now();
+                    let results = store.complete_batch(&access, &ns, &settlements).unwrap();
+                    complete.push(before.elapsed());
+                    assert_eq!(results.len(), batch);
+                    assert!(
+                        results
+                            .iter()
+                            .all(|result| result.status == CompleteStatus::Completed)
+                    );
+                }
+            }
+            let elapsed = started.elapsed();
+            assert_eq!(
+                bench::database_counts(&store.connection, "jobs"),
+                [count, 0, 0, count, 0]
+            );
+            bench::report(
+                "sqlite-batch-complete",
+                json!({"receiveBatchSize":batch,"settlementMode":mode,"payloadBytes":PAYLOAD,
+                    "measuredDeliveries":count,"warmupOperations":WARMUP}),
+                json!({"elapsedMs":elapsed.as_secs_f64()*1000.0,"completed":count,
+                    "completedPerSecond":bench::per_second(count, elapsed),"receiveTransactions":receive.len(),
+                    "completeTransactions":complete.len(),"receiveLatencyUs":bench::LatencySummary::from_samples(receive),
+                    "completeLatencyUs":bench::LatencySummary::from_samples(complete)}),
+            );
+        }
+    }
+}

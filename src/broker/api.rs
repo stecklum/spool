@@ -165,6 +165,10 @@ fn router_with_state(
             "/namespaces/{namespace}/deliveries/{id}/complete",
             post(complete),
         )
+        .route(
+            "/namespaces/{namespace}/deliveries/complete-batch",
+            post(complete_batch),
+        )
         .route("/namespaces/{namespace}/deliveries/{id}/renew", post(renew))
         .route(
             "/namespaces/{namespace}/deliveries/{id}/abandon",
@@ -529,6 +533,26 @@ async fn complete(
         authorize_settlement(&state.authorization, &principal, path, request)?;
     state.store.complete(access, settlement).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn complete_batch(
+    State(state): State<BrokerApiState>,
+    Extension(principal): Extension<Principal>,
+    ApiPath(namespace): ApiPath<String>,
+    ApiJson(request): ApiJson<CompleteBatchRequest>,
+) -> Result<Json<CompleteBatchResponse>, ApiError> {
+    let namespace = parse_namespace(&namespace)?;
+    let access = state
+        .authorization
+        .consumer_access(&principal, &namespace)?;
+    let settlements = request.into_settlements(&namespace)?;
+    let results = state
+        .store
+        .complete_batch(access, namespace, settlements)
+        .await?;
+    Ok(Json(CompleteBatchResponse {
+        results: results.into_iter().map(Into::into).collect(),
+    }))
 }
 
 async fn renew(
