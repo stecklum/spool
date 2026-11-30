@@ -1,3 +1,6 @@
 {
-  "dotnet.defaultSolution": "Spool.slnx"
+  "dotnet.defaultSolution": "Spool.slnx",
+  "files.associations": {
+    "LICENSE": "plaintext"
+  }
 }

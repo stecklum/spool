@@ -23,4 +23,12 @@ The published release notes identify the commit, the Docker Hub index digest, th
 
 ## Publishing credentials
 
-The `release` GitHub Actions environment uses the `DOCKERHUB_USERNAME` variable and `DOCKERHUB_TOKEN` secret for a Docker Hub account with push access to the public `stecklum/spool` repository. Set the `NUGET_USER` variable to the NuGet.org account name. Register a NuGet Trusted Publishing policy for `stecklum/spool`, workflow `release.yml`, environment `release`, and package ID `Spool.Client`, including permission for the first publication.
+Create the `release` environment under **Settings → Environments** in the GitHub repository that will publish the artifacts. Add these entries to that environment.
+
+| Name | Type | Value |
+| --- | --- | --- |
+| `DOCKERHUB_USERNAME` | Environment variable | Docker Hub account name with push access to `stecklum/spool`. |
+| `DOCKERHUB_TOKEN` | Environment secret | Docker Hub access token with push permission. |
+| `NUGET_USER` | Environment variable | NuGet.org account name. |
+
+Register a NuGet Trusted Publishing policy for `stecklum/spool`, workflow `release.yml`, environment `release`, and package ID `Spool.Client`, including permission for the first publication.
