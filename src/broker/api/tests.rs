@@ -101,7 +101,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     broker::store::actor::{MessageStoreHandle, MessageStoreWorker, start_message_store},
-    config::{ApiToken, Config, RawConfig},
+    config::ApiToken,
     test_support::TestServer,
 };
 
@@ -109,12 +109,7 @@ const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef012345
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn test_token() -> ApiToken {
-    Config::try_from(RawConfig {
-        api_token: Some(TEST_TOKEN.into()),
-        ..Default::default()
-    })
-    .unwrap()
-    .api_token
+    TEST_TOKEN.parse().unwrap()
 }
 
 const OPERATIONAL_POLICY: &str = r#"

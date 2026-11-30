@@ -8,8 +8,6 @@ use futures_util::future::join_all;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use crate::config::parse_delivery_url;
-
 use super::{
     delivery::{DeliveryTarget, LeaseSettlement, LeasedDelivery},
     message::EntityName,
@@ -39,7 +37,17 @@ impl WebhookBinding {
         target: DeliveryTarget,
         endpoint: &str,
     ) -> Result<Self, WebhookConfigError> {
-        let endpoint = parse_delivery_url(endpoint).map_err(WebhookConfigError::InvalidEndpoint)?;
+        let endpoint = reqwest::Url::parse(endpoint)
+            .map_err(|_| WebhookConfigError::InvalidEndpoint("delivery url could not be parsed"))?;
+        if !matches!(endpoint.scheme(), "http" | "https")
+            || endpoint.host_str().is_none()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+        {
+            return Err(WebhookConfigError::InvalidEndpoint(
+                "delivery URL must use HTTP(S), include a host and contain no credentials",
+            ));
+        }
         if endpoint.fragment().is_some() {
             return Err(WebhookConfigError::InvalidEndpoint(
                 "delivery URL must contain no fragment",

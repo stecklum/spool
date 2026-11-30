@@ -1,29 +1,13 @@
-//! Local HTTP receiver for exercising SPOOL's delivery transport.
+//! Local HTTP receiver for exercising SPOOL webhooks.
 
 use std::{io, time::Duration};
 
 use axum::{
-    Json, Router,
+    Router,
     body::Bytes,
     http::{HeaderMap, StatusCode},
     routing::post,
 };
-use serde::Deserialize;
-
-#[derive(Deserialize)]
-struct DeliveryRequest {
-    id: u64,
-    topic: String,
-}
-
-async fn receive_delivery(Json(request): Json<DeliveryRequest>) -> StatusCode {
-    println!(
-        "[Receiver] Event #{} received: {}",
-        request.id, request.topic
-    );
-
-    demo_status(&request.topic).await
-}
 
 async fn receive_webhook(headers: HeaderMap, payload: Bytes) -> StatusCode {
     let Some(subject) = headers
@@ -61,12 +45,9 @@ async fn demo_status(subject: &str) -> StatusCode {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
-    let app = Router::new()
-        .route("/deliver", post(receive_delivery))
-        .route("/webhook", post(receive_webhook));
+    let app = Router::new().route("/webhook", post(receive_webhook));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:4000").await?;
 
-    println!("[Receiver] Listening on http://127.0.0.1:4000/deliver");
     println!("[Receiver] Listening on http://127.0.0.1:4000/webhook");
 
     axum::serve(listener, app).await

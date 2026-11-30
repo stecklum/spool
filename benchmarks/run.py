@@ -440,7 +440,7 @@ def run_process_case(args, binary, collector, layer, workload):
         database = directory / "spool.db"
         token = secrets.token_hex(32)
         environment = clean_environment() | {
-            "SPOOL_MODE": "broker", "SPOOL_BROKER_DB": str(database), "SPOOL_BIND_ADDR": "127.0.0.1:0",
+            "SPOOL_BROKER_DB": str(database), "SPOOL_BIND_ADDR": "127.0.0.1:0",
             "SPOOL_API_TOKEN": token, "SPOOL_TELEMETRY": args.telemetry,
             "RUST_LOG": "spool=info", "NO_COLOR": "1",
         }

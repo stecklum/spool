@@ -8,12 +8,9 @@ use tower::ServiceExt;
 use tracing::instrument::WithSubscriber;
 use tracing_subscriber::prelude::*;
 
-use crate::{
-    broker::{
-        api, health::Health, message::MessageTtl, metrics::BrokerMetrics, operations::Statistics,
-        security::authorization::AuthorizationPolicy,
-    },
-    config::{Config, RawConfig},
+use crate::broker::{
+    api, health::Health, message::MessageTtl, metrics::BrokerMetrics, operations::Statistics,
+    security::authorization::AuthorizationPolicy,
 };
 
 use super::super::super::tests::message_with_key;
@@ -22,12 +19,7 @@ use super::*;
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn router(store: MessageStoreHandle, shutdown: CancellationToken, health: Health) -> axum::Router {
-    let token = Config::try_from(RawConfig {
-        api_token: Some(TOKEN.into()),
-        ..Default::default()
-    })
-    .unwrap()
-    .api_token;
+    let token = TOKEN.parse().unwrap();
     api::router(
         store,
         token,

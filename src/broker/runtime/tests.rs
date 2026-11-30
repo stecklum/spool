@@ -184,18 +184,6 @@ async fn broker_runtime_starts_serves_and_shuts_down_cleanly() {
             .status(),
         StatusCode::OK
     );
-    assert_eq!(
-        runtime
-            .client
-            .post(runtime.url.join("events").unwrap())
-            .bearer_auth(TOKEN)
-            .json(&json!({"topic":"legacy.only"}))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
     runtime.create_namespace("demo").await;
     for queue in ["jobs", "webhook-jobs"] {
         assert_eq!(

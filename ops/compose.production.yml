@@ -2,7 +2,6 @@ services:
   spool:
     image: ${SPOOL_IMAGE:?Set the tested SPOOL image reference}
     environment:
-      - SPOOL_MODE=broker
       - SPOOL_BIND_ADDR=0.0.0.0:3000
       - SPOOL_ALLOW_REMOTE_BIND=1
       - SPOOL_BROKER_DB=/var/lib/spool/spool.db

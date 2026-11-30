@@ -18,33 +18,6 @@ use super::{ApiToken, ConfigError, parse_bind_addr, validate_bind_addr};
 const TOKEN_FILE_LIMIT_BYTES: usize = 1024;
 const TOKEN_SOURCES: &str = "SPOOL_API_TOKEN / SPOOL_API_TOKEN_FILE";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AppMode {
-    Legacy,
-    Broker,
-}
-
-impl AppMode {
-    pub(crate) fn from_env() -> Result<Self, ConfigError> {
-        Self::try_from(read_env("SPOOL_MODE")?.as_deref())
-    }
-}
-
-impl TryFrom<Option<&str>> for AppMode {
-    type Error = ConfigError;
-
-    fn try_from(value: Option<&str>) -> Result<Self, Self::Error> {
-        match value {
-            None | Some("legacy") => Ok(Self::Legacy),
-            Some("broker") => Ok(Self::Broker),
-            _ => Err(ConfigError::Invalid {
-                name: "SPOOL_MODE",
-                reason: "expected legacy or broker",
-            }),
-        }
-    }
-}
-
 pub(crate) struct BrokerConfig {
     pub(crate) bind_addr: SocketAddr,
     pub(crate) allow_remote_bind: bool,

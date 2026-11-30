@@ -110,3 +110,53 @@ fn subscriptions_preserve_filters_and_match_subjects() {
         assert_eq!(matching, expected);
     }
 }
+
+#[test]
+fn topic_patterns_match_at_segment_boundaries() {
+    for (pattern, topic, expected_match) in [
+        ("*", "invoice.created", true),
+        ("*", "invoice..created", false),
+        ("*", "", false),
+        ("invoice.created", "invoice.created", true),
+        ("invoice.created", "invoice.deleted", false),
+        ("invoice.created", "Invoice.created", false),
+        ("invoice.*", "invoice.created", true),
+        ("invoice.*", "invoice.payment.received", true),
+        ("invoice.*", "invoice", false),
+        ("invoice.*", "invoices.created", false),
+        ("invoice.*", "Invoice.created", false),
+        ("invoice.*", "invoice.", false),
+        ("invoice.*", "invoice..created", false),
+        ("invoice.payment.*", "invoice.payment.received", true),
+        ("Invoice_2.*", "Invoice_2.Paid-v3", true),
+    ] {
+        let parsed = pattern.parse::<TopicPattern>().unwrap();
+        assert_eq!(
+            parsed.matches(topic),
+            expected_match,
+            "unexpected match for pattern {pattern:?} and topic {topic:?}",
+        );
+    }
+
+    for pattern in [
+        "",
+        ".invoice",
+        "invoice.",
+        "invoice..created",
+        "invoice.*.created",
+        "invoice.pay*",
+        "*.created",
+        "invoice.**",
+        "invoice..*",
+        "invoice.created ",
+        "invoice.überwiesen",
+    ] {
+        assert!(
+            matches!(
+                pattern.parse::<TopicPattern>(),
+                Err(ResourceError::InvalidFilter)
+            ),
+            "expected invalid topic pattern {pattern:?}",
+        );
+    }
+}

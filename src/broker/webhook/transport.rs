@@ -1,12 +1,13 @@
 use std::{fmt, time::Duration};
 
+use opentelemetry::global;
+use opentelemetry_http::HeaderInjector;
 use reqwest::{StatusCode, header::CONTENT_TYPE};
 use tracing::Instrument;
 
-use crate::{
-    broker::delivery::LeasedDelivery,
-    transport::{delivery_client_builder, inject_delivery_trace_context},
-};
+use tracing_opentelemetry::OpenTelemetrySpanExt;
+
+use crate::broker::delivery::LeasedDelivery;
 
 use super::idempotency_key;
 
@@ -38,7 +39,9 @@ pub(crate) struct WebhookTransport {
 
 impl WebhookTransport {
     pub(super) fn new(endpoint: reqwest::Url) -> Result<Self, WebhookError> {
-        let client = delivery_client_builder()
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .no_proxy()
             .build()
             .map_err(|_| WebhookError::ClientBuild)?;
@@ -67,7 +70,7 @@ impl WebhookTransport {
                 .body(message.payload().clone())
                 .build()
                 .map_err(|_| WebhookError::RequestBuild)?;
-            inject_delivery_trace_context(&mut request);
+            inject_trace_context(&mut request);
             match tokio::time::timeout(timeout, self.client.execute(request)).await {
                 Ok(Ok(response)) => Ok(response.status()),
                 Ok(Err(error)) if error.is_timeout() => Err(WebhookError::Timeout),
@@ -78,4 +81,11 @@ impl WebhookTransport {
         .instrument(span)
         .await
     }
+}
+
+fn inject_trace_context(request: &mut reqwest::Request) {
+    let client_context = tracing::Span::current().context();
+    global::get_text_map_propagator(|propagator| {
+        propagator.inject_context(&client_context, &mut HeaderInjector(request.headers_mut()));
+    });
 }

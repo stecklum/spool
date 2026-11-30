@@ -1,7 +1,6 @@
-/archives
 /target
 
-# Local broker databases, SQLite sidecars, and event journal copies
+# Local data files and SQLite sidecars
 *.db
 *.db-*
 *.sqlite
@@ -32,5 +31,6 @@ oauth2.toml.*
 !/src/broker/security/oauth2/fixtures/key-b.pem
 !/src/broker/security/oauth2/fixtures/key-b-public.pem
 
-# Local SDK package output
+# Local .NET SDK and package output
+/.dotnet/
 /artifacts/nuget/

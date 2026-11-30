@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, header::AUTHORIZATION};
+use subtle::ConstantTimeEq;
 
 use crate::{
-    auth::{bearer_token, matches_api_token},
     broker::security::{ApiKey, Principal, oauth2::OAuth2Error},
+    config::ApiToken,
 };
 
 use super::{RequestPolicy, error::ApiError};
@@ -57,4 +58,19 @@ pub(super) async fn authenticate(
             });
     }
     Err(ApiError::Unauthorized)
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let (scheme, token) = values
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))?;
+    let token = token.trim_start_matches(' ');
+    (values.next().is_none() && scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty())
+        .then_some(token)
+}
+
+fn matches_api_token(token: &str, expected: &ApiToken) -> bool {
+    bool::from(token.as_bytes().ct_eq(expected.as_bytes()))
 }

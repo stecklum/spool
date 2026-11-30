@@ -101,24 +101,24 @@ fn store_migrates_from_v5_preserving_existing_deliveries() {
     ] {
         tx.execute_batch(schema).unwrap();
     }
-    tx.execute_batch("INSERT INTO queues VALUES ('veyra', 'jobs'), ('veyra', 'legacy');")
+    tx.execute_batch("INSERT INTO queues VALUES ('veyra', 'jobs'), ('veyra', 'historical');")
         .unwrap();
     let mut fixtures = Vec::new();
     for (queue, state, attempts, expires, completed) in [
         ("jobs", "available", 0, None, None),
         ("jobs", "leased", 1, Some(130_000), None),
         ("jobs", "completed", 2, None, Some(110_000)),
-        ("legacy", "available", 7, None, None),
+        ("historical", "available", 7, None, None),
     ] {
         tx.execute(
-            INSERT_LEGACY_MESSAGE,
+            INSERT_HISTORICAL_MESSAGE,
             params![
                 namespace.as_str(),
                 "queue",
                 queue,
                 "work.check_requested",
                 "application/octet-stream",
-                &b"legacy"[..],
+                &b"historical"[..],
                 "[]",
                 None::<String>,
                 None::<String>,
@@ -167,7 +167,7 @@ fn store_migrates_from_v5_preserving_existing_deliveries() {
             .get_message(&namespace, message_id_from_sql(*sql_id).unwrap())
             .unwrap()
             .unwrap();
-        assert_eq!(message.message().payload().as_ref(), b"legacy");
+        assert_eq!(message.message().payload().as_ref(), b"historical");
         assert_eq!(message.message().ttl(), None);
         assert_eq!(message.accepted_at(), time(90_000));
     }
@@ -183,8 +183,8 @@ fn store_migrates_from_v5_preserving_existing_deliveries() {
         assert!(exists, "missing index {index}");
     }
 
-    let legacy = DeliveryTarget::Queue("legacy".parse().unwrap());
-    assert_empty(&mut store, &namespace, &legacy, 100_000);
+    let historical = DeliveryTarget::Queue("historical".parse().unwrap());
+    assert_empty(&mut store, &namespace, &historical, 100_000);
     assert_dead_letter(
         &store.connection,
         fixtures[3].0,

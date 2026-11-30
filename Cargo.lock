@@ -1826,7 +1826,6 @@ dependencies = [
 name = "spool"
 version = "1.0.0-rc.1"
 dependencies = [
- "async-trait",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -2089,7 +2088,6 @@ dependencies = [
  "futures-util",
  "libc",
  "pin-project-lite",
- "slab",
  "tokio",
 ]
 

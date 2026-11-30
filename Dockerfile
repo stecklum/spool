@@ -49,7 +49,7 @@ RUN apt-get update \
     && install -d -o 10001 -g 10001 -m 0750 /var/lib/spool
 
 COPY --from=builder /usr/local/bin/spool /usr/local/bin/spool
-ENV SPOOL_MODE=broker SPOOL_BROKER_DB=/var/lib/spool/spool.db
+ENV SPOOL_BROKER_DB=/var/lib/spool/spool.db
 USER 10001:10001
 WORKDIR /var/lib/spool
 EXPOSE 3000

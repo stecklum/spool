@@ -177,7 +177,6 @@ public sealed class BrokerIntegrationTests
             foreach (var name in start.Environment.Keys.Where(name =>
                 name.StartsWith("SPOOL_", StringComparison.Ordinal) || name.StartsWith("OTEL_", StringComparison.Ordinal)).ToArray())
                 start.Environment.Remove(name);
-            start.Environment["SPOOL_MODE"] = "broker";
             start.Environment["SPOOL_BIND_ADDR"] = "127.0.0.1:0";
             start.Environment["SPOOL_BROKER_DB"] = System.IO.Path.Combine(directory, "broker.db");
             start.Environment["SPOOL_API_TOKEN"] = bootstrap;

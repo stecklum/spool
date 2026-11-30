@@ -14,7 +14,7 @@ use super::super::{
     actor::start_message_store,
     message_id_from_sql, message_id_to_sql,
     tests::{
-        CONSUMPTION_SCHEMA, INITIAL_SCHEMA, INSERT_LEGACY_MESSAGE, PUBLISHING_SCHEMA,
+        CONSUMPTION_SCHEMA, INITIAL_SCHEMA, INSERT_HISTORICAL_MESSAGE, PUBLISHING_SCHEMA,
         RESOURCE_SCHEMA, message, message_with_key, subscription,
     },
 };
@@ -132,7 +132,7 @@ fn store_migrates_from_v3_preserving_available_deliveries() {
     )
     .unwrap();
     tx.execute(
-        INSERT_LEGACY_MESSAGE,
+        INSERT_HISTORICAL_MESSAGE,
         params![
             namespace.as_str(),
             "queue",
@@ -608,7 +608,7 @@ fn store_migrates_from_v4_preserving_delivery_states() {
             Bytes::from_static(payload),
         );
         tx.execute(
-            INSERT_LEGACY_MESSAGE,
+            INSERT_HISTORICAL_MESSAGE,
             params![
                 namespace.as_str(),
                 "queue",

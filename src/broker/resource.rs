@@ -1,9 +1,8 @@
 use std::{
     collections::HashSet,
     fmt::{self, Display},
+    str::FromStr,
 };
-
-use crate::routing::TopicPattern;
 
 use super::message::{EntityName, MessageSubject, PublishTarget};
 
@@ -89,7 +88,7 @@ impl SubscriptionDefinition {
             if !seen.insert(pattern.as_str()) {
                 return Err(ResourceError::DuplicateFilter);
             }
-            parsed.push(pattern.parse().map_err(|_| ResourceError::InvalidFilter)?);
+            parsed.push(pattern.parse()?);
         }
 
         Ok(Self {
@@ -111,6 +110,71 @@ impl SubscriptionDefinition {
             .iter()
             .any(|pattern| pattern.matches(subject.as_str()))
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TopicName(String);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TopicPattern {
+    Any,
+    Exact(TopicName),
+    Prefix(TopicName),
+}
+
+impl FromStr for TopicPattern {
+    type Err = ResourceError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value == "*" {
+            return Ok(Self::Any);
+        }
+
+        let prefix = value.strip_suffix(".*");
+        let topic = prefix.unwrap_or(value);
+        if !is_valid_topic(topic) {
+            return Err(ResourceError::InvalidFilter);
+        }
+
+        let topic = TopicName(topic.to_owned());
+        Ok(if prefix.is_some() {
+            Self::Prefix(topic)
+        } else {
+            Self::Exact(topic)
+        })
+    }
+}
+
+impl Display for TopicPattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Any => f.write_str("*"),
+            Self::Exact(topic) => f.write_str(&topic.0),
+            Self::Prefix(topic) => write!(f, "{}.*", topic.0),
+        }
+    }
+}
+
+impl TopicPattern {
+    pub(crate) fn matches(&self, topic: &str) -> bool {
+        match self {
+            Self::Any => is_valid_topic(topic),
+            Self::Exact(exact) => topic == exact.0,
+            Self::Prefix(prefix) => topic
+                .strip_prefix(prefix.0.as_str())
+                .and_then(|rest| rest.strip_prefix('.'))
+                .is_some_and(is_valid_topic),
+        }
+    }
+}
+
+fn is_valid_topic(topic: &str) -> bool {
+    topic.split('.').all(|segment| {
+        !segment.is_empty()
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]

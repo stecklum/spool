@@ -137,6 +137,8 @@ curl --fail --silent --show-error --max-time 5 --retry-all-errors \
 
 Die Anwendung verwendet ihren API-Key oder ihr OAuth2-Access-Token. Das Paket-README beschreibt die Einrichtung des Pakets, Veröffentlichung, Consumer und Fehlersemantik. [Spool.Client](sdk/dotnet/Spool.Client/README.md)
 
+Für die .NET-Entwicklung lädt VS Code `Spool.slnx`. `global.json` legt die SDK-Version fest. Eine lokale Installation unter `.dotnet/` ist möglich, wenn diese Version in der Hostinstallation fehlt.
+
 Für eine Quellcode-Demo mit der oben angelegten Queue und dem Anwendungsschlüssel:
 
 ```sh

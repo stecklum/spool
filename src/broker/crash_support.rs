@@ -3,7 +3,7 @@ use std::{
     env,
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
     sync::{OnceLock, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -88,6 +88,8 @@ pub(super) fn isolated_command(executable: impl AsRef<std::ffi::OsStr>) -> Comma
 
 pub(super) struct CrashProcess {
     child: Child,
+    // Keep the checkpoint blocked while Child::wait reaps the process.
+    _stdin: ChildStdin,
     lines: mpsc::Receiver<io::Result<String>>,
     reader: Option<JoinHandle<()>>,
     cleanup_marker: Option<PathBuf>,
@@ -127,10 +129,12 @@ impl CrashProcess {
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap_or_else(|error| panic!("cannot spawn crash-test process: {error}"));
+        let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (send, lines) = mpsc::channel();
         let mut process = Self {
             child,
+            _stdin: stdin,
             lines,
             reader: None,
             cleanup_marker: None,

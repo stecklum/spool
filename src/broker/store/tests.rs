@@ -16,7 +16,7 @@ pub(super) const RESOURCE_SCHEMA: &str = include_str!("migrations/002_resources.
 pub(super) const PUBLISHING_SCHEMA: &str = include_str!("migrations/003_publishing.sql");
 pub(super) const CONSUMPTION_SCHEMA: &str = include_str!("migrations/004_consumption.sql");
 pub(super) const LEASE_RECOVERY_SCHEMA: &str = include_str!("migrations/005_lease_recovery.sql");
-pub(super) const INSERT_LEGACY_MESSAGE: &str = "INSERT INTO messages (
+pub(super) const INSERT_HISTORICAL_MESSAGE: &str = "INSERT INTO messages (
         namespace, target_kind, target_name, subject, content_type, payload,
         headers_json, correlation_id, deduplication_key, accepted_at_unix_ms
     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
@@ -366,7 +366,7 @@ fn store_migrates_v1_to_v8_without_losing_messages() {
     let tx = connection.transaction().unwrap();
     tx.execute_batch(INITIAL_SCHEMA).unwrap();
     tx.execute(
-        INSERT_LEGACY_MESSAGE,
+        INSERT_HISTORICAL_MESSAGE,
         rusqlite::params![
             namespace.as_str(),
             "topic",
@@ -454,7 +454,7 @@ fn store_migrates_v2_to_v8_without_losing_existing_data() {
     )
     .unwrap();
     tx.execute(
-        INSERT_LEGACY_MESSAGE,
+        INSERT_HISTORICAL_MESSAGE,
         rusqlite::params![
             namespace.as_str(),
             "topic",

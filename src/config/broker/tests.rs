@@ -8,12 +8,7 @@ fn raw_config() -> RawBrokerConfig {
 }
 
 #[test]
-fn broker_config_validates_runtime_mode_and_optional_webhook() {
-    assert_eq!(AppMode::try_from(None).unwrap(), AppMode::Legacy);
-    assert_eq!(AppMode::try_from(Some("legacy")).unwrap(), AppMode::Legacy);
-    assert_eq!(AppMode::try_from(Some("broker")).unwrap(), AppMode::Broker);
-    assert!(AppMode::try_from(Some("unknown")).is_err());
-
+fn broker_config_validates_defaults_and_optional_webhook() {
     assert!(matches!(
         BrokerConfig::try_from(RawBrokerConfig::default()),
         Err(ConfigError::Missing {

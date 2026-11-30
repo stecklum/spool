@@ -123,7 +123,7 @@ jobs:
             --publish 127.0.0.1::3000 \
             --mount "type=bind,src=$scratch/bootstrap,dst=/run/secrets/spool_bootstrap,readonly" \
             --mount "type=bind,src=$scratch/data,dst=/var/lib/spool" \
-            --env SPOOL_MODE=broker --env SPOOL_ALLOW_REMOTE_BIND=1 --env SPOOL_BIND_ADDR=0.0.0.0:3000 \
+            --env SPOOL_ALLOW_REMOTE_BIND=1 --env SPOOL_BIND_ADDR=0.0.0.0:3000 \
             --env SPOOL_BROKER_DB=/var/lib/spool/spool.db --env SPOOL_TELEMETRY=off \
             --env SPOOL_API_TOKEN_FILE=/run/secrets/spool_bootstrap "$SPOOL_IMAGE")
           address="http://$(docker port "$container" 3000/tcp)"

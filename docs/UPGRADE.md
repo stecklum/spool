@@ -22,20 +22,20 @@ Die HTTP-API bleibt bei `/v1`. Migration 011 legt `messages_by_namespace_id` auf
 7. Prüfe Readiness, Schema 11, beide Indizes und einen kleinen Publish-, Receive- und Complete-Durchlauf mit einem Anwendungsschlüssel. Grenze die Probenachrichten klar ab. Prüfe anschließend einen weiteren Start.
 8. Nimm die Clients nach bestandener Prüfung wieder auf.
 
-Für das Beispiel läuft die alte Version in einem Container. Setze `legacy_container` auf dessen tatsächlichen Namen oder seine ID. Kapitel 59 verwendet SIGINT für geordnetes Herunterfahren. Bei einem nativ betriebenen Broker beende den Prozess entsprechend über seinen bisherigen Signal- oder Dienstpfad und warte auf dessen erfolgreichen Exit.
+Für das Beispiel läuft die alte Version in einem Container. Setze `previous_container` auf dessen tatsächlichen Namen oder seine ID. Kapitel 59 verwendet SIGINT für geordnetes Herunterfahren. Bei einem nativ betriebenen Broker beende den Prozess entsprechend über seinen bisherigen Signal- oder Dienstpfad und warte auf dessen erfolgreichen Exit.
 
 ```sh
 spool_compose() {
   docker compose --project-name spool --env-file /srv/spool/production.env -f ops/compose.production.yml "$@"
 }
 db=/srv/spool/data/spool.db
-docker inspect "$legacy_container" --format 'image={{.Image}} reference={{.Config.Image}}'
-test "$(docker inspect "$legacy_container" --format '{{.State.Running}}')" = true
+docker inspect "$previous_container" --format 'image={{.Image}} reference={{.Config.Image}}'
+test "$(docker inspect "$previous_container" --format '{{.State.Running}}')" = true
 sudo sqlite3 -batch -bail -readonly "$db" 'PRAGMA user_version;'
 
 # Erst nach dem kontrollierten Pausieren der Clients ausführen.
-docker stop --signal SIGINT --timeout 60 "$legacy_container"
-test "$(docker inspect "$legacy_container" --format '{{.State.ExitCode}}')" = 0
+docker stop --signal SIGINT --timeout 60 "$previous_container"
+test "$(docker inspect "$previous_container" --format '{{.State.ExitCode}}')" = 0
 test "$(sudo sqlite3 -batch -bail -readonly "$db" 'PRAGMA user_version;')" = 10
 backup=$(sudo ./ops/backup.sh "$db" /srv/spool/backups)
 printf '%s\n' "$backup"
@@ -93,7 +93,7 @@ docker run -d --name spool-restore-check --network spool-restore-check \
   --mount "type=bind,src=$restore_dir,dst=/var/lib/spool" \
   --mount "type=bind,src=$restore_config,dst=/etc/spool,readonly" \
   --mount "type=bind,src=$restore_bootstrap,dst=/run/secrets/spool_bootstrap,readonly" \
-  -e SPOOL_MODE=broker -e SPOOL_BIND_ADDR=127.0.0.1:3000 \
+  -e SPOOL_BIND_ADDR=127.0.0.1:3000 \
   -e SPOOL_BROKER_DB=/var/lib/spool/spool.db \
   -e SPOOL_API_TOKEN_FILE=/run/secrets/spool_bootstrap \
   -e SPOOL_AUTHORIZATION_CONFIG=/etc/spool/authorization.toml -e SPOOL_TELEMETRY=off \

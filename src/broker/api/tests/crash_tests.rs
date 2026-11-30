@@ -194,7 +194,6 @@ fn start_release(
     let mut command = isolated_command(binary);
     command
         .current_dir(database.parent().unwrap())
-        .env("SPOOL_MODE", "broker")
         .env("SPOOL_BIND_ADDR", "127.0.0.1:0")
         .env("SPOOL_BROKER_DB", database)
         .env("SPOOL_API_TOKEN", bootstrap)
