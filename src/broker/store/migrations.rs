@@ -17,6 +17,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/008_api_keys.sql"),
     include_str!("migrations/009_lease_ownership.sql"),
     include_str!("migrations/010_recovery_indexes.sql"),
+    include_str!("migrations/011_retention_indexes.sql"),
 ];
 
 pub(super) fn migrate(connection: &mut Connection) -> Result<(), StoreError> {

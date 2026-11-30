@@ -59,7 +59,7 @@ fn store_initializes_wal_and_schema_version() {
         ("synchronous", 2_i64),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
-        ("user_version", 10),
+        ("user_version", 11),
     ] {
         let actual: i64 = connection.pragma_query_one(None, setting).unwrap();
         assert_eq!(actual, expected, "{setting}");
@@ -79,7 +79,7 @@ fn store_initializes_wal_and_schema_version() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
     drop(store);
 
     let connection = Connection::open(&path).unwrap();
@@ -202,7 +202,7 @@ fn store_migrates_v6_to_v7_registering_existing_namespaces() {
             connection
                 .pragma_query_one::<i64>(None, "user_version")
                 .unwrap(),
-            10
+            11
         );
         let names = connection
             .prepare("SELECT name FROM namespaces ORDER BY name")
@@ -289,7 +289,7 @@ fn store_migrates_from_v7_without_changing_broker_data() {
         connection
             .pragma_query_one::<i64>(None, "user_version")
             .unwrap(),
-        10
+        11
     );
     assert_eq!(broker_data_snapshot(connection), before);
     assert_eq!(snapshot_rows(connection, namespaces_sql), namespaces);
@@ -391,7 +391,7 @@ fn store_migrates_v1_to_v8_without_losing_messages() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
     for table in [
         "messages",
         "queues",
@@ -479,7 +479,7 @@ fn store_migrates_v2_to_v8_without_losing_existing_data() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
     for sql in [
         "SELECT COUNT(*) FROM deliveries",
         "SELECT COUNT(*) FROM publish_deduplication",
@@ -1039,7 +1039,7 @@ fn store_migrates_from_v8_preserving_existing_deliveries() {
             .connection
             .pragma_query_one::<i64>(None, "user_version")
             .unwrap(),
-        10
+        11
     );
     assert_eq!(broker_data_snapshot(&store.connection), before);
     assert_eq!(
@@ -1142,7 +1142,7 @@ fn migration_010_backfills_delivery_expiration() {
             .connection
             .pragma_query_one::<i64>(None, "user_version")
             .unwrap(),
-        10
+        11
     );
     assert_eq!(broker_data_snapshot(&store.connection), before);
     assert_eq!(
@@ -1172,4 +1172,67 @@ pub(super) fn version_nine_delivery_database(path: &Path) -> Connection {
     tx.pragma_update(None, "user_version", 9).unwrap();
     tx.commit().unwrap();
     connection
+}
+
+pub(super) fn version_ten_delivery_database(path: &Path) -> Connection {
+    let mut connection = version_nine_delivery_database(path);
+    let tx = connection.transaction().unwrap();
+    tx.execute_batch(include_str!("migrations/010_recovery_indexes.sql"))
+        .unwrap();
+    tx.execute_batch(
+        "UPDATE messages SET deduplication_key = 'original' WHERE id = 1;
+         INSERT INTO publish_deduplication VALUES ('demo', 'queue', 'jobs', 'original', 1);",
+    )
+    .unwrap();
+    tx.pragma_update(None, "user_version", 10).unwrap();
+    tx.commit().unwrap();
+    connection
+}
+
+pub(super) fn assert_retention_indexes(connection: &Connection) {
+    use rusqlite::types::Value::Text;
+
+    for (query, columns) in [
+        (
+            "SELECT name FROM pragma_index_info('messages_by_namespace_id') ORDER BY seqno",
+            &["namespace", "id"][..],
+        ),
+        (
+            "SELECT name FROM pragma_index_info('deduplication_by_message') ORDER BY seqno",
+            &["message_id"][..],
+        ),
+        (
+            "SELECT name FROM pragma_index_info('messages_publish_identity') ORDER BY seqno",
+            &["namespace", "target_kind", "target_name", "id"][..],
+        ),
+    ] {
+        let expected: Vec<_> = columns
+            .iter()
+            .map(|column| vec![Text((*column).into())])
+            .collect();
+        assert_eq!(snapshot_rows(connection, query), expected);
+    }
+}
+
+#[test]
+fn migration_011_preserves_schema_ten_data_and_reopens() {
+    use crate::broker::crash_support::assert_database_integrity;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spool.db");
+    let db = version_ten_delivery_database(&path);
+    assert_database_integrity(&db, 10);
+    let deliveries = "SELECT * FROM deliveries ORDER BY id";
+    let before = broker_data_snapshot(&db);
+    let deliveries_before = snapshot_rows(&db, deliveries);
+    drop(db);
+
+    for _ in 0..2 {
+        let store = SqliteMessageStore::open(&path).unwrap();
+        let db = &store.connection;
+        assert_database_integrity(db, 11);
+        assert_retention_indexes(db);
+        assert_eq!(broker_data_snapshot(db), before);
+        assert_eq!(snapshot_rows(db, deliveries), deliveries_before);
+    }
 }

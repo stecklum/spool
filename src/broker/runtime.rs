@@ -25,19 +25,41 @@ type ComponentResult = (&'static str, Result<(), ComponentError>);
 
 pub(crate) async fn run_broker() -> Result<(), ComponentError> {
     let config = BrokerConfig::from_env()?;
+    let signal = shutdown_signal()?;
     let listener = TcpListener::bind(config.bind_addr).await?;
     let shutdown = CancellationToken::new();
     let runtime = run_broker_on(listener, config, shutdown.clone());
     tokio::pin!(runtime);
     tokio::select! {
-        result = &mut runtime => result,
-        signal = tokio::signal::ctrl_c() => {
+        biased;
+        signal = signal => {
             shutdown.cancel();
             let result = runtime.await;
             signal?;
             result
-        }
+        },
+        result = &mut runtime => result,
     }
+}
+
+#[cfg(unix)]
+fn shutdown_signal() -> io::Result<impl Future<Output = io::Result<()>>> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        let delivered = tokio::select! {
+            delivered = interrupt.recv() => delivered,
+            delivered = terminate.recv() => delivered,
+        };
+        delivered.ok_or_else(|| io::Error::other("broker shutdown signal stream closed"))
+    })
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> io::Result<impl Future<Output = io::Result<()>>> {
+    Ok(tokio::signal::ctrl_c())
 }
 
 pub(crate) async fn run_broker_on(
@@ -45,10 +67,7 @@ pub(crate) async fn run_broker_on(
     config: BrokerConfig,
     shutdown: CancellationToken,
 ) -> Result<(), ComponentError> {
-    let bind_addr = listener.local_addr()?;
-    if !bind_addr.ip().is_loopback() {
-        return Err(io::Error::other("broker listener must use a loopback address").into());
-    }
+    config.validate_listener(listener.local_addr()?)?;
     let (store, worker) = start_message_store(config.database_path.clone()).await?;
     let result = serve_broker(listener, &store, config, shutdown).await;
 
@@ -118,7 +137,11 @@ async fn serve_broker(
         health.clone(),
         statistics.clone(),
     );
-    tracing::info!(bind_addr = %listener.local_addr()?, "broker listening");
+    tracing::info!(
+        bind_addr = %listener.local_addr()?,
+        version = env!("CARGO_PKG_VERSION"),
+        "broker listening"
+    );
 
     let mut components = JoinSet::new();
     if let Some(targets) = monitoring {

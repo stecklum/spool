@@ -1,0 +1,56 @@
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS builder
+
+ARG TARGETARCH
+ENV CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup \
+    PATH=/usr/local/cargo/bin:$PATH
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential ca-certificates cmake curl pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+COPY rust-toolchain.toml ./
+RUN --mount=type=secret,id=build_ca set -eu; \
+    if [ -f /run/secrets/build_ca ]; then \
+        export CURL_CA_BUNDLE=/run/secrets/build_ca SSL_CERT_FILE=/run/secrets/build_ca; \
+    fi; \
+    case "$TARGETARCH" in \
+        amd64) rust_arch=x86_64; checksum=4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10 ;; \
+        arm64) rust_arch=aarch64; checksum=9732d6c5e2a098d3521fca8145d826ae0aaa067ef2385ead08e6feac88fa5792 ;; \
+        *) echo 'Supported targets are linux/amd64 and linux/arm64' >&2; exit 1 ;; \
+    esac; \
+    curl --fail --silent --show-error --location \
+        "https://static.rust-lang.org/rustup/archive/1.29.0/${rust_arch}-unknown-linux-gnu/rustup-init" \
+        --output /tmp/rustup-init; \
+    echo "$checksum  /tmp/rustup-init" | sha256sum --check; \
+    chmod +x /tmp/rustup-init; \
+    /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain none; \
+    rm /tmp/rustup-init; \
+    cargo --version
+
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN --mount=type=secret,id=build_ca \
+    --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/build/target,sharing=locked set -eu; \
+    if [ -f /run/secrets/build_ca ]; then \
+        export CARGO_HTTP_SSL_CAINFO=/run/secrets/build_ca \
+            CARGO_HTTP_PROXY_CAINFO=/run/secrets/build_ca SSL_CERT_FILE=/run/secrets/build_ca; \
+    fi; \
+    cargo build --release --locked; \
+    install -m 0755 target/release/spool /usr/local/bin/spool
+
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 spool \
+    && useradd --uid 10001 --gid 10001 --home-dir /var/lib/spool --no-create-home --shell /usr/sbin/nologin spool \
+    && install -d -o 10001 -g 10001 -m 0750 /var/lib/spool
+
+COPY --from=builder /usr/local/bin/spool /usr/local/bin/spool
+ENV SPOOL_MODE=broker SPOOL_BROKER_DB=/var/lib/spool/spool.db
+USER 10001:10001
+WORKDIR /var/lib/spool
+EXPOSE 3000
+ENTRYPOINT ["/usr/local/bin/spool"]

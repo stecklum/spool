@@ -4,7 +4,9 @@ use bytes::Bytes;
 
 use crate::broker::{message::PublishTarget, resource::EntityKey};
 
-use super::super::tests::{broker_data_snapshot, message_with_key, subscription};
+use super::super::tests::{
+    broker_data_snapshot, message_with_key, subscription, version_ten_delivery_database,
+};
 use super::*;
 
 const CUTOFF: i64 = 100_000;
@@ -51,6 +53,128 @@ fn add(
 
 fn clock() -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(NOW)
+}
+
+const CHAPTER_59_CANDIDATES: &str = "
+SELECT m.id, m.deduplication_key IS NOT NULL OR EXISTS (
+    SELECT 1 FROM publish_deduplication p
+    WHERE p.namespace = m.namespace AND p.target_kind = m.target_kind
+      AND p.target_name = m.target_name AND p.message_id = m.id
+)
+FROM messages m
+WHERE m.namespace = ?1 AND m.id > ?2
+ORDER BY m.id
+LIMIT ?3";
+
+#[test]
+fn retention_indexes_preserve_candidate_page_and_protection() {
+    const CURSOR: i64 = 7_800;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spool.db");
+    let db = version_ten_delivery_database(&path);
+    db.execute_batch(
+        "BEGIN;
+         INSERT INTO namespaces VALUES ('other');
+         INSERT INTO queues VALUES ('other', 'jobs');
+         WITH RECURSIVE ids(id) AS (VALUES (5) UNION ALL SELECT id + 1 FROM ids WHERE id < 8200)
+         INSERT INTO messages (
+             id, namespace, target_kind, target_name, subject, content_type, payload,
+             headers_json, accepted_at_unix_ms, deduplication_key
+         )
+         SELECT id, CASE id % 2 WHEN 0 THEN 'demo' ELSE 'other' END, 'queue', 'jobs',
+             'work.started', 'text/plain', X'01', '[]', 1000,
+             CASE WHEN id % 8 IN (0, 1, 4, 5) THEN 'key-' || id END
+         FROM ids;
+         INSERT INTO publish_deduplication
+         SELECT namespace, target_kind, target_name, 'key-' || id, id
+         FROM messages WHERE id >= 5 AND id % 8 IN (0, 1, 2, 3);
+         INSERT INTO deliveries (
+             namespace, message_id, target_kind, target_name, state, attempt_count,
+             available_at_unix_ms, completed_at_unix_ms
+         )
+         SELECT namespace, id, target_kind, target_name, 'completed', 1, 1000, 100000
+         FROM messages WHERE id >= 5;
+         COMMIT;",
+    )
+    .unwrap();
+
+    let candidates = |db: &rusqlite::Connection, sql| {
+        db.prepare(sql)
+            .unwrap()
+            .query_map(params!["demo", CURSOR, MAX_SCAN as i64], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let previous = candidates(&db, CHAPTER_59_CANDIDATES);
+    drop(db);
+
+    let namespace = "demo".parse().unwrap();
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    let page = candidates(&store.connection, CANDIDATES);
+    assert_eq!(page, previous);
+    let expected: Vec<_> = (7_802..=8_000)
+        .step_by(2)
+        .map(|id| (id, id % 8 != 6))
+        .collect();
+    assert_eq!(page, expected);
+
+    let plan = store
+        .connection
+        .prepare(&format!("EXPLAIN QUERY PLAN {CANDIDATES}"))
+        .unwrap()
+        .query_map(params!["demo", CURSOR, MAX_SCAN as i64], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    println!(
+        "SQLite {} retention plan:\n{}",
+        rusqlite::version(),
+        plan.join("\n")
+    );
+    assert!(plan.iter().any(|step| {
+        step.contains("messages_by_namespace_id")
+            && step.contains("namespace=?")
+            && (step.contains(" AND id>?") || step.contains(" AND rowid>?"))
+    }));
+    assert!(plan.iter().any(|step| {
+        step.contains("deduplication_by_message") && step.contains("message_id=?")
+    }));
+    assert!(!plan.iter().any(|step| step.contains("TEMP B-TREE")));
+
+    let before = broker_data_snapshot(&store.connection);
+    let dry = store
+        .prune_at(&namespace, options(true, CURSOR, MAX_SCAN), clock)
+        .unwrap();
+    assert_eq!(dry.scanned_messages, MAX_SCAN);
+    assert_eq!((dry.eligible_messages, dry.eligible_deliveries), (25, 25));
+    assert_eq!((dry.deleted_messages, dry.deleted_deliveries), (0, 0));
+    assert_eq!(dry.next_after_message_id.as_deref(), Some("8000"));
+    assert_eq!(broker_data_snapshot(&store.connection), before);
+
+    let pruned = store
+        .prune_at(&namespace, options(false, CURSOR, MAX_SCAN), clock)
+        .unwrap();
+    assert_eq!(pruned.scanned_messages, MAX_SCAN);
+    assert_eq!(
+        (pruned.deleted_messages, pruned.deleted_deliveries),
+        (25, 25)
+    );
+    assert_eq!(pruned.next_after_message_id, dry.next_after_message_id);
+    let remaining = store
+        .connection
+        .prepare("SELECT id FROM messages WHERE id > ?1 AND id <= 8000 ORDER BY id")
+        .unwrap()
+        .query_map([CURSOR], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let expected_remaining: Vec<_> = (7_801..=8_000).filter(|id| id % 8 != 6).collect();
+    assert_eq!(remaining, expected_remaining);
 }
 
 #[test]
@@ -147,6 +271,59 @@ fn retention_preserves_active_and_deduplicated_messages() {
         ),
         (1, 1, 1)
     );
+}
+
+#[test]
+fn retention_resumes_at_the_first_fanout_above_the_delivery_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, namespace, target) = fixture(&dir.path().join("spool.db"));
+    for i in 0..498 {
+        store
+            .create_subscription(&subscription("demo", "work", &format!("x{i}"), &["work.*"]))
+            .unwrap();
+    }
+    for _ in 0..3 {
+        add(&mut store, &namespace, &target, None);
+    }
+    store
+        .connection
+        .execute_batch(
+            "UPDATE deliveries SET state='completed', attempt_count=1, completed_at_unix_ms=100000",
+        )
+        .unwrap();
+
+    let first = store
+        .prune_at(&namespace, options(false, 0, MAX_SCAN), clock)
+        .unwrap();
+    assert_eq!(first.scanned_messages, 2);
+    assert_eq!(
+        (first.deleted_messages, first.deleted_deliveries),
+        (2, MAX_DELIVERIES)
+    );
+    let cursor = first.next_after_message_id.unwrap();
+    assert_eq!(cursor, "2");
+    let remaining: i64 = store
+        .connection
+        .query_row("SELECT count(*) FROM deliveries", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(remaining, 500);
+
+    let tail = store
+        .prune_at(
+            &namespace,
+            options(false, cursor.parse().unwrap(), MAX_SCAN),
+            clock,
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            tail.scanned_messages,
+            tail.deleted_messages,
+            tail.deleted_deliveries
+        ),
+        (1, 1, 500)
+    );
+    assert!(tail.next_after_message_id.is_none());
 }
 
 #[test]

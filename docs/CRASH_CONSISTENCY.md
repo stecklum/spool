@@ -17,11 +17,11 @@ Der Publish-Test mit verlorener Antwort startet im Child Axum mit dem Broker-Rou
 
 ## Integritätsprüfungen
 
-Nach jedem primären Abbruch prüft der Parent SQLite mit `integrity_check` und `foreign_key_check`. Die Tests kontrollieren außerdem Version und Schema, fachliche Fan-out-Vollständigkeit, Deduplizierung, Zustandswechsel, Lease Ownership und die redundante Delivery-TTL. Beim Migrationstest wird zuerst direkt mit `rusqlite::Connection` geöffnet, damit der automatische Store-Start das beobachtete Schema nicht vorzeitig aktualisiert.
+Nach jedem primären Abbruch prüft der Parent SQLite mit `integrity_check` und `foreign_key_check`. Die Tests kontrollieren außerdem Version und Schema, fachliche Fan-out-Vollständigkeit, Deduplizierung, Zustandswechsel, Lease Ownership und die redundante Delivery-TTL ab Schema 10. Der aktuelle Migrationstest prüft die Upgrade-Pfade 9 → 11 und 10 → 11 vor und nach dem Commit. Er öffnet zuerst direkt mit `rusqlite::Connection`, damit der automatische Store-Start das beobachtete Schema nicht vorzeitig aktualisiert. Er prüft in Schema 11 auch die Retention-Indizes und den regulären Wiederanlauf.
 
 Die Versuche decken SIGKILL und eine nach SQLite-Commit verlorene HTTP-Antwort ab. Ein Ausfall des Speichermediums, Stromverlust und Exactly-once-Verarbeitung liegen außerhalb des geprüften Modells.
 
-## Testprotokoll
+## Historisches Testprotokoll aus Kapitel 59
 
 Ausgeführt am 29. November 2026 auf macOS 27.2.1 mit Rust 1.99.0, gebündeltem SQLite 3.54.1 und .NET SDK 10.0.404. Alle folgenden Fälle liefen im Release-Profil. Die Zahlen in der letzten Spalte geben erfolgreiche Wiederholungen pro Fall an.
 

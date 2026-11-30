@@ -35,16 +35,22 @@ impl Runtime {
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bind_addr = listener.local_addr().unwrap();
-        let url = Url::parse(&format!("http://{bind_addr}/")).unwrap();
         let config = BrokerConfig {
             monitoring: None,
             bind_addr,
+            allow_remote_bind: false,
             database_path: database_path.to_owned(),
             api_token: TOKEN.parse().unwrap(),
             webhook,
             oauth2: None,
             authorization,
         };
+        Self::spawn(listener, config)
+    }
+
+    fn spawn(listener: TcpListener, config: BrokerConfig) -> Self {
+        let port = listener.local_addr().unwrap().port();
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(run_broker_on(listener, config, shutdown.clone()));
         let client = Client::builder().no_proxy().timeout(WAIT).build().unwrap();
@@ -99,6 +105,42 @@ impl Runtime {
         assert_eq!(response.status(), StatusCode::CREATED);
         response.json().await.unwrap()
     }
+}
+
+#[tokio::test]
+async fn broker_runtime_checks_the_actual_listener_address() {
+    let directory = tempfile::tempdir().unwrap();
+    let database_path = directory.path().join("spool.db");
+    let config = |allow_remote_bind| BrokerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        allow_remote_bind,
+        database_path: database_path.clone(),
+        api_token: TOKEN.parse().unwrap(),
+        webhook: None,
+        oauth2: None,
+        authorization: None,
+        monitoring: None,
+    };
+
+    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let error = run_broker_on(listener, config(false), CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("SPOOL_ALLOW_REMOTE_BIND=1"));
+    assert!(!database_path.exists());
+
+    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let runtime = Runtime::spawn(listener, config(true));
+    let response = runtime
+        .client
+        .get(runtime.url.join("livez").unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    runtime.shutdown.cancel();
+    timeout(WAIT, runtime.task).await.unwrap().unwrap().unwrap();
+    assert_database_released(&database_path);
 }
 
 fn webhook(endpoint: &Url, queue: &str) -> WebhookBinding {

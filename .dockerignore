@@ -1,0 +1,16 @@
+**
+!Dockerfile
+!.dockerignore
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!src/
+!src/**
+src/**/.env*
+src/**/*.db*
+src/**/*.sqlite*
+src/**/*.jsonl*
+src/**/*.pem
+src/**/*.key
+src/**/*.p12
+src/**/*.pfx

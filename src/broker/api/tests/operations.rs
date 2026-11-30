@@ -119,7 +119,18 @@ async fn broker_backup_can_be_restored_consistently() {
     let restored_path = restore_dir.join("spool.db");
     fs::copy(backup, &restored_path).unwrap();
     let db = Connection::open(&restored_path).unwrap();
-    assert_database_integrity(&db, 10);
+    assert_database_integrity(&db, 11);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name IN (
+                'messages_by_namespace_id', 'deduplication_by_message'
+            )",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
     assert_eq!(
         db.query_row("SELECT count(*) FROM messages", [], |row| row
             .get::<_, i64>(0))

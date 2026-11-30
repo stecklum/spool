@@ -18,6 +18,9 @@ ARCHIVE="$ARCHIVE_DIR/$ARCHIVE"
 
 # Dateien und Ordner relativ zum Projektverzeichnis
 INCLUDE=(
+    ".dockerignore"
+    ".github"
+    ".gitignore"
     "benchmarks"
     "docs"
     "ops"
@@ -25,8 +28,14 @@ INCLUDE=(
     "sdk"
     "tests"
     "examples"
+    "scripts"
     "Cargo.toml"
     "Cargo.lock"
+    "Dockerfile"
+    "global.json"
+    "rust-toolchain.toml"
+    "otel-collector.yml"
+    "routes.toml"
     "README.md"
 )
 

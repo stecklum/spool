@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master, main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Check Rust toolchain
+        run: rustc --version && cargo --version
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Check lints
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Run Rust tests
+        run: cargo test --locked
+
+  dotnet:
+    name: .NET SDK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7 # v5.2.0
+        with:
+          global-json-file: global.json
+      - name: Run SDK tests
+        run: dotnet test sdk/dotnet/Spool.Client.Tests --configuration Release
+
+  operations:
+    name: Monitoring and Compose
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Check and test Prometheus rules
+        working-directory: ops/prometheus
+        run: |
+          promtool=(docker run --rm --user "$(id -u):$(id -g)"
+            --mount "type=bind,src=$PWD,dst=/rules,readonly"
+            --workdir /rules --entrypoint /bin/promtool prom/prometheus:v3.5.0)
+          "${promtool[@]}" check rules spool-alerts.yml
+          "${promtool[@]}" test rules spool-alerts.test.yml
+      - name: Validate local and production Compose
+        env:
+          SPOOL_IMAGE: spool:ci
+          SPOOL_HOSTNAME: spool.example.invalid
+          SPOOL_TRAEFIK_NETWORK: traefik-ci
+          SPOOL_TRAEFIK_ENTRYPOINT: websecure
+          SPOOL_TRAEFIK_CERTRESOLVER: ci
+        run: |
+          docker compose --file ops/compose.yml config --quiet
+          docker compose --file ops/compose.production.yml config --quiet

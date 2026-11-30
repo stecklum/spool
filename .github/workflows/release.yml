@@ -1,0 +1,166 @@
+name: Release artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Docker target for the Ubuntu server
+        required: true
+        type: choice
+        options:
+          - linux/amd64
+          - linux/arm64
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: CI checks
+    uses: ./.github/workflows/ci.yml
+
+  candidate:
+    name: Build and verify candidate
+    needs: checks
+    runs-on: ${{ inputs.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET_PLATFORM: ${{ inputs.platform }}
+      DOTNET_NOLOGO: 'true'
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7 # v5.2.0
+        with:
+          global-json-file: global.json
+      - name: Confirm platform and release inputs
+        id: release
+        run: |
+          case "$TARGET_PLATFORM:$(uname -m)" in
+            linux/amd64:x86_64|linux/arm64:aarch64) ;;
+            *) printf 'Unexpected runner architecture for %s\n' "$TARGET_PLATFORM" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "spool") | .version')
+          sdk_version=$(dotnet msbuild sdk/dotnet/Spool.Client/Spool.Client.csproj -getProperty:Version)
+          test "$version" = "$sdk_version"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+          printf 'version=%s\narch=%s\n' "$version" "${TARGET_PLATFORM#linux/}" >> "$GITHUB_OUTPUT"
+          printf 'SPOOL_VERSION=%s\nSPOOL_IMAGE=spool:%s\n' "$version" "$version" >> "$GITHUB_ENV"
+          mkdir -p artifacts/{reports,nuget}
+      - name: Install SQLite CLI
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes sqlite3
+      - name: Build and run Linux integration tests
+        run: |
+          cargo build --release --locked 2>&1 | tee artifacts/reports/rust-release-build.log
+          cargo test --release --locked crash_parent_ -- --ignored --nocapture --test-threads=1 \
+            2>&1 | tee artifacts/reports/crash.log
+          cargo test --release --locked broker_backup_can_be_restored_consistently -- --ignored --nocapture \
+            2>&1 | tee artifacts/reports/backup.log
+          rg --quiet '^test result: ok\. [1-9][0-9]* passed;' artifacts/reports/crash.log
+          rg --quiet '^test result: ok\. [1-9][0-9]* passed;' artifacts/reports/backup.log
+      - name: Execute SDK process integration
+        run: |
+          SPOOL_INTEGRATION_BINARY="$PWD/target/release/spool" \
+            dotnet test sdk/dotnet/Spool.Client.Tests --configuration Release \
+              --filter Category=Integration --results-directory "$PWD/artifacts/reports" \
+              --logger 'trx;LogFileName=sdk-integration.trx'
+          python3 - <<'PY'
+          import sys
+          from xml.etree import ElementTree as ET
+
+          report = ET.parse("artifacts/reports/sdk-integration.trx")
+          tests = report.findall(".//{*}UnitTestResult")
+          lifecycle = "Sdk_completes_messaging_lifecycle_against_real_broker"
+          results = [test for test in tests if test.get("testName", "").endswith(lifecycle)]
+          if len(results) != 1 or results[0].get("outcome") != "Passed":
+              sys.exit(f"SDK broker lifecycle test must execute and pass: {[test.attrib for test in results]}")
+          if any(test.get("outcome") != "Passed" for test in tests):
+              sys.exit("Every selected SDK integration test must execute and pass")
+          PY
+      - name: Build and verify container
+        run: |
+          docker build --platform "$TARGET_PLATFORM" --tag "$SPOOL_IMAGE" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$SPOOL_VERSION" . \
+            2>&1 | tee artifacts/reports/container-build.log
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$SPOOL_IMAGE")" = "$TARGET_PLATFORM"
+          bash ops/scripts/container-smoke.sh "$SPOOL_IMAGE" 2>&1 | tee artifacts/reports/container.log
+      - name: Pack the SDK
+        run: |
+          dotnet pack sdk/dotnet/Spool.Client/Spool.Client.csproj \
+            --configuration Release --output artifacts/nuget -p:PackageVersion="$SPOOL_VERSION" \
+            2>&1 | tee artifacts/reports/nuget-pack.log
+          test -s "artifacts/nuget/Spool.Client.$SPOOL_VERSION.nupkg"
+      - name: Verify the packed SDK against the candidate image
+        run: |
+          scratch=$(mktemp -d)
+          container=''
+          cleanup() {
+            if [[ -n "$container" ]]; then
+              docker rm --force "$container" >/dev/null
+            fi
+            sudo rm -rf -- "$scratch"
+          }
+          trap cleanup EXIT
+          token=$(openssl rand -hex 32)
+          printf '::add-mask::%s\n' "$token"
+          printf '%s\n' "$token" > "$scratch/bootstrap"
+          chmod 0444 "$scratch/bootstrap"
+          mkdir "$scratch/data"
+          sudo chown 10001:10001 "$scratch/data"
+          container=$(docker run --detach --read-only --tmpfs /tmp \
+            --publish 127.0.0.1::3000 \
+            --mount "type=bind,src=$scratch/bootstrap,dst=/run/secrets/spool_bootstrap,readonly" \
+            --mount "type=bind,src=$scratch/data,dst=/var/lib/spool" \
+            --env SPOOL_MODE=broker --env SPOOL_ALLOW_REMOTE_BIND=1 --env SPOOL_BIND_ADDR=0.0.0.0:3000 \
+            --env SPOOL_BROKER_DB=/var/lib/spool/spool.db --env SPOOL_TELEMETRY=off \
+            --env SPOOL_API_TOKEN_FILE=/run/secrets/spool_bootstrap "$SPOOL_IMAGE")
+          address="http://$(docker port "$container" 3000/tcp)"
+          if ! curl --noproxy '*' --fail --silent --show-error --retry 30 --retry-all-errors --retry-delay 1 \
+            --max-time 2 --retry-max-time 35 "$address/readyz" >/dev/null; then
+            docker logs "$container"
+            exit 1
+          fi
+          SPOOL_PACKAGE_PROBE_URL="$address" SPOOL_PACKAGE_PROBE_BOOTSTRAP_TOKEN="$token" \
+            bash sdk/dotnet/Spool.PackageProbe/run.sh artifacts/nuget "$SPOOL_VERSION" \
+            2>&1 | tee artifacts/reports/nuget-probe.log
+          docker stop --timeout 60 "$container" >/dev/null
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" = 0
+          test "$(sudo sqlite3 -readonly "$scratch/data/spool.db" 'PRAGMA user_version;')" = 11
+      - name: Record artifact identities
+        run: |
+          docker save "$SPOOL_IMAGE" | gzip -n > artifacts/spool-image.tar.gz
+          image_id=$(docker image inspect --format '{{.Id}}' "$SPOOL_IMAGE")
+          rust=$(rustc --version)
+          dotnet=$(dotnet --version)
+          (
+            cd artifacts
+            package="nuget/Spool.Client.$SPOOL_VERSION.nupkg"
+            sha256sum spool-image.tar.gz "$package" > SHA256SUMS
+            {
+              printf 'commit=%s\nbroker_version=%s\nsdk_version=%s\n' "$GITHUB_SHA" "$SPOOL_VERSION" "$SPOOL_VERSION"
+              printf 'platform=%s\nschema=11\n' "$TARGET_PLATFORM"
+              printf 'http_api=/v1\nimage=%s\nimage_id=%s\nnuget=%s\n' "$SPOOL_IMAGE" "$image_id" "$package"
+              printf 'rust=%s\ndotnet_sdk=%s\n' "$rust" "$dotnet"
+              printf 'workflow_run=%s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            } > release.txt
+            sha256sum --check SHA256SUMS
+          )
+      - name: Upload verified release artifacts
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: spool-${{ steps.release.outputs.version }}-linux-${{ steps.release.outputs.arch }}
+          path: artifacts/
+          if-no-files-found: error
+          compression-level: 0
