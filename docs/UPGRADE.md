@@ -1,107 +1,66 @@
-# Upgrade auf Schema 11 und Restore
+# Upgrade and restore
 
-Der Upgrade-Pfad setzt einen Brokerprozess pro Datenbank und ein lokales, persistentes Datenverzeichnis voraus. Die folgenden Compose-Befehle verwenden das Projekt `spool` und die Datei `/srv/spool/production.env` wie bei der [Erstinstallation](../README.md#installation).
+Run a single broker process per database and keep the full SQLite directory on persistent local storage. The production commands use the `spool` Compose project from the [installation guide](../README.md#installation).
 
-## Versionskompatibilität
+## Schema compatibility
 
-| Binary | Unterstütztes aktuelles Schema | Verhalten beim Öffnen |
+| Broker version | Latest supported schema | Startup behavior |
 | --- | ---: | --- |
-| Kapitel 59, Broker `0.1.0` | 10 | Öffnet Schema 10 und migriert unterstützte ältere Schemata bis 10. Lehnt Schema 11 ab. |
-| Kapitel 60, Broker `1.0.0-rc.1` | 11 | Öffnet Schema 11 und migriert Schema 10 sowie unterstützte ältere Schemata bis 11. |
+| `0.1.0` | 10 | Opens supported schemas up to 10 and refuses schema 11. |
+| `1.0.0-rc.1` | 11 | Opens schema 11 and upgrades supported older schemas to 11. |
 
-Die HTTP-API bleibt bei `/v1`. Migration 011 legt `messages_by_namespace_id` auf `messages(namespace, id)` und `deduplication_by_message` auf `publish_deduplication(message_id)` an. Die Migrationszeit und der zusätzliche Speicherbedarf hängen von der Größe beider Tabellen ab. Miss Zeit und Platzbedarf vor dem Upgrade mit einer repräsentativen, separaten Kopie. Plane Platz für die Indizes, die anfallenden SQLite-Nebendateien und das Backup ein.
+Migration 011 adds indexes on `messages(namespace, id)` and `publish_deduplication(message_id)` for retention. The time and disk space needed depend on the size of these tables. Rehearse on an isolated copy with space for the backup, indexes, and SQLite sidecar files.
 
-## Wartungsfenster
+## Upgrade procedure
 
-1. Erfasse den bisherigen Release-Stand, den unveränderlichen Image-Digest oder die lokale Image-ID und das aktuelle Schema. Lege die passenden Konfigurationsdateien und den Credential-Stand verschlüsselt und getrennt ab. Halte Pfade und Prüfwerte im Wartungsprotokoll fest.
-2. Stelle das geprüfte Image für die Zielarchitektur und bei Bedarf das bisherige Image für den Rückweg bereit. Erfasse die neue Image-ID und die SDK-Paketidentität. [Release](RELEASE.md)
-3. Pausiere Producer und Consumer kontrolliert. Warte auf laufende fachliche Seiteneffekte und Settlements. Erfasse ausstehende oder beim Client unbekannt gebliebene Operationen.
-4. Stoppe den alten Broker geordnet und prüfe den Container-Exit. Das Speicherverzeichnis bleibt vollständig erhalten.
-5. Sichere und prüfe den endgültigen Schema-10-Datenstand mit `ops/backup.sh`. Der Zeitpunkt nach Ende der Schreibaktivität definiert den Rückkehrpunkt.
-6. Setze `SPOOL_IMAGE` für das Compose-Projekt auf den Kandidaten und starte ihn mit demselben Datenverzeichnis.
-7. Prüfe Readiness, Schema 11, beide Indizes und einen kleinen Publish-, Receive- und Complete-Durchlauf mit einem Anwendungsschlüssel. Grenze die Probenachrichten klar ab. Prüfe anschließend einen weiteren Start.
-8. Nimm die Clients nach bestandener Prüfung wieder auf.
+1. Record the current image digest or binary version and the database schema. Securely save the matching configuration and credentials.
+2. Stage the new image and keep the old image available for rollback. Pause producers and consumers. Let in-flight work settle and record operations with unknown outcomes.
+3. Gracefully stop the old broker and check its exit status. Leave the database directory and sidecar files in place. Use SIGINT or the existing service's supported shutdown signal.
+4. Capture the rollback point with the validated backup script after writes stop.
+5. Update `SPOOL_IMAGE` in the Compose environment file and start the new broker against the original data directory.
+6. Verify readiness, schema, and a small publish, receive, and complete sequence with an application key. Verify a graceful restart before resuming client traffic.
 
-Für das Beispiel läuft die alte Version in einem Container. Setze `previous_container` auf dessen tatsächlichen Namen oder seine ID. Kapitel 59 verwendet SIGINT für geordnetes Herunterfahren. Bei einem nativ betriebenen Broker beende den Prozess entsprechend über seinen bisherigen Signal- oder Dienstpfad und warte auf dessen erfolgreichen Exit.
+Run the backup and check schema compatibility before and after the upgrade.
 
 ```sh
+db=/srv/spool/data/spool.db
+sudo sqlite3 -batch -bail -readonly "$db" 'PRAGMA user_version;'
+backup=$(sudo ./ops/backup.sh "$db" /srv/spool/backups)
+sudo sha256sum "$backup"
+
+# After updating the image in /srv/spool/production.env.
 spool_compose() {
   docker compose --project-name spool --env-file /srv/spool/production.env -f ops/compose.production.yml "$@"
 }
-db=/srv/spool/data/spool.db
-docker inspect "$previous_container" --format 'image={{.Image}} reference={{.Config.Image}}'
-test "$(docker inspect "$previous_container" --format '{{.State.Running}}')" = true
-sudo sqlite3 -batch -bail -readonly "$db" 'PRAGMA user_version;'
-
-# Erst nach dem kontrollierten Pausieren der Clients ausführen.
-docker stop --signal SIGINT --timeout 60 "$previous_container"
-test "$(docker inspect "$previous_container" --format '{{.State.ExitCode}}')" = 0
-test "$(sudo sqlite3 -batch -bail -readonly "$db" 'PRAGMA user_version;')" = 10
-backup=$(sudo ./ops/backup.sh "$db" /srv/spool/backups)
-printf '%s\n' "$backup"
-sudo sha256sum "$backup"
-test "$(sudo sqlite3 -batch -bail -readonly "$backup" 'PRAGMA user_version;')" = 10
-```
-
-Fahre bei einem fehlgeschlagenen Prüfschritt erst nach Klärung fort. Das Skript liest die Quelle über die Online Backup API und prüft die Kopie. Dieselbe Sicherungsmethode eignet sich auch im laufenden Betrieb. Eine ältere Online-Sicherung enthält nur den Stand ihres eigenen Sicherungszeitpunkts.
-
-Nachdem die Variable `SPOOL_IMAGE` auf den Kandidaten geändert wurde:
-
-```sh
 spool_compose config --quiet
 spool_compose up -d spool
-curl --fail --silent --show-error --max-time 5 --retry-all-errors \
-  --retry 15 --retry-delay 2 --retry-max-time 35 "https://$SPOOL_HOSTNAME/readyz"
+curl --fail --silent --show-error --retry-all-errors --retry 15 \
+  --retry-delay 2 --retry-max-time 35 --max-time 5 https://spool.example.org/readyz
 test "$(sudo sqlite3 -batch -bail -readonly "$db" 'PRAGMA user_version;')" = 11
 sudo sqlite3 -batch -bail -readonly "$db" \
   "SELECT name FROM sqlite_schema WHERE type='index' AND name IN
    ('messages_by_namespace_id','deduplication_by_message') ORDER BY name;"
 ```
 
-Setze für den `curl`-Befehl `SPOOL_HOSTNAME` auch in der aktuellen Shell oder verwende die tatsächliche HTTPS-Adresse. Die Abfrage muss beide Indizes zeigen. Führe danach die fachliche Probe und einen erneuten geordneten Start durch. [Abnahme](ACCEPTANCE.md)
+The index query should return both names. Check the [release notes](RELEASE.md) for the corresponding image and package version.
 
-## Geprüfter Rückweg
+## Rollback and restore
 
-Der alte Broker kann Schema 11 nicht öffnen. Verwende für den Rückwechsel das endgültige Schema-10-Backup aus Schritt 5 zusammen mit dem erfassten Kapitel-59-Image und dessen Konfiguration. Ein manuelles Zurücksetzen von `PRAGMA user_version` ersetzt diesen Rückweg nicht. Bei Rückkehr zu Kapitel 59 müssen Bind-Adresse und Bootstrap-Token-Quelle zur alten Binary passen. Die neue Produktions-Compose-Datei setzt eine Netzwerkbindung und einen Token-Dateipfad voraus, die erst Kapitel 60 unterstützt. Bewahre die frühere funktionierende Startkonfiguration zusammen mit dem Rückkehrpunkt auf.
+Use a backup compatible with the broker you intend to run. For rollback to `0.1.0`, use the schema 10 backup taken after writes stopped, the previous image, and its matching configuration. Changing `PRAGMA user_version` cannot reverse schema changes. The previous binary may require a different listener and bootstrap token configuration.
 
-Stoppe den Kandidaten geordnet. Stelle das Backup in einem zuvor unbenutzten Datenverzeichnis wieder her. Belasse den Datenstand des Kandidaten in seinem eigenen Verzeichnis. Prüfe den Restore isoliert, bevor das frühere Betriebssetup auf das wiederhergestellte Verzeichnis zeigt.
-
-Alle späteren Datenbankänderungen fehlen im zurückgesetzten Stand. Dazu gehören nach dem Backup bestätigte Publishes, Completions sowie ausgesprochene Schlüsselwiderrufe. Stimme den Rückkehrpunkt mit Producer, Consumer und Schlüsselverwaltung ab. Sperre die Verwendung von Schlüsseln, deren Widerruf durch den Restore verloren ging, und widerrufe sie im Restore erneut vor der Freigabe.
-
-## Restore-Probe auf separater Datenkopie
-
-Wähle ein geprüftes Backup und das dafür passende Image beziehungsweise Binary. Beispiel für eine Wiederherstellung zum Kandidaten mit UID 10001:
+Stop the current broker and preserve its directory. Restore the backup in a new directory. Check integrity and foreign keys before opening the database with an isolated broker.
 
 ```sh
 restore_dir=$(sudo mktemp -d /srv/spool/restore.XXXXXXXX)
 sudo chown 10001:10001 "$restore_dir"
 sudo install -m 0600 -o 10001 -g 10001 "$backup" "$restore_dir/spool.db"
-test "$(sudo sqlite3 -batch -bail -readonly "file:$restore_dir/spool.db?immutable=1" 'PRAGMA integrity_check;')" = ok
-foreign_keys=$(sudo sqlite3 -batch -bail -readonly "file:$restore_dir/spool.db?immutable=1" 'PRAGMA foreign_key_check;')
+restore_uri="file:$restore_dir/spool.db?immutable=1"
+test "$(sudo sqlite3 -batch -bail -readonly "$restore_uri" 'PRAGMA integrity_check;')" = ok
+foreign_keys=$(sudo sqlite3 -batch -bail -readonly "$restore_uri" 'PRAGMA foreign_key_check;')
 test -z "$foreign_keys"
-sudo sqlite3 -batch -bail -readonly "file:$restore_dir/spool.db?immutable=1" 'PRAGMA user_version;'
+sudo sqlite3 -batch -bail -readonly "$restore_uri" 'PRAGMA user_version;'
 ```
 
-In einem neuen Verzeichnis gibt es keine vorhandenen WAL-/SHM-Dateien einer anderen Datenbank. Nutze `immutable=1` für diese Prüfungen vor dem ersten Start nur auf der eigenständigen Backup-Kopie. Eine aktive WAL-Datenbank wird anders gelesen.
+Use `immutable=1` only for this standalone offline copy. Start the isolated broker with its matching authorization policy and credentials, a separate listener, and outbound webhooks disabled. Verify the expected messages and deduplication receipts, active leases, and revoked and valid keys. Exercise receive and settlement with test clients.
 
-Stelle die zum Backup passende Authorization-Konfiguration und die benötigten Zugangsdaten bereit. Isoliere die Probe von Produktionsclients und halte ausgehende Webhooks deaktiviert, damit zurückgesetzte Zustellungen keine produktiven Wirkungen auslösen. Verwende für OAuth2- oder Webhook-Proben ausdrücklich geeignete Testziele. Beispiel für eine isolierte Kandidaten-Instanz ohne Host-Port:
-
-```sh
-docker network create --internal spool-restore-check
-docker run -d --name spool-restore-check --network spool-restore-check \
-  --read-only --tmpfs /tmp --stop-timeout 60 \
-  --mount "type=bind,src=$restore_dir,dst=/var/lib/spool" \
-  --mount "type=bind,src=$restore_config,dst=/etc/spool,readonly" \
-  --mount "type=bind,src=$restore_bootstrap,dst=/run/secrets/spool_bootstrap,readonly" \
-  -e SPOOL_BIND_ADDR=127.0.0.1:3000 \
-  -e SPOOL_BROKER_DB=/var/lib/spool/spool.db \
-  -e SPOOL_API_TOKEN_FILE=/run/secrets/spool_bootstrap \
-  -e SPOOL_AUTHORIZATION_CONFIG=/etc/spool/authorization.toml -e SPOOL_TELEMETRY=off \
-  "$restore_image"
-docker exec spool-restore-check curl --fail --silent --show-error --retry 10 \
-  --retry-connrefused --retry-delay 1 http://127.0.0.1:3000/readyz
-```
-
-Setze `restore_config`, `restore_bootstrap` und `restore_image` auf die geprüften Werte. Führe die fachlichen HTTP-Proben aus der Instanz über `docker exec` und Loopback aus. Die Anwendungsauthentifizierung kann mit Test-API-Keys unabhängig von OAuth2 geprüft werden. Prüfe die erwarteten Nachrichten, erneut gesendete deduplizierte Publishes mit derselben Message-ID und das Verhalten vorhandener Leases vor und nach Ablauf. Vergleiche widerrufene und zum Sicherungszeitpunkt aktive Testschlüssel. Protokolliere die absichtlich erst nach der Sicherung erzeugten Änderungen und ihren Zustand im Restore. Die Testbefehle und erwarteten Ergebnisse stehen im [Abnahmeprotokoll](ACCEPTANCE.md#restore-probe).
-
-Ein Consumer muss seinen Inbox-Stand und bereits ausgeführte externe Seiteneffekte mit dem wiederhergestellten Brokerstand abstimmen. IDs aus einer späteren, verlorenen Datenbankgeschichte reichen für den Schutz vor Wiederholung nicht aus. Dokumentiere die fachliche Rückabwicklung oder die Gegenmaßnahmen, bevor der Restore Produktionsverkehr erhält.
+An older backup omits later broker writes and key revocations. Reapply later revocations and reconcile producers, consumer inboxes, and external side effects before restoring traffic. IDs from a lost portion of database history can be issued again, so consumers should use stable business identifiers for idempotency.

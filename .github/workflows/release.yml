@@ -1,15 +1,16 @@
-name: Release artifacts
+name: Release
 
 on:
   workflow_dispatch:
     inputs:
-      platform:
-        description: Docker target for the Ubuntu server
-        required: true
-        type: choice
-        options:
-          - linux/amd64
-          - linux/arm64
+      publish:
+        description: Publish the tested artifacts for the selected release tag
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -22,29 +23,42 @@ jobs:
   candidate:
     name: Build and verify candidate
     needs: checks
-    runs-on: ${{ inputs.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     defaults:
       run:
         shell: bash
     env:
-      TARGET_PLATFORM: ${{ inputs.platform }}
+      TARGET_PLATFORM: ${{ matrix.platform }}
       DOTNET_NOLOGO: 'true'
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7 # v5.2.0
         with:
           global-json-file: global.json
       - name: Confirm platform and release inputs
         id: release
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_REQUESTED: ${{ inputs.publish }}
         run: |
           case "$TARGET_PLATFORM:$(uname -m)" in
             linux/amd64:x86_64|linux/arm64:aarch64) ;;
             *) printf 'Unexpected runner architecture for %s\n' "$TARGET_PLATFORM" >&2; exit 1 ;;
           esac
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
           version=$(cargo metadata --locked --no-deps --format-version 1 |
             jq -er '.packages[] | select(.name == "spool") | .version')
           sdk_version=$(dotnet msbuild sdk/dotnet/Spool.Client/Spool.Client.csproj -getProperty:Version)
@@ -53,7 +67,12 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             test "$GITHUB_REF_NAME" = "v$version"
           fi
-          printf 'version=%s\narch=%s\n' "$version" "${TARGET_PLATFORM#linux/}" >> "$GITHUB_OUTPUT"
+          if [[ "$PUBLISH_REQUESTED" == true ]]; then
+            test "$GITHUB_REF_TYPE" = tag
+            test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" = public
+            git merge-base --is-ancestor HEAD "origin/$DEFAULT_BRANCH"
+          fi
+          printf 'arch=%s\n' "${TARGET_PLATFORM#linux/}" >> "$GITHUB_OUTPUT"
           printf 'SPOOL_VERSION=%s\nSPOOL_IMAGE=spool:%s\n' "$version" "$version" >> "$GITHUB_ENV"
           mkdir -p artifacts/{reports,nuget}
       - name: Install SQLite CLI
@@ -90,7 +109,7 @@ jobs:
           PY
       - name: Build and verify container
         run: |
-          docker build --platform "$TARGET_PLATFORM" --tag "$SPOOL_IMAGE" \
+          docker build --platform "$TARGET_PLATFORM" --provenance=false --tag "$SPOOL_IMAGE" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --label "org.opencontainers.image.version=$SPOOL_VERSION" . \
             2>&1 | tee artifacts/reports/container-build.log
@@ -100,44 +119,11 @@ jobs:
         run: |
           dotnet pack sdk/dotnet/Spool.Client/Spool.Client.csproj \
             --configuration Release --output artifacts/nuget -p:PackageVersion="$SPOOL_VERSION" \
+            -p:ContinuousIntegrationBuild=true \
             2>&1 | tee artifacts/reports/nuget-pack.log
           test -s "artifacts/nuget/Spool.Client.$SPOOL_VERSION.nupkg"
       - name: Verify the packed SDK against the candidate image
-        run: |
-          scratch=$(mktemp -d)
-          container=''
-          cleanup() {
-            if [[ -n "$container" ]]; then
-              docker rm --force "$container" >/dev/null
-            fi
-            sudo rm -rf -- "$scratch"
-          }
-          trap cleanup EXIT
-          token=$(openssl rand -hex 32)
-          printf '::add-mask::%s\n' "$token"
-          printf '%s\n' "$token" > "$scratch/bootstrap"
-          chmod 0444 "$scratch/bootstrap"
-          mkdir "$scratch/data"
-          sudo chown 10001:10001 "$scratch/data"
-          container=$(docker run --detach --read-only --tmpfs /tmp \
-            --publish 127.0.0.1::3000 \
-            --mount "type=bind,src=$scratch/bootstrap,dst=/run/secrets/spool_bootstrap,readonly" \
-            --mount "type=bind,src=$scratch/data,dst=/var/lib/spool" \
-            --env SPOOL_ALLOW_REMOTE_BIND=1 --env SPOOL_BIND_ADDR=0.0.0.0:3000 \
-            --env SPOOL_BROKER_DB=/var/lib/spool/spool.db --env SPOOL_TELEMETRY=off \
-            --env SPOOL_API_TOKEN_FILE=/run/secrets/spool_bootstrap "$SPOOL_IMAGE")
-          address="http://$(docker port "$container" 3000/tcp)"
-          if ! curl --noproxy '*' --fail --silent --show-error --retry 30 --retry-all-errors --retry-delay 1 \
-            --max-time 2 --retry-max-time 35 "$address/readyz" >/dev/null; then
-            docker logs "$container"
-            exit 1
-          fi
-          SPOOL_PACKAGE_PROBE_URL="$address" SPOOL_PACKAGE_PROBE_BOOTSTRAP_TOKEN="$token" \
-            bash sdk/dotnet/Spool.PackageProbe/run.sh artifacts/nuget "$SPOOL_VERSION" \
-            2>&1 | tee artifacts/reports/nuget-probe.log
-          docker stop --timeout 60 "$container" >/dev/null
-          test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" = 0
-          test "$(sudo sqlite3 -readonly "$scratch/data/spool.db" 'PRAGMA user_version;')" = 11
+        run: bash ops/scripts/package-smoke.sh "$SPOOL_IMAGE" artifacts/nuget "$SPOOL_VERSION"
       - name: Record artifact identities
         run: |
           docker save "$SPOOL_IMAGE" | gzip -n > artifacts/spool-image.tar.gz
@@ -149,7 +135,7 @@ jobs:
             package="nuget/Spool.Client.$SPOOL_VERSION.nupkg"
             sha256sum spool-image.tar.gz "$package" > SHA256SUMS
             {
-              printf 'commit=%s\nbroker_version=%s\nsdk_version=%s\n' "$GITHUB_SHA" "$SPOOL_VERSION" "$SPOOL_VERSION"
+              printf 'commit=%s\nbroker_version=%s\nsdk_version=%s\n' "$(git rev-parse HEAD)" "$SPOOL_VERSION" "$SPOOL_VERSION"
               printf 'platform=%s\nschema=11\n' "$TARGET_PLATFORM"
               printf 'http_api=/v1\nimage=%s\nimage_id=%s\nnuget=%s\n' "$SPOOL_IMAGE" "$image_id" "$package"
               printf 'rust=%s\ndotnet_sdk=%s\n' "$rust" "$dotnet"
@@ -160,7 +146,198 @@ jobs:
       - name: Upload verified release artifacts
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: spool-${{ steps.release.outputs.version }}-linux-${{ steps.release.outputs.arch }}
-          path: artifacts/
+          name: candidate-${{ steps.release.outputs.arch }}
+          path: |
+            artifacts/spool-image.tar.gz
+            artifacts/nuget/*.nupkg
+            artifacts/SHA256SUMS
+            artifacts/release.txt
           if-no-files-found: error
           compression-level: 0
+
+  publish:
+    name: Publish tested artifacts
+    needs: candidate
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      image_digest: ${{ steps.image.outputs.digest }}
+      package_sha256: ${{ steps.artifacts.outputs.package_sha256 }}
+      version: ${{ steps.artifacts.outputs.version }}
+      commit: ${{ steps.artifacts.outputs.commit }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3db3ced7 # v5.2.0
+        with:
+          global-json-file: global.json
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: candidate-*
+          path: candidates
+      - name: Verify candidate checksums and identity
+        id: artifacts
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          commit=$(git rev-parse HEAD)
+          for arch in amd64 arm64; do
+            (
+              cd "candidates/candidate-$arch"
+              sha256sum --check SHA256SUMS
+              grep -Fxq "commit=$commit" release.txt
+              grep -Fxq "broker_version=$version" release.txt
+              grep -Fxq "sdk_version=$version" release.txt
+              grep -Fxq "platform=linux/$arch" release.txt
+            )
+          done
+          package="candidates/candidate-amd64/nuget/Spool.Client.$version.nupkg"
+          test -s "$package"
+          printf 'version=%s\ncommit=%s\npackage=%s\npackage_sha256=%s\n' \
+            "$version" "$commit" "$package" "$(sha256sum "$package" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: Check for an existing NuGet version
+        id: nuget-status
+        env:
+          PACKAGE: ${{ steps.artifacts.outputs.package }}
+          VERSION: ${{ steps.artifacts.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import io
+          import os
+          import zipfile
+          from urllib.error import HTTPError
+          from urllib.request import urlopen
+
+          version = os.environ["VERSION"].lower()
+          url = f"https://api.nuget.org/v3-flatcontainer/spool.client/{version}/spool.client.{version}.nupkg"
+          try:
+              with urlopen(url, timeout=30) as response:
+                  published = response.read()
+          except HTTPError as error:
+              if error.code != 404:
+                  raise
+              exists = False
+          else:
+              exists = True
+
+              def package_entries(package):
+                  return {name: package.read(name) for name in package.namelist()
+                          if name != ".signature.p7s"}
+
+              # NuGet.org can add a repository signature to the published archive.
+              with zipfile.ZipFile(os.environ["PACKAGE"]) as candidate, zipfile.ZipFile(io.BytesIO(published)) as release:
+                  if package_entries(candidate) != package_entries(release):
+                      raise SystemExit("The NuGet version already exists with different contents.")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"exists={str(exists).lower()}\n")
+          PY
+      - name: Authenticate to NuGet.org
+        if: steps.nuget-status.outputs.exists == 'false'
+        id: nuget
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
+        with:
+          user: ${{ vars.NUGET_USER }}
+      - name: Authenticate to Docker Hub
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          : "${DOCKERHUB_USERNAME:?Set the Docker Hub username in the release environment}"
+          : "${DOCKERHUB_TOKEN:?Set the Docker Hub token in the release environment}"
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+      - name: Publish the Docker Hub image index
+        id: image
+        env:
+          VERSION: ${{ steps.artifacts.outputs.version }}
+        run: |
+          digest=$(bash ops/scripts/publish-image.sh "$VERSION" candidates)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+      - name: Publish the NuGet package
+        if: steps.nuget-status.outputs.exists == 'false'
+        env:
+          NUGET_API_KEY: ${{ steps.nuget.outputs.NUGET_API_KEY }}
+          PACKAGE: ${{ steps.artifacts.outputs.package }}
+        run: dotnet nuget push "$PACKAGE" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
+
+  verify-public:
+    name: Verify the public release
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.publish.outputs.version }}
+      IMAGE_DIGEST: ${{ needs.publish.outputs.image_digest }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3db3ced7 # v5.2.0
+        with:
+          global-json-file: global.json
+      - name: Pull both platforms without registry credentials
+        run: |
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          image="docker.io/stecklum/spool@$IMAGE_DIGEST"
+          curl --retry 10 --retry-all-errors --retry-delay 3 --retry-max-time 60 --max-time 10 \
+            --fail --silent --show-error "https://hub.docker.com/v2/repositories/stecklum/spool/tags/$VERSION" |
+            jq -e --arg digest "$IMAGE_DIGEST" '.digest == $digest and
+              any(.images[]; .os == "linux" and .architecture == "amd64") and
+              any(.images[]; .os == "linux" and .architecture == "arm64")' >/dev/null
+          docker pull --platform linux/arm64 "$image"
+          test "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" = linux/arm64
+          docker pull --platform linux/amd64 "$image"
+          test "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
+      - name: Restore and run the SDK from NuGet.org
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes sqlite3
+          curl --retry 20 --retry-all-errors --retry-delay 4 --retry-max-time 120 --max-time 10 \
+            --fail --silent --show-error --output /dev/null \
+            "https://api.nuget.org/v3-flatcontainer/spool.client/$VERSION/spool.client.$VERSION.nupkg"
+          bash ops/scripts/package-smoke.sh "docker.io/stecklum/spool@$IMAGE_DIGEST" --nuget-org "$VERSION"
+
+  announce:
+    name: Create the GitHub release
+    needs: [publish, verify-public]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.publish.outputs.version }}
+      COMMIT: ${{ needs.publish.outputs.commit }}
+      IMAGE_DIGEST: ${{ needs.publish.outputs.image_digest }}
+      PACKAGE_SHA256: ${{ needs.publish.outputs.package_sha256 }}
+    steps:
+      - name: Publish release notes
+        run: |
+          notes=$(mktemp)
+          cat >"$notes" <<MARKDOWN
+          SPOOL $VERSION is available for Linux amd64 and arm64. The broker supports HTTP API v1 and SQLite schema 11.
+
+          - Source commit: $COMMIT
+          - Docker Hub image: stecklum/spool:$VERSION
+          - Multi-platform image digest: $IMAGE_DIGEST
+          - NuGet package: [Spool.Client $VERSION](https://www.nuget.org/packages/Spool.Client/$VERSION)
+          - Candidate package SHA-256 before NuGet repository signing: $PACKAGE_SHA256
+
+          MARKDOWN
+          printf '%s\n' '```sh' "docker pull stecklum/spool@$IMAGE_DIGEST" \
+            "dotnet add package Spool.Client --version $VERSION" '```' >> "$notes"
+          if existing=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json body --jq .body); then
+            test "$existing" = "$(cat "$notes")"
+          else
+            flags=()
+            if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "SPOOL $VERSION" --notes-file "$notes" "${flags[@]}"
+          fi

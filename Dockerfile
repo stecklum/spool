@@ -49,6 +49,11 @@ RUN apt-get update \
     && install -d -o 10001 -g 10001 -m 0750 /var/lib/spool
 
 COPY --from=builder /usr/local/bin/spool /usr/local/bin/spool
+COPY LICENSE /usr/share/licenses/spool/LICENSE
+LABEL org.opencontainers.image.title="SPOOL" \
+      org.opencontainers.image.description="Persistent message broker for queues and topic subscriptions" \
+      org.opencontainers.image.source="https://github.com/stecklum/spool" \
+      org.opencontainers.image.licenses="MIT"
 ENV SPOOL_BROKER_DB=/var/lib/spool/spool.db
 USER 10001:10001
 WORKDIR /var/lib/spool

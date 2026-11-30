@@ -1,16 +1,14 @@
 # Spool.Client
 
-Typisierter .NET-Client für die HTTP-API `/v1` des SPOOL-Brokers. Das Paket setzt .NET 10 voraus.
+Typed .NET 10 client for the SPOOL message broker's `/v1` HTTP API.
 
 ```sh
 dotnet add package Spool.Client --version 1.0.0-rc.1
 ```
 
-Für den Release-Kandidaten aus einem lokalen Feed gib das Verzeichnis des erzeugten Pakets beim Restore an. NuGet muss zusätzlich die Abhängigkeiten von `nuget.org` auflösen können.
+## Connect and publish
 
-## Verbindung und Publish
-
-Richte auf dem Broker einen Namespace, die Queue `jobs` und einen Anwendungsschlüssel mit Publish- und Consume-Rechten ein. Verwende im Betrieb die HTTPS-Adresse des Brokers. Das Beispiel liest den Schlüssel aus der Prozessumgebung. Alternativ unterstützt `OAuth2CredentialProvider` das Client-Credentials-Verfahren mit einem OAuth2-Token-Endpunkt und `ICredentialProvider` die Übergabe eines bereits beschafften Access-Tokens. Der Bootstrap-Token ist für `SpoolAdministrationClient` vorgesehen.
+Create a namespace, a queue named `jobs`, and an application key with publish and consume permissions. Use the broker's HTTPS endpoint for deployed applications. `OAuth2CredentialProvider` supports the client credentials flow. Implement `ICredentialProvider` to supply an access token from another source. Use the bootstrap token with `SpoolAdministrationClient`.
 
 ```csharp
 using Spool.Client;
@@ -22,13 +20,13 @@ var client = new SpoolClient(address, "demo", new ApiKeyCredentialProvider(apiKe
 var publisher = new MessagePublisher(client);
 
 var receipt = await publisher.PublishJsonAsync(
-    PublishTarget.Queue("jobs"), "jobs.requested", new { jobId = "job-54" },
-    new PublishOptions { DeduplicationKey = "job-54", TimeToLive = TimeSpan.FromMinutes(5) });
+    PublishTarget.Queue("jobs"), "jobs.requested", new { jobId = "sample-job" },
+    new PublishOptions { DeduplicationKey = "sample-job", TimeToLive = TimeSpan.FromMinutes(5) });
 ```
 
-Erfolgreiches erstes Publish liefert `Created`. Wird dieselbe Operation mit demselben Deduplizierungsschlüssel und identischem Inhalt erneut gesendet, liefert das Receipt `Existing` mit der ursprünglichen Message-ID. Binäre Nachrichten können mit `PublishAsync` und explizitem Content-Type gesendet werden.
+The first publish returns `Created`. Repeating it with the same deduplication key and identical content returns `Existing` with the original message ID. Use `PublishAsync` with an explicit content type for binary messages.
 
-## Receive und Complete
+## Receive and settle deliveries
 
 ```csharp
 var batch = await client.ReceiveAsync(
@@ -40,21 +38,21 @@ foreach (var delivery in batch)
 }
 ```
 
-`Receive` kann eine leere Liste zurückgeben. SPOOL kann eine Zustellung nach einem Fehler oder Lease-Ablauf wiederholen. Verwende für fachliche Seiteneffekte eine transaktionale Inbox oder einen stabilen fachlichen Idempotenzschlüssel. Ein Consumer kann mit `RenewAsync` einen gültigen Lease verlängern oder mit `AbandonAsync` eine erneute Zustellung ermöglichen. Für Topic-Abonnements verwende `DeliveryTarget.Subscription(topic, subscription)`.
+Receive may return an empty batch. A failed operation or an expired lease can cause redelivery. Use a transactional inbox or a stable business idempotency key for side effects. `RenewAsync` extends a valid lease, and `AbandonAsync` makes a delivery eligible for retry. Use `DeliveryTarget.Subscription(topic, subscription)` for topic subscriptions.
 
-Mit `services.AddSpool(options => …).UseApiKey(apiKey).AddConsumer<TMessage, THandler>(target)` läuft der Consumer als Hosted Service. Implementiere `IMessageHandler<TMessage>` für die Verarbeitung. Eine erfolgreich abgeschlossene Handler-Aufgabe führt zur Bestätigung. Der Hosted Service erneuert aktive Leases und lässt beim Beenden laufende Arbeit innerhalb des Drain-Budgets abschließen.
+Register `services.AddSpool(options => …).UseApiKey(apiKey).AddConsumer<TMessage, THandler>(target)` to run a consumer as a hosted service. Implement `IMessageHandler<TMessage>` for your processing logic. The service completes deliveries after successful handling, renews active leases, and drains in-flight work during shutdown within its configured budget.
 
-## Fehler und Wiederholung
+## Errors and retries
 
-| Fehler | Bedeutung und Behandlung |
+| Error | Meaning and response |
 | --- | --- |
-| `SpoolAuthenticationException` (401) | Prüfe Credential, Ablauf und Schlüsselwiderruf. |
-| `SpoolForbiddenException` (403) | Prüfe Namespace, Anwendungsidentität und Rechte am Ziel. |
-| `SpoolDeduplicationConflictException` (409) | Ein identischer Deduplizierungsschlüssel wurde für unterschiedliche Inhalte verwendet. Prüfe den ursprünglichen Publish. |
-| `SpoolLeaseLostException` (409) oder `SpoolLeaseExpiredException` | Die Zustellung kann erneut vergeben werden. Die Verarbeitung muss Wiederholungen vertragen. |
-| `SpoolRateLimitedException` (429) | Berücksichtige `RetryAfter`, wenn der Broker ein Warteintervall zurückgegeben hat. |
-| `SpoolTransportException`, `SpoolProtocolException`, `SpoolOperationCanceledException` | Prüfe `Outcome`. Ein `Unknown` kann nach erfolgreichem Commit auftreten, wenn die Antwort verloren ging. Wiederhole ein dedupliziertes Publish nur mit demselben Schlüssel und unveränderten Daten. |
+| `SpoolAuthenticationException` (401) | Check the credential, expiration, and key revocation. |
+| `SpoolForbiddenException` (403) | Check the namespace, application identity, and target permissions. |
+| `SpoolDeduplicationConflictException` (409) | The same key was used with different content. Compare with the original publish. |
+| `SpoolLeaseLostException` (409) or `SpoolLeaseExpiredException` | The delivery can be assigned again. Make processing safe to repeat. |
+| `SpoolRateLimitedException` (429) | Honor `RetryAfter` when the broker supplies it. |
+| `SpoolTransportException`, `SpoolProtocolException`, `SpoolOperationCanceledException` | Inspect `Outcome`. `Unknown` can follow a successful commit if the response was lost. Retry a deduplicated publish with the same key and identical content. |
 
-Das SDK budgetiert bei Receive die angeforderte Wartezeit plus 15 Sekunden für den Austausch. Richte Proxy-Zeitlimits für einen 30-Sekunden-Long-Poll mit genügend Reserve ein, beispielsweise 60 Sekunden.
+The SDK budgets the requested receive wait plus 15 seconds for the exchange. Allow enough time for a 30-second long poll in each proxy, for example 60 seconds.
 
-[Repository und Broker-Dokumentation](https://github.com/stecklum/spool)
+[Repository and broker documentation](https://github.com/stecklum/spool)

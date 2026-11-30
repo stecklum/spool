@@ -106,7 +106,6 @@ pub(super) fn report(scenario: &str, configuration: Value, result: Value) {
     println!(
         "SPOOL_BENCH {}",
         json!({
-            "chapter": 56,
             "scenario": scenario,
             "sqliteVersion": rusqlite::version(),
             "configuration": configuration,

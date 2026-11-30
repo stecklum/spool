@@ -62,7 +62,6 @@ internal sealed class SdkBenchmark(BenchmarkOptions options, ISpoolClient produc
 
         return new
         {
-            chapter = 57,
             scenario = "sdk-end-to-end",
             configuration = new { options.Producers, options.Consumers, options.BatchSize, options.PayloadBytes,
                 options.DurationSeconds, options.DrainSeconds, options.SettlementMode, warmupOperations = 1, maxCorrelationEntries = MaxCorrelationEntries },

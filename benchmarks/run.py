@@ -375,7 +375,7 @@ def http_process_workload(args, address, credentials, samples, database):
     persisted = after_drain["messages"] - baseline["messages"]
     assert counts["created"] <= persisted <= counts["created"] + counts["failed"]
     return ({
-        "chapter": 56, "scenario": "http-process-publish",
+        "scenario": "http-process-publish",
         "configuration": {"profile": "standard", "offeredPerSecond": rate, "applications": len(credentials),
                           "durationSeconds": args.seconds, "maxInFlight": maximum_pending, "payloadBytes": 1024,
                           "warmupOperations": len(credentials)},

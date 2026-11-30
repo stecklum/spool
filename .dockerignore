@@ -3,6 +3,7 @@
 !.dockerignore
 !Cargo.toml
 !Cargo.lock
+!LICENSE
 !rust-toolchain.toml
 !src/
 !src/**
