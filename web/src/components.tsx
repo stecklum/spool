@@ -1,0 +1,49 @@
+import { useEffect, useRef, type ReactNode } from 'react'
+import { AlertCircle, ArrowRight, Radio, RefreshCw, X } from 'lucide-react'
+import { number } from './api'
+
+export function Notice({ message, success = false }: { message?: string; success?: boolean }) {
+  return message ? <div role={success ? 'status' : 'alert'} className={`notice ${success ? 'positive' : ''}`}>
+    <AlertCircle size={16} aria-hidden />{message}
+  </div> : null
+}
+export function Empty({ text = 'There is nothing to show yet.' }: { text?: string }) {
+  return <div className="empty"><Radio size={25} aria-hidden /><p>{text}</p></div>
+}
+export function Button({ children, onClick, variant = 'secondary', disabled = false, type = 'button' }: {
+  children: ReactNode; onClick?: () => void; variant?: 'secondary' | 'primary' | 'danger' | 'ghost'; disabled?: boolean;
+  type?: 'button' | 'submit'
+}) {
+  return <button type={type} onClick={onClick} disabled={disabled} className={`button ${variant}`}>{children}</button>
+}
+export function Refresh({ run }: { run: () => void }) {
+  return <Button onClick={run}><RefreshCw size={15} aria-hidden /> Refresh</Button>
+}
+export function Next({ cursor, move }: { cursor?: string; move: (cursor: string) => void }) {
+  return cursor && <Button onClick={() => move(cursor)}>Next page <ArrowRight size={14} aria-hidden /></Button>
+}
+export function Modal({ title, children, close }: { title: string; children: ReactNode; close: () => void }) {
+  const panel = useRef<HTMLDialogElement>(null)
+  useEffect(() => { panel.current?.showModal() }, [])
+  return <dialog ref={panel} onCancel={event => { event.preventDefault(); close() }} aria-labelledby="modal-title">
+    <div className="modal-head"><h2 id="modal-title">{title}</h2>
+      <button className="icon-button" aria-label="Close" onClick={close}><X size={20} /></button>
+    </div>
+    <div className="modal-body">{children}</div>
+  </dialog>
+}
+export function Status({ value }: { value: string }) {
+  return <span className={`state ${value.replace(/[^a-z_]/g, '')}`}>
+    <span aria-hidden />{value.replaceAll('_', ' ')}
+  </span>
+}
+export function Metric({ label, value, unit, icon }: { label: string; value?: number | null; unit?: string; icon: ReactNode }) {
+  return <div className="metric panel" role="group" aria-label={label}><div>{label}<span>{icon}</span></div>
+    <strong>{value == null ? '—' : number.format(value)}{value != null && unit && <small>{unit}</small>}</strong></div>
+}
+export function Field({ label, children }: { label: string; children: ReactNode }) {
+  return <label className="field"><span>{label}</span>{children}</label>
+}
+export function LiveStatus({ status }: { status: 'connecting' | 'live' | 'stale' }) {
+  return <span role="status" className={`live-status ${status}`}><i aria-hidden />{status === 'live' ? 'Live' : status === 'stale' ? 'Reconnecting' : 'Connecting'}</span>
+}

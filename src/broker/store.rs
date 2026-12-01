@@ -16,6 +16,7 @@ use crate::broker::retry::RetryError;
 use crate::broker::security::ApiKeyGenerationError;
 
 pub(crate) mod actor;
+pub(in crate::broker) mod administration;
 mod api_keys;
 mod consume;
 #[cfg(test)]
@@ -79,6 +80,8 @@ pub(crate) enum StoreError {
     StatisticsInterrupted,
     InvalidPrune,
     Prune(Error),
+    Admin(Error),
+    AdminConflict,
     Forbidden,
     ReadLeaseScope(Error),
     InvalidReceiveWait,
@@ -163,6 +166,10 @@ impl Display for StoreError {
             }
             Self::InvalidReceiveLimit => f.write_str("receive batch limit must be in 1..=100"),
             Self::Prune(error) => write!(f, "retention failed: {error}"),
+            Self::Admin(error) => write!(f, "administration failed: {error}"),
+            Self::AdminConflict => {
+                f.write_str("administrative change conflicts with existing state")
+            }
             Self::InvalidPrune => f.write_str("invalid retention cutoff, cursor, or scan limit"),
             Self::StatisticsInterrupted => f.write_str("storage statistics sampling interrupted"),
             Self::InvalidCompleteBatch => f.write_str(
@@ -210,7 +217,7 @@ impl std::error::Error for StoreError {
             Self::InsertApiKey(error) | Self::ReadApiKey(error) | Self::RevokeApiKey(error) => {
                 Some(error)
             }
-            Self::ReadLeaseScope(error) | Self::Prune(error) => Some(error),
+            Self::ReadLeaseScope(error) | Self::Prune(error) | Self::Admin(error) => Some(error),
             #[cfg(test)]
             Self::PublishGroup(error) => Some(error.as_ref()),
             Self::Publish(error) | Self::Receive(error) | Self::Complete(error) => Some(error),
@@ -248,7 +255,8 @@ impl std::error::Error for StoreError {
             | Self::InvalidStoredData { source: None, .. }
             | Self::TimestampOutOfRange
             | Self::WorkerStopped
-            | Self::WorkerPanicked => None,
+            | Self::WorkerPanicked
+            | Self::AdminConflict => None,
         }
     }
 }

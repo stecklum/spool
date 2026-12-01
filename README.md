@@ -4,7 +4,7 @@
 
 SPOOL keeps background jobs and application events in a durable queue while your workers are busy, offline, or being redeployed. Run the broker in a single container, publish over HTTP, and process deliveries with a typed .NET client.
 
-[Quickstart](docs/quickstart.md) · [Documentation](docs/README.md) · [Docker Hub](https://hub.docker.com/r/stecklum/spool) · [NuGet](https://www.nuget.org/packages/Spool.Client)
+[Quickstart](docs/quickstart.md) · [Broker console](docs/admin.md) · [Documentation](docs/README.md) · [Docker Hub](https://hub.docker.com/r/stecklum/spool) · [NuGet](https://www.nuget.org/packages/Spool.Client)
 
 ## What can you build?
 
@@ -69,6 +69,10 @@ foreach (var delivery in batch)
 ```
 
 For a long-running worker, the SDK offers typed handlers, automatic lease renewal, and a hosted consumer for .NET dependency injection. Other languages can use the [HTTP API](docs/http-api.md). [SDK guide](docs/dotnet-sdk.md)
+
+## See your broker in action
+
+Open the [broker console](docs/admin.md) to watch throughput and backlog, follow a topic message into its subscriptions, or inspect and redrive a dead letter. Administrators can manage resources, API keys and configuration revisions from the same container. Sign in with an OpenID Connect identity provider such as Auth0, or try the console through a private local recovery listener.
 
 ## Run and operate SPOOL
 

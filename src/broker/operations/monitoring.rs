@@ -7,7 +7,7 @@ use crate::broker::{delivery::DeliveryTarget, message::EntityName};
 const MAX_BYTES: u64 = 128 * 1024;
 const MAX_TARGETS: usize = 32;
 
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Target {
     pub(crate) namespace: EntityName,
     pub(crate) target: DeliveryTarget,
@@ -43,11 +43,15 @@ pub(crate) fn load(path: &Path) -> Result<Vec<Target>, &'static str> {
     File::open(path)
         .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut contents))
         .map_err(|_| "cannot read monitoring settings")?;
+    parse(&contents)
+}
+
+pub(in crate::broker) fn parse(contents: &[u8]) -> Result<Vec<Target>, &'static str> {
     if contents.len() as u64 > MAX_BYTES {
         return Err("monitoring settings exceed 128 KiB");
     }
     let config: FileConfig = toml::from_str(
-        std::str::from_utf8(&contents).map_err(|_| "monitoring settings must be UTF-8")?,
+        std::str::from_utf8(contents).map_err(|_| "monitoring settings must be UTF-8")?,
     )
     .map_err(|_| "invalid monitoring TOML")?;
     if config.targets.len() > MAX_TARGETS {

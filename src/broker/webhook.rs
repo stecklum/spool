@@ -25,6 +25,7 @@ const MAX_ATTEMPT_DURATION: Duration = Duration::from_secs(5);
 const SETTLEMENT_BUFFER: Duration = Duration::from_millis(250);
 const RECEIVE_WAIT: Duration = Duration::from_secs(1);
 
+#[derive(Clone)]
 pub(crate) struct WebhookBinding {
     namespace: EntityName,
     target: DeliveryTarget,

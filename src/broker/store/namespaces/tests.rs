@@ -67,7 +67,7 @@ fn store_enforces_registered_namespace_invariants() {
     }
     assert_constraint(
         "DELETE FROM namespaces WHERE name = 'demo'",
-        "namespace deletion is not supported",
+        "namespace is still referenced",
     );
     assert_constraint(
         "UPDATE namespaces SET name = 'renamed' WHERE name = 'demo'",

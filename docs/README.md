@@ -8,6 +8,7 @@
 | Set up a volume, credentials, or a reverse proxy | [Configuration](configuration.md) |
 | Integrate a service over HTTP | [HTTP API v1](http-api.md) |
 | Integrate a .NET service or worker | [.NET SDK](dotnet-sdk.md) |
+| Administer a broker and inspect messages and live signals | [Broker console](admin.md) |
 | Monitor a broker, prune history, or restore a backup | [Operations](operations.md) |
 
 ## How the components fit together
@@ -38,6 +39,7 @@ The HTTP layer owns request validation and admission. The store owns transitions
 | [`broker::api`](../src/broker/api.rs) | [Routes, admission limits and HTTP contract](http-api.md) |
 | [`api::authentication`](../src/broker/api/authentication.rs) | [Bearer credential dispatch](security.md#credential-dispatch) |
 | [`api::dto`](../src/broker/api/dto.rs), [`api::error`](../src/broker/api/error.rs) | [Wire values and error mappings](http-api.md#wire-conventions) |
+| [`broker::admin`](../src/broker/admin/mod.rs) | [Browser sessions, content inspection, configuration and live telemetry](admin.md) |
 | [`broker::message`](../src/broker/message.rs) | [Payload and metadata validation](messaging.md#message-fields) |
 | [`broker::resource`](../src/broker/resource.rs) | [Namespace, queue, topic and subscription routing](messaging.md#routing-resources) |
 | [`broker::publish`](../src/broker/publish.rs) | [Publish receipts and replay semantics](messaging.md#publishing-and-deduplication) |

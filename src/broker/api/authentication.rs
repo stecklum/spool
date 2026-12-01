@@ -14,6 +14,7 @@ use super::{RequestPolicy, error::ApiError};
 pub(super) async fn authenticate(
     policy: &RequestPolicy,
     headers: &HeaderMap,
+    active: Option<&Option<std::sync::Arc<crate::broker::security::oauth2::OAuth2Verifier>>>,
 ) -> Result<Principal, ApiError> {
     let token = bearer_token(headers).ok_or(ApiError::Unauthorized)?;
     if token.len() > 16 * 1024 {
@@ -43,7 +44,10 @@ pub(super) async fn authenticate(
             .ok_or(ApiError::Unauthorized);
     }
     if token.splitn(4, '.').count() == 3 {
-        let verifier = policy.oauth2.as_ref().ok_or(ApiError::InvalidAccessToken)?;
+        let verifier = active
+            .unwrap_or(&policy.oauth2)
+            .as_ref()
+            .ok_or(ApiError::InvalidAccessToken)?;
         let _permit = Arc::clone(&policy.authentication_slots)
             .try_acquire_owned()
             .map_err(|_| ApiError::AuthenticationCapacityExhausted)?;

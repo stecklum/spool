@@ -1,4 +1,4 @@
-use std::{collections::HashSet, error::Error, io, sync::Arc};
+use std::{collections::HashSet, error::Error, io, path::PathBuf, sync::Arc};
 
 use tokio::{
     net::TcpListener,
@@ -9,6 +9,10 @@ use tokio_util::sync::CancellationToken;
 use crate::config::BrokerConfig;
 
 use super::{
+    admin::{
+        AdminSettings, Console, Deployment,
+        configuration::{self, Active, Configuration, Document},
+    },
     api,
     health::Health,
     operations::Statistics,
@@ -24,11 +28,15 @@ type ComponentError = Box<dyn Error + Send + Sync>;
 type ComponentResult = (&'static str, Result<(), ComponentError>);
 
 pub(crate) async fn run_broker() -> Result<(), ComponentError> {
-    let config = BrokerConfig::from_env()?;
+    let admin = AdminSettings::from_env()?;
+    let database =
+        PathBuf::from(std::env::var("SPOOL_BROKER_DB").unwrap_or_else(|_| "spool.db".into()));
+    let persisted = configuration::stored(&database)?;
+    let config = BrokerConfig::from_env(admin.is_some() || persisted.is_some())?;
     let signal = shutdown_signal()?;
     let listener = TcpListener::bind(config.bind_addr).await?;
     let shutdown = CancellationToken::new();
-    let runtime = run_broker_on(listener, config, shutdown.clone());
+    let runtime = run_configured(listener, config, shutdown.clone(), admin, persisted);
     tokio::pin!(runtime);
     tokio::select! {
         biased;
@@ -62,14 +70,25 @@ fn shutdown_signal() -> io::Result<impl Future<Output = io::Result<()>>> {
     Ok(tokio::signal::ctrl_c())
 }
 
+#[cfg(test)]
 pub(crate) async fn run_broker_on(
     listener: TcpListener,
     config: BrokerConfig,
     shutdown: CancellationToken,
 ) -> Result<(), ComponentError> {
+    run_configured(listener, config, shutdown, None, None).await
+}
+
+async fn run_configured(
+    listener: TcpListener,
+    config: BrokerConfig,
+    shutdown: CancellationToken,
+    settings: Option<AdminSettings>,
+    persisted: Option<(i64, Document)>,
+) -> Result<(), ComponentError> {
     config.validate_listener(listener.local_addr()?)?;
     let (store, worker) = start_message_store(config.database_path.clone()).await?;
-    let result = serve_broker(listener, &store, config, shutdown).await;
+    let result = serve_broker(listener, &store, config, shutdown, settings, persisted).await;
 
     drop(store);
     let joined = worker.join().await.map_err(ComponentError::from);
@@ -81,7 +100,18 @@ async fn serve_broker(
     store: &MessageStoreHandle,
     config: BrokerConfig,
     shutdown: CancellationToken,
+    settings: Option<AdminSettings>,
+    persisted: Option<(i64, Document)>,
 ) -> Result<(), ComponentError> {
+    let configured = if settings.is_some() || persisted.is_some() {
+        let outbound = settings
+            .as_ref()
+            .map(|settings| settings.outbound.clone())
+            .unwrap_or_default();
+        Some(Configuration::start(persisted, store.clone(), outbound).await?)
+    } else {
+        None
+    };
     let BrokerConfig {
         database_path,
         api_token,
@@ -122,21 +152,62 @@ async fn serve_broker(
     let meter = super::metrics::meter();
     let _channel_gauge = store.observe_channel(&meter);
     let _ready_gauge = health.observe(&meter, shutdown.clone());
-    let statistics = if monitoring.is_some() {
+    let statistics = if monitoring.is_some() || configured.is_some() {
         Statistics::enabled()
     } else {
         Statistics::default()
     };
     let _statistics_gauges = statistics.observe(&meter);
-    let router = api::router(
-        store.clone(),
-        api_token,
-        shutdown.clone(),
-        oauth2,
-        authorization.unwrap_or_default(),
-        health.clone(),
-        statistics.clone(),
-    );
+    let mut router = if let Some(settings) = &configured {
+        statistics.set_enabled(settings.active.borrow().monitoring.is_some());
+        api::with_managed_access(
+            store.clone(),
+            api_token.clone(),
+            shutdown.clone(),
+            health.clone(),
+            statistics.clone(),
+            settings.active.subscribe(),
+        )
+    } else {
+        api::router(
+            store.clone(),
+            api_token.clone(),
+            shutdown.clone(),
+            oauth2,
+            authorization.unwrap_or_default(),
+            health.clone(),
+            statistics.clone(),
+        )
+    };
+    let console = match settings {
+        Some(settings) => Some(
+            Console::new(
+                settings,
+                store.clone(),
+                configured.as_ref().expect("managed settings").clone(),
+                api_token,
+                health.clone(),
+                shutdown.clone(),
+                Deployment {
+                    bind_address: listener.local_addr()?.to_string(),
+                    database: database_path.clone(),
+                    telemetry: std::env::var("SPOOL_TELEMETRY").unwrap_or_else(|_| "otlp".into()),
+                    version: env!("CARGO_PKG_VERSION"),
+                },
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let recovery_listener =
+        if let Some(address) = console.as_ref().and_then(Console::recovery_address) {
+            Some(TcpListener::bind(address).await?)
+        } else {
+            None
+        };
+    if let Some(console) = &console {
+        router = router.merge(console.clone().router());
+    }
     tracing::info!(
         bind_addr = %listener.local_addr()?,
         version = env!("CARGO_PKG_VERSION"),
@@ -144,6 +215,44 @@ async fn serve_broker(
     );
 
     let mut components = JoinSet::new();
+    if let Some(settings) = configured {
+        let active = settings.active.subscribe();
+        let stats = statistics.clone();
+        let path = database_path.clone();
+        let stop = shutdown.clone();
+        components.spawn(async move {
+            (
+                "statistics sampler",
+                run_managed_statistics(stats, path, active, stop).await,
+            )
+        });
+        let active = settings.active.subscribe();
+        let worker = store.clone();
+        let stop = shutdown.clone();
+        components.spawn(async move {
+            (
+                "webhook adapter",
+                run_managed_webhook(worker, active, stop).await,
+            )
+        });
+    }
+    if let Some(console) = console {
+        let telemetry = console.clone();
+        components.spawn(async move {
+            telemetry.sample().await;
+            ("console telemetry", Ok(()))
+        });
+        if let Some(listener) = recovery_listener {
+            let stop = shutdown.clone();
+            components.spawn(async move {
+                let result = axum::serve(listener, console.for_recovery().router())
+                    .with_graceful_shutdown(stop.cancelled_owned())
+                    .await
+                    .map_err(ComponentError::from);
+                ("console recovery listener", result)
+            });
+        }
+    }
     if let Some(targets) = monitoring {
         let statistics_shutdown = shutdown.clone();
         components.spawn(async move {
@@ -183,6 +292,81 @@ async fn serve_broker(
         });
     }
     supervise(components, shutdown).await
+}
+
+async fn run_managed_statistics(
+    statistics: Statistics,
+    path: PathBuf,
+    mut active: tokio::sync::watch::Receiver<Arc<Active>>,
+    shutdown: CancellationToken,
+) -> Result<(), ComponentError> {
+    while !shutdown.is_cancelled() {
+        let targets = active.borrow_and_update().monitoring.clone();
+        statistics.set_enabled(targets.is_some());
+        if let Some(targets) = targets {
+            let local = shutdown.child_token();
+            let work = statistics
+                .clone()
+                .run(path.clone(), targets.clone(), local.clone());
+            tokio::pin!(work);
+            tokio::select! {
+                result = &mut work => { result?; break; },
+                _ = wait_change(&mut active, &shutdown, |settings| settings.monitoring.as_ref() != Some(&targets)) => {
+                    local.cancel();
+                    work.await?;
+                }
+            }
+        } else {
+            wait_change(&mut active, &shutdown, |settings| {
+                settings.monitoring.is_some()
+            })
+            .await;
+        }
+    }
+    Ok(())
+}
+
+async fn run_managed_webhook(
+    store: MessageStoreHandle,
+    mut active: tokio::sync::watch::Receiver<Arc<Active>>,
+    shutdown: CancellationToken,
+) -> Result<(), ComponentError> {
+    while !shutdown.is_cancelled() {
+        let binding = active.borrow_and_update().webhook.clone();
+        if let Some(binding) = binding {
+            let adapter = prepare_webhook(&store, binding.clone()).await?;
+            let local = shutdown.child_token();
+            let work = adapter.run(local.clone());
+            tokio::pin!(work);
+            tokio::select! {
+                result = &mut work => { result?; break; },
+                _ = wait_change(&mut active, &shutdown, |settings| settings.webhook.as_ref().is_none_or(|next|
+                    next.namespace()!=binding.namespace() || next.target()!=binding.target() || next.endpoint()!=binding.endpoint())) => {
+                    local.cancel();
+                    work.await?;
+                }
+            }
+        } else {
+            wait_change(&mut active, &shutdown, |settings| {
+                settings.webhook.is_some()
+            })
+            .await;
+        }
+    }
+    Ok(())
+}
+
+async fn wait_change(
+    active: &mut tokio::sync::watch::Receiver<Arc<Active>>,
+    shutdown: &CancellationToken,
+    differs: impl Fn(&Active) -> bool,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            result = active.changed() => if result.is_err() || differs(&active.borrow()) { return; }
+        }
+    }
 }
 
 async fn prepare_webhook(

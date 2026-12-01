@@ -84,7 +84,7 @@ impl SqliteMessageStore {
         Ok(outcomes)
     }
 
-    fn record_publish(&self, outcome: &PublishOutcome) {
+    pub(super) fn record_publish(&self, outcome: &PublishOutcome) {
         match outcome {
             PublishOutcome::Created(receipt) => {
                 self.metrics.messages_created.add(1, &[]);
@@ -234,7 +234,7 @@ fn delivery_targets(
     }
 }
 
-fn insert_deliveries(
+pub(super) fn insert_deliveries(
     connection: &Connection,
     namespace: &EntityName,
     inserted: &InsertedMessage,

@@ -67,7 +67,7 @@ The active TTL index covers only available and leased deliveries with an expiry.
 
 ## Schema migrations
 
-The broker supports schema version **11**. All pending scripts, including the `PRAGMA user_version` update, run in one immediate transaction at startup. A version newer than the binary supports causes startup to fail.
+The broker supports schema version **12**. All pending scripts, including the `PRAGMA user_version` update, run in one immediate transaction at startup. A version newer than the binary supports causes startup to fail.
 
 | Migration | Schema change |
 | --- | --- |
@@ -82,6 +82,7 @@ The broker supports schema version **11**. All pending scripts, including the `P
 | 009 | Lease owner |
 | 010 | Backfilled delivery TTL, consistency triggers and partial recovery indexes |
 | 011 | Namespace/message and deduplication/message indexes for bounded retention scans |
+| 012 | Console roles, configuration revisions, audit, redrive markers and inspection indexes |
 
 Keep verified backups for upgrades. Restore from a compatible backup when reverting to a binary that cannot open the upgraded schema. [Upgrade procedure](operations.md#upgrade)
 

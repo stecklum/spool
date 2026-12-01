@@ -57,8 +57,8 @@ struct ApplicationLimits {
 
 pub(crate) struct RateLimits {
     now: fn() -> Instant,
-    global: Mutex<TokenBucket>,
-    applications: HashMap<ApplicationIdentity, ApplicationLimits>,
+    global: Arc<Mutex<TokenBucket>>,
+    applications: HashMap<ApplicationIdentity, Arc<ApplicationLimits>>,
 }
 
 impl RateLimits {
@@ -78,18 +78,29 @@ impl RateLimits {
             .map(|identity| {
                 (
                     identity.clone(),
-                    ApplicationLimits {
+                    Arc::new(ApplicationLimits {
                         requests: Mutex::new(TokenBucket::new(application.0, application.1, now)),
                         consumer_slots: Arc::new(Semaphore::new(2)),
-                    },
+                    }),
                 )
             })
             .collect();
         Self {
             now: clock,
-            global: Mutex::new(TokenBucket::new(global.0, global.1, now)),
+            global: Arc::new(Mutex::new(TokenBucket::new(global.0, global.1, now))),
             applications,
         }
+    }
+
+    pub(in crate::broker) fn reconfigured(&self, policy: &AuthorizationPolicy) -> Self {
+        let mut next = Self::new(policy);
+        next.global = self.global.clone();
+        for (identity, limits) in &mut next.applications {
+            if let Some(previous) = self.applications.get(identity) {
+                *limits = previous.clone();
+            }
+        }
+        next
     }
 
     pub(crate) fn global(&self) -> Result<(), RateLimitError> {

@@ -41,7 +41,10 @@ struct PublishCommand {
     response: oneshot::Sender<Result<PublishOutcome, StoreError>>,
 }
 
+type AdminCommand = Box<dyn FnOnce(&mut SqliteMessageStore, &Notify) + Send>;
+
 enum MessageStoreCommand {
+    Admin(AdminCommand),
     Prune {
         namespace: EntityName,
         options: super::retention::PruneOptions,
@@ -171,6 +174,7 @@ enum MessageStoreCommand {
 impl MessageStoreCommand {
     fn operation(&self) -> &'static str {
         match self {
+            Self::Admin(_) => "admin",
             Self::Prune { .. } => "prune",
             Self::HealthCheck { .. } => "health_check",
             #[cfg(test)]
@@ -226,6 +230,36 @@ pub(crate) struct MessageStoreHandle {
 }
 
 impl MessageStoreHandle {
+    pub(in crate::broker) async fn require_topic_for_admin(
+        &self,
+        namespace: EntityName,
+        topic: EntityName,
+    ) -> Result<(), StoreError> {
+        self.administer(move |store| {
+            super::resources::require_topic(&store.connection, &namespace, &topic)
+                .map(|()| ((), false))
+        })
+        .await
+    }
+
+    pub(in crate::broker) async fn administer<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut SqliteMessageStore) -> Result<(T, bool), StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        self.request(|response| {
+            MessageStoreCommand::Admin(Box::new(move |store, availability| {
+                let result = work(store).map(|(value, wake)| {
+                    if wake {
+                        availability.notify_waiters();
+                    }
+                    value
+                });
+                let _ = response.send(result);
+            }))
+        })
+        .await
+    }
+
     #[cfg(test)]
     pub(crate) fn stopped_for_test() -> Self {
         let (sender, receiver) = mpsc::channel(STORE_CHANNEL_CAPACITY);
@@ -811,6 +845,7 @@ fn run_command(
     command: MessageStoreCommand,
 ) {
     match command {
+        MessageStoreCommand::Admin(command) => command(store, availability),
         MessageStoreCommand::Prune {
             namespace,
             options,

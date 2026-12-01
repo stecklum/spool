@@ -26,7 +26,7 @@ use axum::{
 use opentelemetry::global;
 use opentelemetry_http::HeaderExtractor;
 use serde::de::DeserializeOwned;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -35,6 +35,7 @@ use crate::config::ApiToken;
 
 use self::{authentication::authenticate, dto::*, error::ApiError};
 use super::{
+    admin::configuration::Active,
     delivery::LeaseSettlement,
     health::Health,
     message::{EntityName, NewMessage, PublishTarget},
@@ -68,6 +69,7 @@ struct BrokerApiState {
     shutdown: CancellationToken,
     health: Health,
     statistics: Statistics,
+    active: Option<watch::Receiver<Arc<Active>>>,
 }
 
 impl BrokerApiState {
@@ -88,6 +90,7 @@ impl BrokerApiState {
             shutdown,
             health: Health::default(),
             statistics: Statistics::default(),
+            active: None,
         }
     }
 
@@ -108,6 +111,8 @@ struct RequestPolicy {
     body_timeout: BodyTimeout,
     shutdown: CancellationToken,
     oauth2: Option<Arc<OAuth2Verifier>>,
+    active: Option<watch::Receiver<Arc<Active>>>,
+    authorization: Arc<AuthorizationPolicy>,
 }
 
 pub(super) fn router(
@@ -125,6 +130,27 @@ pub(super) fn router(
     router_with_state(state, token, oauth2)
 }
 
+pub(super) fn with_managed_access(
+    store: MessageStoreHandle,
+    token: ApiToken,
+    shutdown: CancellationToken,
+    health: Health,
+    statistics: Statistics,
+    active: watch::Receiver<Arc<Active>>,
+) -> Router {
+    let mut state = BrokerApiState::new(store, shutdown, AuthorizationPolicy::default());
+    state.health = health;
+    state.statistics = statistics;
+    state.active = Some(active);
+    router_with_state(state, token, None)
+}
+
+#[derive(Clone)]
+struct RequestAccess {
+    authorization: Arc<AuthorizationPolicy>,
+    limits: Arc<RateLimits>,
+}
+
 fn router_with_state(
     state: BrokerApiState,
     token: ApiToken,
@@ -139,6 +165,8 @@ fn router_with_state(
         body_timeout: state.body_timeout,
         shutdown: state.shutdown.clone(),
         oauth2,
+        active: state.active.clone(),
+        authorization: state.authorization.clone(),
     };
     let administrative = Router::new()
         .route("/operations/statistics", get(statistics))
@@ -294,11 +322,30 @@ async fn process_request(
     mut request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    policy.limits.global()?;
+    let active = policy
+        .active
+        .as_ref()
+        .map(|settings| settings.borrow().clone());
+    let access = match &active {
+        Some(active) => RequestAccess {
+            authorization: active.authorization.clone(),
+            limits: active.limits.clone(),
+        },
+        None => RequestAccess {
+            authorization: policy.authorization.clone(),
+            limits: policy.limits.clone(),
+        },
+    };
+    access.limits.global()?;
     let _permit = Arc::clone(&policy.request_slots)
         .try_acquire_owned()
         .map_err(|_| ApiError::RequestCapacityExhausted)?;
-    let principal = authenticate(policy, request.headers()).await?;
+    let principal = authenticate(
+        policy,
+        request.headers(),
+        active.as_ref().map(|settings| &settings.oauth2),
+    )
+    .await?;
     let span = tracing::Span::current();
     match &principal {
         Principal::Bootstrap => {
@@ -315,13 +362,14 @@ async fn process_request(
         }
     }
     if let Some(identity) = principal.application_identity() {
-        policy.limits.application(&identity)?;
+        access.limits.application(&identity)?;
     }
     if policy.shutdown.is_cancelled() {
         return Err(ApiError::ShuttingDown);
     }
     request.headers_mut().remove(AUTHORIZATION);
     request.extensions_mut().insert(principal);
+    request.extensions_mut().insert(access);
     request.extensions_mut().insert(policy.body_timeout);
     Ok(next.run(request).await)
 }
@@ -524,12 +572,13 @@ async fn list_subscriptions(
 async fn publish(
     State(state): State<BrokerApiState>,
     Extension(principal): Extension<Principal>,
+    Extension(request_access): Extension<RequestAccess>,
     ApiPath(namespace): ApiPath<String>,
     ApiJson(request): ApiJson<PublishRequest>,
 ) -> Result<(StatusCode, Json<PublishResponse>), ApiError> {
     let namespace = parse_namespace(&namespace)?;
     let message = NewMessage::try_from(request)?;
-    state
+    request_access
         .authorization
         .authorize_publish(&principal, &namespace, message.target())?;
     let outcome = state.store.publish(namespace, message).await?;
@@ -540,11 +589,12 @@ async fn publish(
 async fn receive(
     State(state): State<BrokerApiState>,
     Extension(principal): Extension<Principal>,
+    Extension(request_access): Extension<RequestAccess>,
     ApiPath(namespace): ApiPath<String>,
     ApiJson(request): ApiJson<ReceiveRequest>,
 ) -> Result<Response, ApiError> {
     let namespace = parse_namespace(&namespace)?;
-    let access = state
+    let access = request_access
         .authorization
         .consumer_access(&principal, &namespace)?;
     let (target, limit, wait) = request.into_parameters()?;
@@ -552,7 +602,7 @@ async fn receive(
     let _application_permit = match &access {
         ConsumerAccess::Trusted => None,
         ConsumerAccess::Application { identity, .. } => Some(
-            state
+            request_access
                 .limits
                 .consumer_slots(identity)
                 .ok_or(ApiError::Internal)?
@@ -587,11 +637,12 @@ fn authorize_settlement(
 async fn complete(
     State(state): State<BrokerApiState>,
     Extension(principal): Extension<Principal>,
+    Extension(request_access): Extension<RequestAccess>,
     ApiPath(path): ApiPath<(String, String)>,
     ApiJson(request): ApiJson<SettlementRequest>,
 ) -> Result<StatusCode, ApiError> {
     let (access, settlement) =
-        authorize_settlement(&state.authorization, &principal, path, request)?;
+        authorize_settlement(&request_access.authorization, &principal, path, request)?;
     state.store.complete(access, settlement).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -599,11 +650,12 @@ async fn complete(
 async fn complete_batch(
     State(state): State<BrokerApiState>,
     Extension(principal): Extension<Principal>,
+    Extension(request_access): Extension<RequestAccess>,
     ApiPath(namespace): ApiPath<String>,
     ApiJson(request): ApiJson<CompleteBatchRequest>,
 ) -> Result<Json<CompleteBatchResponse>, ApiError> {
     let namespace = parse_namespace(&namespace)?;
-    let access = state
+    let access = request_access
         .authorization
         .consumer_access(&principal, &namespace)?;
     let settlements = request.into_settlements(&namespace)?;
@@ -619,11 +671,12 @@ async fn complete_batch(
 async fn renew(
     State(state): State<BrokerApiState>,
     Extension(principal): Extension<Principal>,
+    Extension(request_access): Extension<RequestAccess>,
     ApiPath(path): ApiPath<(String, String)>,
     ApiJson(request): ApiJson<SettlementRequest>,
 ) -> Result<Json<LeaseDto>, ApiError> {
     let (access, settlement) =
-        authorize_settlement(&state.authorization, &principal, path, request)?;
+        authorize_settlement(&request_access.authorization, &principal, path, request)?;
     Ok(Json(
         state.store.renew(access, settlement).await?.try_into()?,
     ))
@@ -632,11 +685,12 @@ async fn renew(
 async fn abandon(
     State(state): State<BrokerApiState>,
     Extension(principal): Extension<Principal>,
+    Extension(request_access): Extension<RequestAccess>,
     ApiPath(path): ApiPath<(String, String)>,
     ApiJson(request): ApiJson<SettlementRequest>,
 ) -> Result<StatusCode, ApiError> {
     let (access, settlement) =
-        authorize_settlement(&state.authorization, &principal, path, request)?;
+        authorize_settlement(&request_access.authorization, &principal, path, request)?;
     state.store.abandon(access, settlement).await?;
     Ok(StatusCode::NO_CONTENT)
 }

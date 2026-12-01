@@ -57,7 +57,7 @@ fn store_initializes_wal_and_schema_version() {
         ("synchronous", 2_i64),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
-        ("user_version", 11),
+        ("user_version", 12),
     ] {
         let actual: i64 = connection.pragma_query_one(None, setting).unwrap();
         assert_eq!(actual, expected, "{setting}");
@@ -77,7 +77,7 @@ fn store_initializes_wal_and_schema_version() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
     drop(store);
 
     let connection = Connection::open(&path).unwrap();
@@ -200,7 +200,7 @@ fn store_migrates_v6_to_v7_registering_existing_namespaces() {
             connection
                 .pragma_query_one::<i64>(None, "user_version")
                 .unwrap(),
-            11
+            12
         );
         let names = connection
             .prepare("SELECT name FROM namespaces ORDER BY name")
@@ -287,7 +287,7 @@ fn store_migrates_from_v7_without_changing_broker_data() {
         connection
             .pragma_query_one::<i64>(None, "user_version")
             .unwrap(),
-        11
+        12
     );
     assert_eq!(broker_data_snapshot(connection), before);
     assert_eq!(snapshot_rows(connection, namespaces_sql), namespaces);
@@ -389,7 +389,7 @@ fn store_migrates_v1_to_v8_without_losing_messages() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
     for table in [
         "messages",
         "queues",
@@ -477,7 +477,7 @@ fn store_migrates_v2_to_v8_without_losing_existing_data() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
     for sql in [
         "SELECT COUNT(*) FROM deliveries",
         "SELECT COUNT(*) FROM publish_deduplication",
@@ -964,7 +964,7 @@ fn store_migrates_from_v8_preserving_existing_deliveries() {
             .connection
             .pragma_query_one::<i64>(None, "user_version")
             .unwrap(),
-        11
+        12
     );
     assert_eq!(broker_data_snapshot(&store.connection), before);
     assert_eq!(
@@ -1067,7 +1067,7 @@ fn migration_010_backfills_delivery_expiration() {
             .connection
             .pragma_query_one::<i64>(None, "user_version")
             .unwrap(),
-        11
+        12
     );
     assert_eq!(broker_data_snapshot(&store.connection), before);
     assert_eq!(
@@ -1155,9 +1155,37 @@ fn migration_011_preserves_schema_ten_data_and_reopens() {
     for _ in 0..2 {
         let store = SqliteMessageStore::open(&path).unwrap();
         let db = &store.connection;
-        assert_database_integrity(db, 11);
+        assert_database_integrity(db, 12);
         assert_retention_indexes(db);
         assert_eq!(broker_data_snapshot(db), before);
         assert_eq!(snapshot_rows(db, deliveries), deliveries_before);
+    }
+}
+
+#[test]
+fn migration_012_preserves_existing_broker_data_and_adds_administration() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.db");
+    let db = version_ten_delivery_database(&path);
+    db.execute_batch(include_str!("migrations/011_retention_indexes.sql"))
+        .unwrap();
+    db.pragma_update(None, "user_version", 11).unwrap();
+    let before = broker_data_snapshot(&db);
+    let deliveries = "SELECT * FROM deliveries ORDER BY id";
+    let deliveries_before = snapshot_rows(&db, deliveries);
+    drop(db);
+
+    let store = SqliteMessageStore::open(&path).unwrap();
+    let db = &store.connection;
+    crate::broker::crash_support::assert_database_integrity(db, 12);
+    assert_eq!(broker_data_snapshot(db), before);
+    assert_eq!(snapshot_rows(db, deliveries), deliveries_before);
+    for sql in [
+        "SELECT * FROM admin_roles",
+        "SELECT * FROM admin_config",
+        "SELECT * FROM admin_audit",
+        "SELECT * FROM admin_redrives",
+    ] {
+        assert!(snapshot_rows(db, sql).is_empty());
     }
 }

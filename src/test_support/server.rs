@@ -14,6 +14,10 @@ impl TestServer {
             .await
             .expect("failed to bind test server");
 
+        Self::from_listener(listener, router)
+    }
+
+    pub(crate) fn from_listener(listener: TcpListener, router: Router) -> Self {
         let address = listener.local_addr().expect("failed to read local address");
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();

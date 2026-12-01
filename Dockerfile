@@ -1,3 +1,11 @@
+FROM --platform=$BUILDPLATFORM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS console
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/index.html web/tsconfig.json web/vite.config.ts ./
+COPY web/src ./src
+RUN npm run build
+
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS builder
 
 ARG TARGETARCH
@@ -49,12 +57,14 @@ RUN apt-get update \
     && install -d -o 10001 -g 10001 -m 0750 /var/lib/spool
 
 COPY --from=builder /usr/local/bin/spool /usr/local/bin/spool
+COPY --from=console /web/dist /usr/local/share/spool/admin
 COPY LICENSE /usr/share/licenses/spool/LICENSE
 LABEL org.opencontainers.image.title="SPOOL" \
       org.opencontainers.image.description="Persistent message broker for queues and topic subscriptions" \
       org.opencontainers.image.source="https://github.com/stecklum/spool" \
       org.opencontainers.image.licenses="MIT"
-ENV SPOOL_BROKER_DB=/var/lib/spool/spool.db
+ENV SPOOL_BROKER_DB=/var/lib/spool/spool.db \
+    SPOOL_ADMIN_ASSETS=/usr/local/share/spool/admin
 USER 10001:10001
 WORKDIR /var/lib/spool
 EXPOSE 3000

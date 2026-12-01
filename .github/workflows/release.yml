@@ -86,8 +86,8 @@ jobs:
             2>&1 | tee artifacts/reports/crash.log
           cargo test --release --locked broker_backup_can_be_restored_consistently -- --ignored --nocapture \
             2>&1 | tee artifacts/reports/backup.log
-          rg --quiet '^test result: ok\. [1-9][0-9]* passed;' artifacts/reports/crash.log
-          rg --quiet '^test result: ok\. [1-9][0-9]* passed;' artifacts/reports/backup.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed;' artifacts/reports/crash.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed;' artifacts/reports/backup.log
       - name: Pack the SDK
         run: |
           dotnet pack sdk/dotnet/Spool.Client/Spool.Client.csproj \
@@ -174,6 +174,8 @@ jobs:
             test -w /var/lib/spool
             test ! -w /
             test -s /etc/ssl/certs/ca-certificates.crt
+            test -s /usr/local/share/spool/admin/index.html
+            test -s /usr/local/share/spool/admin/assets/third-party-notices.txt
           '
           docker stop --timeout 60 "$container" >/dev/null
           test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" = 0
@@ -189,7 +191,7 @@ jobs:
             sha256sum spool-image.tar.gz "$package" > SHA256SUMS
             {
               printf 'commit=%s\nbroker_version=%s\nsdk_version=%s\n' "$(git rev-parse HEAD)" "$SPOOL_VERSION" "$SPOOL_VERSION"
-              printf 'platform=%s\nschema=11\n' "$TARGET_PLATFORM"
+              printf 'platform=%s\nschema=12\n' "$TARGET_PLATFORM"
               printf 'http_api=/v1\nimage=%s\nimage_id=%s\nnuget=%s\n' "$SPOOL_IMAGE" "$image_id" "$package"
               printf 'rust=%s\ndotnet_sdk=%s\n' "$rust" "$dotnet"
               printf 'workflow_run=%s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
@@ -446,7 +448,7 @@ jobs:
         run: |
           notes=$(mktemp)
           cat >"$notes" <<MARKDOWN
-          SPOOL $VERSION is available for Linux amd64 and arm64. The broker supports HTTP API v1 and SQLite schema 11.
+          SPOOL $VERSION is available for Linux amd64 and arm64. The broker supports HTTP API v1 and SQLite schema 12.
 
           - Source commit: $COMMIT
           - Docker Hub image: stecklum/spool:$VERSION

@@ -1,3 +1,4 @@
+pub(crate) mod admin;
 mod api;
 #[cfg(test)]
 mod crash_support;

@@ -39,14 +39,34 @@ impl SqliteMessageStore {
         namespace: &EntityName,
         options: PruneOptions,
     ) -> Result<PruneResult, StoreError> {
-        self.prune_at(namespace, options, SystemTime::now)
+        self.prune_audited(namespace, options, None)
     }
 
+    pub(in crate::broker) fn prune_audited(
+        &mut self,
+        namespace: &EntityName,
+        options: PruneOptions,
+        audit: Option<&super::administration::Audit>,
+    ) -> Result<PruneResult, StoreError> {
+        self.prune_inner(namespace, options, SystemTime::now, audit)
+    }
+
+    #[cfg(test)]
     fn prune_at(
         &mut self,
         namespace: &EntityName,
         options: PruneOptions,
         now: impl FnOnce() -> SystemTime,
+    ) -> Result<PruneResult, StoreError> {
+        self.prune_inner(namespace, options, now, None)
+    }
+
+    fn prune_inner(
+        &mut self,
+        namespace: &EntityName,
+        options: PruneOptions,
+        now: impl FnOnce() -> SystemTime,
+        audit: Option<&super::administration::Audit>,
     ) -> Result<PruneResult, StoreError> {
         let PruneOptions {
             completed_before_unix_ms: cutoff,
@@ -129,6 +149,9 @@ impl SqliteMessageStore {
         }
         if budget_exhausted || result.scanned_messages == scan_limit {
             result.next_after_message_id = Some(cursor.to_string());
+        }
+        if let Some(audit) = audit {
+            audit.write(&tx)?;
         }
         tx.commit().map_err(StoreError::Prune)?;
         Ok(result)

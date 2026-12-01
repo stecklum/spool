@@ -152,14 +152,14 @@ struct Cache {
     last_refresh_succeeded: bool,
 }
 
-pub(super) struct JwksProvider {
+pub(in crate::broker) struct JwksProvider {
     client: Client,
     endpoint: Url,
     cache: Mutex<Cache>,
 }
 
 impl JwksProvider {
-    pub(super) async fn load(endpoint: Url) -> Result<Self, OAuth2Error> {
+    pub(in crate::broker) async fn load(endpoint: Url) -> Result<Self, OAuth2Error> {
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -181,7 +181,10 @@ impl JwksProvider {
         Ok(provider)
     }
 
-    pub(super) async fn key_for(&self, kid: &str) -> Result<Arc<DecodingKey>, OAuth2Error> {
+    pub(in crate::broker) async fn key_for(
+        &self,
+        kid: &str,
+    ) -> Result<Arc<DecodingKey>, OAuth2Error> {
         timeout(LOOKUP_TIMEOUT, self.resolve(kid))
             .await
             .map_err(|_| OAuth2Error::KeysUnavailable)?

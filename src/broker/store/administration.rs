@@ -1,0 +1,335 @@
+use std::time::SystemTime;
+
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde_json::{Value, json};
+
+use crate::broker::{
+    delivery::DeliveryTarget,
+    message::{EntityName, MessageHeaders, MessageMetadata, NewMessage},
+    publish::{PublishOutcome, PublishReceipt},
+    resource::{SubscriptionDefinition, SubscriptionKey},
+};
+
+use super::{
+    SqliteMessageStore, StoreError, get_message_on, insert_message_on, message_id_from_sql,
+    message_id_to_sql, publish::insert_deliveries, system_time_to_unix_ms,
+};
+
+pub(in crate::broker) struct Audit {
+    pub actor: String,
+    pub action: &'static str,
+    pub target: String,
+}
+
+impl Audit {
+    pub(super) fn write(&self, tx: &Connection) -> Result<(), StoreError> {
+        tx.execute(
+            "INSERT INTO admin_audit(time_ms, actor, action, target) VALUES (?1,?2,?3,?4)",
+            params![
+                system_time_to_unix_ms(SystemTime::now())?,
+                self.actor,
+                self.action,
+                self.target
+            ],
+        )
+        .map_err(StoreError::Admin)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::broker) enum ResourceKind {
+    Namespace,
+    Queue,
+    Topic,
+    Subscription,
+}
+
+impl ResourceKind {
+    pub(in crate::broker) fn label(self) -> &'static str {
+        match self {
+            Self::Namespace => "namespace",
+            Self::Queue => "queue",
+            Self::Topic => "topic",
+            Self::Subscription => "subscription",
+        }
+    }
+}
+
+pub(in crate::broker) struct Resource {
+    pub kind: ResourceKind,
+    pub namespace: EntityName,
+    pub name: EntityName,
+    pub topic: Option<EntityName>,
+}
+
+impl SqliteMessageStore {
+    pub(in crate::broker) fn audit(&self, audit: &Audit) -> Result<(), StoreError> {
+        audit.write(&self.connection)
+    }
+
+    pub(in crate::broker) fn resource(
+        &mut self,
+        resource: Resource,
+        filters: Vec<String>,
+        replace: bool,
+        remove: bool,
+        audit: &Audit,
+    ) -> Result<(), StoreError> {
+        let ns = resource.namespace.as_str();
+        let name = resource.name.as_str();
+        let topic = resource
+            .topic
+            .as_ref()
+            .map(EntityName::as_str)
+            .unwrap_or("");
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::Admin)?;
+        if resource.kind != ResourceKind::Namespace {
+            super::namespaces::require_namespace(&tx, &resource.namespace)?;
+        }
+        let count = if remove {
+            delete_resource(&tx, &resource)?
+        } else {
+            match resource.kind {
+                ResourceKind::Namespace => tx.execute(include_str!("scripts/create_namespace.sql"), [ns]),
+                ResourceKind::Queue => tx.execute(include_str!("scripts/insert_queue.sql"), params![ns,name]),
+                ResourceKind::Topic => tx.execute(include_str!("scripts/insert_topic.sql"), params![ns,name]),
+                ResourceKind::Subscription => {
+                    let topic_name = resource.topic.clone().ok_or(StoreError::TopicNotFound)?;
+                    let key = SubscriptionKey::new(resource.namespace.clone(), topic_name, resource.name.clone());
+                    let definition = SubscriptionDefinition::try_new(key, filters).map_err(StoreError::Resource)?;
+                    let count = if replace {
+                        if !exists(&tx, "SELECT EXISTS(SELECT 1 FROM subscriptions WHERE namespace=?1 AND topic_name=?2 AND name=?3)", params![ns,topic,name])? {
+                            return Err(StoreError::TargetNotFound);
+                        }
+                        tx.execute("DELETE FROM subscription_filters WHERE namespace=?1 AND topic_name=?2 AND subscription_name=?3", params![ns,topic,name]).map_err(StoreError::Admin)?;
+                        1
+                    } else {
+                        if !exists(&tx, "SELECT EXISTS(SELECT 1 FROM topics WHERE namespace=?1 AND name=?2)", params![ns,topic])? {
+                            return Err(StoreError::TopicNotFound);
+                        }
+                        tx.execute(include_str!("scripts/insert_subscription.sql"), params![ns,topic,name]).map_err(StoreError::Admin)?
+                    };
+                    if count == 1 {
+                        for (position, pattern) in definition.patterns().iter().enumerate() {
+                            tx.execute(include_str!("scripts/insert_subscription_filter.sql"), params![ns,topic,name,position as i64,pattern.to_string()]).map_err(StoreError::Admin)?;
+                        }
+                    }
+                    Ok(count)
+                }
+            }.map_err(StoreError::Admin)?
+        };
+        if count == 0 {
+            return Err(if remove {
+                StoreError::TargetNotFound
+            } else {
+                StoreError::ResourceAlreadyExists
+            });
+        }
+        audit.write(&tx)?;
+        tx.commit().map_err(StoreError::Admin)
+    }
+
+    pub(in crate::broker) fn set_role(
+        &mut self,
+        issuer: &str,
+        subject: &str,
+        role: Option<&str>,
+        audit: &Audit,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::Admin)?;
+        match role {
+            Some(role) => tx.execute(
+                "INSERT INTO admin_roles(issuer,subject,role) VALUES (?1,?2,?3)
+                 ON CONFLICT(issuer,subject) DO UPDATE SET role=excluded.role",
+                params![issuer, subject, role],
+            ),
+            None => tx.execute(
+                "DELETE FROM admin_roles WHERE issuer=?1 AND subject=?2",
+                params![issuer, subject],
+            ),
+        }
+        .map_err(StoreError::Admin)?;
+        audit.write(&tx)?;
+        tx.commit().map_err(StoreError::Admin)
+    }
+
+    pub(in crate::broker) fn save_config(
+        &mut self,
+        expected: i64,
+        document: &str,
+        audit: &Audit,
+    ) -> Result<i64, StoreError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::Admin)?;
+        let current = tx
+            .query_row(
+                "SELECT COALESCE(MAX(revision),0) FROM admin_config",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(StoreError::Admin)?;
+        if current != expected {
+            return Err(StoreError::AdminConflict);
+        }
+        let next = current.checked_add(1).ok_or(StoreError::AdminConflict)?;
+        tx.execute(
+            "INSERT INTO admin_config(revision,document,saved_at_ms,actor) VALUES (?1,?2,?3,?4)",
+            params![
+                next,
+                document,
+                system_time_to_unix_ms(SystemTime::now())?,
+                audit.actor
+            ],
+        )
+        .map_err(StoreError::Admin)?;
+        tx.execute("DELETE FROM admin_config WHERE revision<=?1", [next - 50])
+            .map_err(StoreError::Admin)?;
+        audit.write(&tx)?;
+        tx.commit().map_err(StoreError::Admin)?;
+        Ok(next)
+    }
+
+    pub(in crate::broker) fn redrive(
+        &mut self,
+        source: i64,
+        audit: &Audit,
+    ) -> Result<(Value, bool), StoreError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::Admin)?;
+        if let Some((message, delivery)) = tx
+            .query_row(
+                "SELECT message_id, delivery_id FROM admin_redrives WHERE source_delivery=?1",
+                [source],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .map_err(StoreError::Admin)?
+        {
+            return Ok((redrive_receipt(source, message, delivery, true), false));
+        }
+        let (ns, original_id, kind, name, subscription, state) = tx.query_row(
+            "SELECT namespace,message_id,target_kind,target_name,subscription_name,state FROM deliveries WHERE id=?1",
+            [source], |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,String>(2)?,
+                row.get::<_,String>(3)?,row.get::<_,Option<String>>(4)?,row.get::<_,String>(5)?)),
+        ).optional().map_err(StoreError::Admin)?.ok_or(StoreError::TargetNotFound)?;
+        if state != "dead_lettered" {
+            return Err(StoreError::AdminConflict);
+        }
+        let namespace: EntityName = ns.parse().map_err(StoreError::Message)?;
+        let stored = get_message_on(
+            &tx,
+            &namespace,
+            message_id_from_sql(original_id).map_err(StoreError::Message)?,
+        )?
+        .ok_or(StoreError::TargetNotFound)?;
+        let original = stored.message();
+        let target_name: EntityName = name.parse().map_err(StoreError::Message)?;
+        let delivery_target = match (kind.as_str(), subscription) {
+            ("queue", None) => DeliveryTarget::Queue(target_name),
+            ("topic", Some(subscription)) => DeliveryTarget::Subscription {
+                topic: target_name,
+                subscription: subscription.parse().map_err(StoreError::Message)?,
+            },
+            _ => return Err(StoreError::AdminConflict),
+        };
+        let headers = MessageHeaders::try_from_entries(
+            original
+                .metadata()
+                .headers()
+                .values()
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        )
+        .map_err(StoreError::Message)?;
+        let metadata =
+            MessageMetadata::try_new(headers, original.metadata().correlation_id().clone(), None)
+                .map_err(StoreError::Message)?;
+        let mut message = NewMessage::try_new(
+            original.target().clone(),
+            original.subject().clone(),
+            original.content_type().clone(),
+            original.payload().clone(),
+            metadata,
+        )
+        .map_err(StoreError::Message)?;
+        if let Some(ttl) = original.ttl() {
+            message = message.with_ttl(ttl);
+        }
+        let inserted = insert_message_on(&tx, &namespace, &message)?;
+        insert_deliveries(&tx, &namespace, &inserted, &[delivery_target])?;
+        let (message_id, delivery_id) = (message_id_to_sql(inserted.id)?, tx.last_insert_rowid());
+        tx.execute(
+            "INSERT INTO admin_redrives(source_delivery,message_id,delivery_id) VALUES (?1,?2,?3)",
+            params![source, message_id, delivery_id],
+        )
+        .map_err(StoreError::Admin)?;
+        audit.write(&tx)?;
+        tx.commit().map_err(StoreError::Admin)?;
+        self.record_publish(&PublishOutcome::Created(PublishReceipt::new(
+            inserted.id,
+            inserted.accepted_at,
+            1,
+        )));
+        Ok((
+            redrive_receipt(source, message_id, delivery_id, false),
+            true,
+        ))
+    }
+}
+
+fn redrive_receipt(source: i64, message: i64, delivery: i64, existing: bool) -> Value {
+    json!({"sourceDeliveryId":source.to_string(),"messageId":message.to_string(),
+        "deliveryId":delivery.to_string(),"existing":existing})
+}
+
+fn exists(tx: &Connection, sql: &str, bind: impl rusqlite::Params) -> Result<bool, StoreError> {
+    tx.query_row(sql, bind, |row| row.get(0))
+        .map_err(StoreError::Admin)
+}
+
+fn delete_resource(tx: &Transaction<'_>, resource: &Resource) -> Result<usize, StoreError> {
+    let ns = resource.namespace.as_str();
+    let name = resource.name.as_str();
+    let topic = resource
+        .topic
+        .as_ref()
+        .map(EntityName::as_str)
+        .unwrap_or("");
+    match resource.kind {
+        ResourceKind::Namespace => {
+            if exists(tx, "SELECT EXISTS(SELECT 1 FROM queues WHERE namespace=?1 UNION ALL SELECT 1 FROM topics WHERE namespace=?1 UNION ALL SELECT 1 FROM messages WHERE namespace=?1 UNION ALL SELECT 1 FROM api_keys WHERE namespace=?1)", [ns])? {
+                return Err(StoreError::AdminConflict);
+            }
+            tx.execute("DELETE FROM namespaces WHERE name=?1", [ns])
+        }
+        ResourceKind::Queue | ResourceKind::Topic => {
+            if exists(tx, "SELECT EXISTS(SELECT 1 FROM messages WHERE namespace=?1 AND target_kind=?2 AND target_name=?3)", params![ns,resource.kind.label(),name])?
+                || resource.kind == ResourceKind::Topic && exists(tx, "SELECT EXISTS(SELECT 1 FROM subscriptions WHERE namespace=?1 AND topic_name=?2)", params![ns,name])? {
+                return Err(StoreError::AdminConflict);
+            }
+            let sql = if resource.kind == ResourceKind::Queue { "DELETE FROM queues WHERE namespace=?1 AND name=?2" }
+                else { "DELETE FROM topics WHERE namespace=?1 AND name=?2" };
+            tx.execute(sql,params![ns,name])
+        }
+        ResourceKind::Subscription => {
+            if exists(tx, "SELECT EXISTS(SELECT 1 FROM deliveries WHERE namespace=?1 AND target_kind='topic' AND target_name=?2 AND subscription_name=?3)", params![ns,topic,name])? {
+                return Err(StoreError::AdminConflict);
+            }
+            tx.execute("DELETE FROM subscription_filters WHERE namespace=?1 AND topic_name=?2 AND subscription_name=?3",params![ns,topic,name]).map_err(StoreError::Admin)?;
+            tx.execute("DELETE FROM subscriptions WHERE namespace=?1 AND topic_name=?2 AND name=?3",params![ns,topic,name])
+        }
+    }.map_err(StoreError::Admin)
+}

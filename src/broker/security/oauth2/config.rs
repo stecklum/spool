@@ -42,6 +42,10 @@ struct RawBinding {
 }
 
 impl OAuth2Config {
+    pub(in crate::broker) fn key_endpoint(&self) -> &Url {
+        &self.jwks_url
+    }
+
     pub(crate) fn load(path: &Path) -> Result<Self, &'static str> {
         if path.as_os_str().is_empty() {
             return Err("OAuth2 configuration path must not be empty");
@@ -55,7 +59,7 @@ impl OAuth2Config {
         Self::parse(&contents)
     }
 
-    fn parse(contents: &[u8]) -> Result<Self, &'static str> {
+    pub(crate) fn parse(contents: &[u8]) -> Result<Self, &'static str> {
         if contents.len() > MAX_CONFIG_BYTES {
             return Err("OAuth2 configuration exceeds 128 KiB");
         }

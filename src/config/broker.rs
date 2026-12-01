@@ -45,19 +45,20 @@ struct RawBrokerConfig {
 }
 
 impl BrokerConfig {
-    pub(crate) fn from_env() -> Result<Self, ConfigError> {
+    pub(crate) fn from_env(managed: bool) -> Result<Self, ConfigError> {
+        let optional = |name| if managed { Ok(None) } else { read_env(name) };
         RawBrokerConfig {
             bind_addr: read_env("SPOOL_BIND_ADDR")?,
             allow_remote_bind: read_env("SPOOL_ALLOW_REMOTE_BIND")?,
             database_path: read_env("SPOOL_BROKER_DB")?,
             api_token: read_env("SPOOL_API_TOKEN")?,
             api_token_file: read_env("SPOOL_API_TOKEN_FILE")?,
-            webhook_namespace: read_env("SPOOL_WEBHOOK_NAMESPACE")?,
-            webhook_target: read_env("SPOOL_WEBHOOK_TARGET")?,
-            webhook_url: read_env("SPOOL_WEBHOOK_URL")?,
-            oauth2_path: read_env("SPOOL_OAUTH2_CONFIG")?,
-            authorization_path: read_env("SPOOL_AUTHORIZATION_CONFIG")?,
-            monitoring_path: read_env("SPOOL_MONITORING_CONFIG")?,
+            webhook_namespace: optional("SPOOL_WEBHOOK_NAMESPACE")?,
+            webhook_target: optional("SPOOL_WEBHOOK_TARGET")?,
+            webhook_url: optional("SPOOL_WEBHOOK_URL")?,
+            oauth2_path: optional("SPOOL_OAUTH2_CONFIG")?,
+            authorization_path: optional("SPOOL_AUTHORIZATION_CONFIG")?,
+            monitoring_path: optional("SPOOL_MONITORING_CONFIG")?,
         }
         .try_into()
     }

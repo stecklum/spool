@@ -34,3 +34,7 @@ oauth2.toml.*
 # Local .NET SDK and package output
 /.dotnet/
 /artifacts/nuget/
+/web/node_modules/
+/web/dist/
+/web/playwright-report/
+/web/test-results/

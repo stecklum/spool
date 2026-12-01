@@ -1,6 +1,6 @@
 # Configuration and deployment
 
-The [quickstart](quickstart.md) shows a minimal container setup. The broker reads environment variables at process start. Apply changes by restarting the process or recreating the container with the same data volume.
+The [quickstart](quickstart.md) shows a minimal container setup. The broker reads environment variables at process start. Apply changes by restarting the process or recreating the container with the same data volume. The [broker console](admin.md#apply-and-restore-configuration) can manage application authorization, broker OAuth2, webhook and monitoring settings as persisted revisions.
 
 ## Broker settings
 
@@ -19,7 +19,8 @@ The [quickstart](quickstart.md) shows a minimal container setup. The broker read
 | `SPOOL_WEBHOOK_NAMESPACE` | Unset | Namespace containing the webhook's delivery target. |
 | `SPOOL_WEBHOOK_TARGET` | Unset | `queue:<name>` or `subscription:<topic>/<name>`. |
 | `SPOOL_WEBHOOK_URL` | Unset | Operator-defined HTTP(S) destination with a host. Set all three webhook variables together. |
-| `SPOOL_TELEMETRY` | `otlp` | Use `off` for local logs or `otlp` for local logs plus OpenTelemetry exports. |
+| `SPOOL_ADMIN_ENABLED` | Off | Set to `1` to expose the [broker console](admin.md), then configure OIDC or a private recovery listener. |
+| `SPOOL_TELEMETRY` | `otlp` | Use `off` for local logging or `otlp` to also export OpenTelemetry signals. Console telemetry stays local in both modes. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` | OTLP/gRPC endpoint for all signals. The signal-specific OTLP endpoint variables can override it. |
 | `RUST_LOG` | `spool=info,opentelemetry_sdk=warn,opentelemetry_otlp=warn` | Local log filter. Unset or invalid filters use the built-in value. |
 

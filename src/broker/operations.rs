@@ -1,6 +1,9 @@
 use std::{
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -28,6 +31,7 @@ pub(super) struct Statistics(Option<Arc<StatisticsState>>);
 #[derive(Default)]
 struct StatisticsState {
     latest: RwLock<Option<Arc<Snapshot>>>,
+    enabled: AtomicBool,
 }
 
 struct Snapshot {
@@ -52,7 +56,25 @@ impl Snapshot {
 
 impl Statistics {
     pub(super) fn enabled() -> Self {
-        Self(Some(Arc::new(StatisticsState::default())))
+        Self(Some(Arc::new(StatisticsState {
+            enabled: AtomicBool::new(true),
+            ..StatisticsState::default()
+        })))
+    }
+
+    pub(super) fn set_enabled(&self, enabled: bool) {
+        if let Some(state) = &self.0 {
+            state.enabled.store(enabled, Ordering::Relaxed);
+            if let Ok(mut snapshot) = state.latest.write() {
+                *snapshot = None;
+            }
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|state| state.enabled.load(Ordering::Relaxed))
     }
 
     fn latest(&self) -> Option<Arc<Snapshot>> {
@@ -67,7 +89,7 @@ impl Statistics {
                 "targets": snapshot.targets,
             }),
             None => serde_json::json!({
-                "status": if self.0.is_some() { "unavailable" } else { "disabled" },
+                "status": if self.is_enabled() { "unavailable" } else { "disabled" },
                 "sampledAtUnixMs": null,
                 "targets": [],
             }),
@@ -86,7 +108,7 @@ impl Statistics {
         let fresh = meter
             .u64_observable_gauge("spool.broker.statistics.fresh")
             .with_callback(move |observer| {
-                if state.0.is_some() {
+                if state.is_enabled() {
                     observer.observe(
                         u64::from(state.latest().is_some_and(|sample| sample.fresh())),
                         &[],

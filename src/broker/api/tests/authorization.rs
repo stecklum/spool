@@ -446,6 +446,8 @@ async fn broker_api_bounds_bearer_tokens_and_strips_credentials_before_dispatch(
         body_timeout: state.body_timeout,
         shutdown: state.shutdown.clone(),
         oauth2: None,
+        active: None,
+        authorization: state.authorization.clone(),
     };
     let server = TestServer::start(
         Router::new()

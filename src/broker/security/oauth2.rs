@@ -6,12 +6,11 @@ use serde::{Deserialize, Deserializer};
 
 mod config;
 mod jwks;
-
-use config::LocalIdentity;
-pub(crate) use config::OAuth2Config;
-use jwks::JwksProvider;
+pub(in crate::broker) use jwks::JwksProvider;
 
 use super::OAuth2Identity;
+use config::LocalIdentity;
+pub(crate) use config::OAuth2Config;
 
 #[cfg(test)]
 pub(crate) mod tests;

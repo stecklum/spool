@@ -226,7 +226,7 @@ fn resource_exists_on(
         .map_err(StoreError::ReadResource)
 }
 
-fn require_topic(
+pub(super) fn require_topic(
     connection: &Connection,
     namespace: &EntityName,
     topic: &EntityName,

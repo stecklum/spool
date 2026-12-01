@@ -28,6 +28,15 @@ impl SqliteMessageStore {
         namespace: &EntityName,
         application: EntityName,
     ) -> Result<IssuedApiKey, StoreError> {
+        self.create_api_key_audited(namespace, application, None)
+    }
+
+    pub(in crate::broker) fn create_api_key_audited(
+        &mut self,
+        namespace: &EntityName,
+        application: EntityName,
+        audit: Option<&super::administration::Audit>,
+    ) -> Result<IssuedApiKey, StoreError> {
         let credential = ApiKey::generate().map_err(StoreError::GenerateApiKey)?;
         let digest = credential.digest();
         let id = credential.id();
@@ -50,6 +59,9 @@ impl SqliteMessageStore {
             ],
         )
         .map_err(StoreError::InsertApiKey)?;
+        if let Some(audit) = audit {
+            audit.write(&tx)?;
+        }
         tx.commit().map_err(StoreError::InsertApiKey)?;
 
         tracing::info!(
@@ -113,6 +125,15 @@ impl SqliteMessageStore {
         namespace: &EntityName,
         id: ApiKeyId,
     ) -> Result<(), StoreError> {
+        self.revoke_api_key_audited(namespace, id, None)
+    }
+
+    pub(in crate::broker) fn revoke_api_key_audited(
+        &mut self,
+        namespace: &EntityName,
+        id: ApiKeyId,
+        audit: Option<&super::administration::Audit>,
+    ) -> Result<(), StoreError> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -125,6 +146,9 @@ impl SqliteMessageStore {
             .map_err(StoreError::RevokeApiKey)?;
         if affected == 0 {
             return Err(StoreError::ApiKeyNotFound);
+        }
+        if let Some(audit) = audit {
+            audit.write(&tx)?;
         }
         tx.commit().map_err(StoreError::RevokeApiKey)?;
         tracing::info!(

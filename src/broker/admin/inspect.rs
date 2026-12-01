@@ -1,0 +1,388 @@
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::Semaphore;
+
+use super::{AdminError, now_ms, valid_name};
+
+#[derive(Clone)]
+pub(super) struct Reader {
+    path: PathBuf,
+    slots: Arc<Semaphore>,
+}
+
+impl Reader {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            slots: Arc::new(Semaphore::new(2)),
+        }
+    }
+
+    pub(super) async fn read<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, AdminError> {
+        let permit = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AdminError::Busy)?;
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut connection =
+                Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            connection.busy_timeout(Duration::from_millis(100))?;
+            let deadline = Instant::now() + Duration::from_secs(1);
+            connection.progress_handler(1_000, Some(move || Instant::now() >= deadline))?;
+            work(&mut connection)
+        })
+        .await
+        .map_err(|_| AdminError::Unavailable)?
+        .map_err(|error| {
+            if matches!(
+                error.sqlite_error_code(),
+                Some(
+                    rusqlite::ErrorCode::OperationInterrupted
+                        | rusqlite::ErrorCode::DatabaseBusy
+                        | rusqlite::ErrorCode::DatabaseLocked
+                )
+            ) {
+                AdminError::Busy
+            } else {
+                tracing::warn!(category = "admin_read", "Administrative read failed");
+                AdminError::Unavailable
+            }
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Scope {
+    pub namespace: Option<String>,
+    pub kind: Option<String>,
+    pub name: Option<String>,
+    pub subscription: Option<String>,
+}
+
+impl Scope {
+    pub(super) fn validate(&self) -> Result<(), AdminError> {
+        if self
+            .namespace
+            .as_deref()
+            .is_some_and(|name| !valid_name(name))
+            || self.name.as_deref().is_some_and(|name| !valid_name(name))
+            || self
+                .subscription
+                .as_deref()
+                .is_some_and(|name| !valid_name(name))
+        {
+            return Err(AdminError::Invalid("Invalid namespace or target name."));
+        }
+        match (
+            self.kind.as_deref(),
+            &self.namespace,
+            &self.name,
+            &self.subscription,
+        ) {
+            (None, _, None, None)
+            | (Some("queue" | "topic"), Some(_), Some(_), None)
+            | (Some("subscription"), Some(_), Some(_), Some(_)) => Ok(()),
+            _ => Err(AdminError::Invalid(
+                "Select a namespace and a valid target.",
+            )),
+        }
+    }
+
+    pub(super) fn key(&self) -> String {
+        match (&self.namespace, &self.kind, &self.name, &self.subscription) {
+            (Some(ns), Some(kind), Some(name), Some(sub)) => format!("{ns}/{kind}/{name}/{sub}"),
+            (Some(ns), Some(kind), Some(name), _) => format!("{ns}/{kind}/{name}"),
+            (Some(ns), _, _, _) => format!("{ns}/all"),
+            _ => "broker".into(),
+        }
+    }
+
+    fn conditions(&self, alias: &str, values: &mut Vec<rusqlite::types::Value>) -> String {
+        let mut sql = String::new();
+        if let Some(namespace) = &self.namespace {
+            sql.push_str(&format!(
+                " AND {alias}.namespace=?{}",
+                push(values, namespace.clone())
+            ));
+        }
+        if let Some(kind) = &self.kind {
+            let kind = if kind == "subscription" {
+                "topic"
+            } else {
+                kind.as_str()
+            };
+            sql.push_str(&format!(
+                " AND {alias}.target_kind=?{}",
+                push(values, kind.to_owned())
+            ));
+        }
+        if let Some(name) = &self.name {
+            sql.push_str(&format!(
+                " AND {alias}.target_name=?{}",
+                push(values, name.clone())
+            ));
+        }
+        if let Some(subscription) = &self.subscription {
+            sql.push_str(&format!(
+                " AND {alias}.subscription_name=?{}",
+                push(values, subscription.clone())
+            ));
+        }
+        sql
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct MessageQuery {
+    #[serde(flatten)]
+    pub scope: Scope,
+    #[serde(default, deserialize_with = "super::query_number")]
+    pub before: Option<i64>,
+    #[serde(default, deserialize_with = "super::query_number")]
+    pub limit: Option<usize>,
+    #[serde(default, deserialize_with = "super::query_number")]
+    pub id: Option<i64>,
+    pub subject: Option<String>,
+    pub state: Option<String>,
+    #[serde(default, deserialize_with = "super::query_number")]
+    pub from_ms: Option<i64>,
+    #[serde(default, deserialize_with = "super::query_number")]
+    pub to_ms: Option<i64>,
+}
+
+impl MessageQuery {
+    pub(super) fn validate(&self) -> Result<(), AdminError> {
+        self.scope.validate()?;
+        if self.limit.is_some_and(|limit| !(1..=100).contains(&limit))
+            || self.before.is_some_and(|id| id <= 0)
+            || self.id.is_some_and(|id| id <= 0)
+            || self
+                .subject
+                .as_ref()
+                .is_some_and(|subject| subject.len() > 128 || subject.chars().any(char::is_control))
+            || self.state.as_deref().is_some_and(|state| {
+                !matches!(
+                    state,
+                    "available"
+                        | "leased"
+                        | "completed"
+                        | "dead_lettered"
+                        | "ready"
+                        | "delayed"
+                        | "expired_lease"
+                        | "ttl_due"
+                )
+            })
+            || self.from_ms.is_some_and(|ms| ms < 0)
+            || self.to_ms.is_some_and(|ms| ms < 0)
+            || self
+                .from_ms
+                .zip(self.to_ms)
+                .is_some_and(|(from, to)| from > to)
+        {
+            return Err(AdminError::Invalid("Invalid message filters or page size."));
+        }
+        Ok(())
+    }
+}
+
+fn push<T: Into<rusqlite::types::Value>>(
+    values: &mut Vec<rusqlite::types::Value>,
+    value: T,
+) -> usize {
+    values.push(value.into());
+    values.len()
+}
+
+const _: () = assert!(crate::broker::retry::MAX_ATTEMPTS == 5);
+const EFFECTIVE: &str = "CASE
+ WHEN d.state IN ('available','leased') AND d.message_expires_at_unix_ms<=?1 THEN 'ttl_due'
+ WHEN d.state='leased' AND d.lease_expires_at_unix_ms<=?1 THEN 'expired_lease'
+ WHEN d.state='available' AND d.available_at_unix_ms>?1 THEN 'delayed'
+ WHEN d.state='available' AND d.attempt_count<5 THEN 'ready'
+ ELSE d.state END";
+
+pub(super) fn messages(db: &mut Connection, query: MessageQuery) -> rusqlite::Result<Value> {
+    let topics = query.scope.kind.as_deref() == Some("topic");
+    let mut values = vec![now_ms().into()];
+    let (select, source, table, row_id) = if topics {
+        (
+            "m.id, m.subject, m.content_type, m.accepted_at_unix_ms, m.expires_at_unix_ms,
+          length(m.payload), m.namespace, NULL, NULL, NULL, NULL, m.target_name, NULL, NULL,
+          (SELECT count(*) FROM deliveries WHERE message_id=m.id)",
+            "messages m",
+            "m",
+            "m.id",
+        )
+    } else {
+        ("m.id, m.subject, m.content_type, m.accepted_at_unix_ms, m.expires_at_unix_ms,
+          length(m.payload), m.namespace, d.id, d.attempt_count, d.state, d.lease_expires_at_unix_ms,
+          d.target_name, d.subscription_name, d.dead_letter_reason, NULL",
+        "deliveries d JOIN messages m ON m.id=d.message_id", "d", "d.id")
+    };
+    let display = if topics { "'published'" } else { EFFECTIVE };
+    let cursor = push(&mut values, query.before.unwrap_or(i64::MAX));
+    let mut sql =
+        format!("SELECT {select}, {display} FROM {source} WHERE ?1>=0 AND {row_id}<?{cursor}");
+    sql.push_str(&query.scope.conditions(table, &mut values));
+    if let Some(id) = query.id {
+        sql.push_str(&format!(" AND {row_id}=?{}", push(&mut values, id)));
+    }
+    if let Some(subject) = query.subject.filter(|subject| !subject.is_empty()) {
+        let length = subject.chars().count() as i64;
+        let length = push(&mut values, length);
+        sql.push_str(&format!(
+            " AND substr(m.subject,1,?{length})=?{}",
+            push(&mut values, subject)
+        ));
+    }
+    if let Some(state) = query.state {
+        let predicate = if matches!(
+            state.as_str(),
+            "available" | "leased" | "completed" | "dead_lettered"
+        ) {
+            "d.state"
+        } else {
+            EFFECTIVE
+        };
+        let idx = push(&mut values, state);
+        if topics {
+            sql.push_str(&format!(" AND EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id=m.id AND ({predicate})=?{idx})"));
+        } else {
+            sql.push_str(&format!(" AND ({predicate})=?{idx}"));
+        }
+    }
+    if let Some(from) = query.from_ms {
+        sql.push_str(&format!(
+            " AND m.accepted_at_unix_ms>=?{}",
+            push(&mut values, from)
+        ));
+    }
+    if let Some(to) = query.to_ms {
+        sql.push_str(&format!(
+            " AND m.accepted_at_unix_ms<=?{}",
+            push(&mut values, to)
+        ));
+    }
+    let limit = query.limit.unwrap_or(50);
+    sql.push_str(&format!(
+        " ORDER BY {row_id} DESC LIMIT ?{}",
+        push(&mut values, (limit + 1) as i64)
+    ));
+    let mut statement = db.prepare(&sql)?;
+    let mut items = statement.query_map(rusqlite::params_from_iter(values), |row| {
+        let message = row.get::<_,i64>(0)?;
+        let delivery = row.get::<_,Option<i64>>(7)?;
+        Ok((delivery.unwrap_or(message),json!({
+            "messageId":message.to_string(), "subject":row.get::<_,String>(1)?,
+            "contentType":row.get::<_,String>(2)?, "acceptedAtMs":row.get::<_,i64>(3)?,
+            "expiresAtMs":row.get::<_,Option<i64>>(4)?, "bytes":row.get::<_,i64>(5)?,
+            "namespace":row.get::<_,String>(6)?, "deliveryId":delivery.map(|id|id.to_string()),
+            "attempt":row.get::<_,Option<i64>>(8)?, "state":row.get::<_,Option<String>>(9)?,
+            "leaseExpiresAtMs":row.get::<_,Option<i64>>(10)?, "target":row.get::<_,String>(11)?,
+            "subscription":row.get::<_,Option<String>>(12)?, "reason":row.get::<_,Option<String>>(13)?,
+            "deliveryCount":row.get::<_,Option<i64>>(14)?, "status":row.get::<_,String>(15)?
+        })))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let next = if items.len() > limit {
+        items.pop();
+        items.last().map(|(id, _)| id.to_string())
+    } else {
+        None
+    };
+    Ok(
+        json!({"items":items.into_iter().map(|(_,value)|value).collect::<Vec<_>>(),"nextBefore":next,"sampledAtMs":now_ms()}),
+    )
+}
+
+pub(super) fn message(
+    db: &mut Connection,
+    id: i64,
+    payload: bool,
+    before: i64,
+) -> rusqlite::Result<Option<Value>> {
+    let tx = db.transaction()?;
+    let sql = if payload {
+        "SELECT namespace, subject, content_type, headers_json, accepted_at_unix_ms, expires_at_unix_ms,
+          ttl_ms, correlation_id, deduplication_key, payload FROM messages WHERE id=?1"
+    } else {
+        "SELECT namespace, subject, content_type, headers_json, accepted_at_unix_ms, expires_at_unix_ms,
+          ttl_ms, correlation_id, deduplication_key, NULL FROM messages WHERE id=?1"
+    };
+    let detail = tx.query_row(sql, [id], |row| {
+        let encoded = row.get::<_, Option<Vec<u8>>>(9)?.map(|bytes| STANDARD.encode(bytes));
+        let headers: Value = serde_json::from_str(&row.get::<_,String>(3)?)
+            .map_err(|error| rusqlite::Error::FromSqlConversionFailure(3,rusqlite::types::Type::Text,Box::new(error)))?;
+        Ok(json!({"messageId":id.to_string(),"namespace":row.get::<_,String>(0)?,
+            "subject":row.get::<_,String>(1)?,"contentType":row.get::<_,String>(2)?,"headers":headers,
+            "acceptedAtMs":row.get::<_,i64>(4)?,"expiresAtMs":row.get::<_,Option<i64>>(5)?,
+            "ttlMs":row.get::<_,Option<i64>>(6)?,"correlationId":row.get::<_,Option<String>>(7)?,
+            "deduplicationKey":row.get::<_,Option<String>>(8)?,"payloadBase64":encoded}))
+    }).optional()?;
+    let Some(mut detail) = detail else {
+        return Ok(None);
+    };
+    {
+        let mut statement = tx.prepare(
+            "SELECT id,target_kind,target_name,subscription_name,state,attempt_count,
+            available_at_unix_ms,lease_expires_at_unix_ms,completed_at_unix_ms,dead_letter_reason,
+            dead_lettered_at_unix_ms,lease_owner_application
+            FROM deliveries WHERE message_id=?1 AND id<?2 ORDER BY id DESC LIMIT 101",
+        )?;
+        let mut items = statement.query_map(params![id,before], |row| {
+            Ok(json!({"id":row.get::<_,i64>(0)?.to_string(),"kind":row.get::<_,String>(1)?,
+                "target":row.get::<_,String>(2)?,"subscription":row.get::<_,Option<String>>(3)?,
+                "state":row.get::<_,String>(4)?,"attempt":row.get::<_,i64>(5)?,
+                "availableAtMs":row.get::<_,i64>(6)?,"leaseExpiresAtMs":row.get::<_,Option<i64>>(7)?,
+                "completedAtMs":row.get::<_,Option<i64>>(8)?,"reason":row.get::<_,Option<String>>(9)?,
+                "deadLetteredAtMs":row.get::<_,Option<i64>>(10)?,"leaseOwner":row.get::<_,Option<String>>(11)?}))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let next = if items.len() == 101 {
+            items.pop();
+            items.last().map(|row| row["id"].clone())
+        } else {
+            None
+        };
+        detail["deliveries"] = json!(items);
+        detail["nextBefore"] = json!(next);
+    }
+    tx.commit()?;
+    Ok(Some(detail))
+}
+
+pub(super) fn counts(db: &Connection, scope: &Scope) -> rusqlite::Result<Value> {
+    let mut values = vec![now_ms().into()];
+    let conditions = scope.conditions("d", &mut values);
+    db.query_row(&format!("SELECT count(*) FILTER (WHERE d.state='available'),
+      count(*) FILTER (WHERE d.state='leased'),count(*) FILTER (WHERE d.state='completed'),
+      count(*) FILTER (WHERE d.state='dead_lettered'),
+      min(m.accepted_at_unix_ms) FILTER (WHERE d.state IN ('available','leased')),
+      count(*) FILTER (WHERE ({EFFECTIVE})='ready'),count(*) FILTER (WHERE ({EFFECTIVE})='delayed'),
+      count(*) FILTER (WHERE ({EFFECTIVE})='expired_lease'),count(*) FILTER (WHERE ({EFFECTIVE})='ttl_due')
+      FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE ?1>=0{conditions}"),
+      rusqlite::params_from_iter(values), |row| {
+        let available: i64 = row.get(0)?;
+        let leased: i64 = row.get(1)?;
+        Ok(json!({"pending":available+leased,"available":available,"leased":leased,
+          "completed":row.get::<_,i64>(2)?,"deadLettered":row.get::<_,i64>(3)?,
+          "oldestMs":row.get::<_,Option<i64>>(4)?.map(|time|now_ms().saturating_sub(time).max(0)),
+          "ready":row.get::<_,i64>(5)?,"delayed":row.get::<_,i64>(6)?,
+          "expiredLeases":row.get::<_,i64>(7)?,"ttlDue":row.get::<_,i64>(8)?}))
+      })
+}
