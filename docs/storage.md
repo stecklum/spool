@@ -1,0 +1,94 @@
+# SQLite storage
+
+## The SQLite store
+
+[`broker::store`](../src/broker/store.rs) is the synchronous persistence boundary. It opens a single writer connection, sets a five-second SQLite busy timeout, requires WAL journal mode, sets `synchronous=FULL`, enables foreign keys and applies migrations. A separate read-only connection can sample [target statistics](operations.md#target-statistics). Run one broker per database.
+
+The schema stores namespaces, queues, topics, subscriptions and filters separately from the message lifecycle. A message carries the original publish data. Delivery rows reference the message and carry target scope, availability, attempt count, lease, owner and terminal timestamps. The deduplication index records the original message ID for each namespace, target and key. API keys have their own namespace-scoped table.
+
+Persisted rows are reconstructed through validated domain types. The store checks IDs, timestamps, MIME values, header structure and TTL consistency when reading a message. Conversion and integrity errors become store errors rather than inconsistent deliveries.
+
+## Storage module index
+
+| Source module | Responsibilities |
+| --- | --- |
+| [`store::actor`](../src/broker/store/actor.rs) | [Bounded command dispatch, long polling and tracing](#the-storage-actor) |
+| [`store::publish`](../src/broker/store/publish.rs) | [Message insertion, fan-out and deduplication](#publish-transaction) |
+| [`store::consume`](../src/broker/store/consume.rs) | [Reservation, renew, abandon and batch settlement](#receive-and-settlement-transactions) |
+| [`store::recovery`](../src/broker/store/recovery.rs) | [Lazy expiration, lease recovery and retry transitions](#recovery) |
+| [`store::dead_letters`](../src/broker/store/dead_letters.rs) | [Target-scoped terminal delivery reads](#dead-letter-queries) |
+| [`store::namespaces`](../src/broker/store/namespaces.rs) | [Namespace creation, existence and pagination](#resource-and-key-storage) |
+| [`store::resources`](../src/broker/store/resources.rs) | [Queues, topics, subscriptions and filters](#resource-and-key-storage) |
+| [`store::api_keys`](../src/broker/store/api_keys.rs) | [Key issuance, verification, listing and revocation](#resource-and-key-storage) |
+| [`store::migrations`](../src/broker/store/migrations.rs) | [Transactional schema upgrades](#schema-migrations) |
+| [`store::retention`](../src/broker/store/retention.rs) | [Bounded pruning of complete message histories](operations.md#retention) |
+| [`store::statistics`](../src/broker/store/statistics.rs) | [Read-only consistent target aggregation](operations.md#target-statistics) |
+| [`actor::group_commit`](../src/broker/store/actor/group_commit.rs) | [Experimental transaction grouping in tests](#durability-and-crash-recovery) |
+
+[Embedded SQL statements](../src/broker/store/scripts) stay next to the storage modules. They define selection, mutation and pagination behavior and are compiled into the broker.
+
+## The storage actor
+
+The actor bridges async request handlers and the SQLite thread. A 32-entry Tokio channel applies backpressure. A caller reserves capacity, sends the typed command, and awaits its oneshot reply. Once queued, an operation can still commit if the caller drops the reply receiver.
+
+The envelope carries enqueue time, the parent tracing span and its dispatcher. This lets the worker create a child storage span across the thread boundary. Queue wait starts at enqueue, while command duration measures synchronous handling. The channel gauge measures used capacity, including reserved permits.
+
+A long poll checks for available data through short commands. On an empty result it waits outside the SQLite worker for a publish notification, the next persisted retry or recovery deadline, channel closure or its long-poll deadline. A notification subscription is acquired before checking storage to avoid missing a publication that commits just before the wait. An already submitted receive can complete its transaction beyond the requested wait deadline.
+
+## Publish transaction
+
+`store::publish` opens an immediate transaction. It validates the namespace and first looks up a scoped deduplication key if provided. A matching replay reconstructs the original receipt. A content mismatch aborts with a conflict.
+
+For a new publication the store resolves the queue or matching subscriptions, inserts the original message, copies its expiration into every initial delivery, and inserts the deduplication record when supplied. These writes commit together. The actor signals waiting consumers after committing a newly created message. A replay returns the original receipt without creating another delivery.
+
+## Receive and settlement transactions
+
+A receive validates the target and permissions, obtains an immediate transaction, and samples the broker's wall clock after taking the SQLite writer lock. It runs target-scoped recovery, selects eligible rows in availability-time and ID order, and reserves them with new lease tokens. Each successful reservation increments the attempt counter. Reconstructed messages and leases are returned after commit.
+
+Settlement checks ownership and resource authorization for application principals before the token-based transition. Renew retains the token and is bounded by the message TTL. Complete clears the token and owner. Abandon delegates to the same failure transition policy as lease recovery.
+
+Complete batch validates distinct delivery IDs in one namespace before opening an immediate transaction. Every entry is evaluated at the same transaction timestamp. Individual invalid leases produce `lease_lost`. A technical error aborts the transaction and rolls back earlier writes. The store supports up to 100 entries internally. HTTP limits the batch to 16.
+
+## Recovery
+
+`store::recovery` processes TTL expiry first, expired leases next, and any remaining exhausted available rows last. The order gives `ttl_expired` precedence when both TTL and retry limits apply. A failed delivery has its lease and owner removed. Retry scheduling uses the failure timestamp and the backoff from [the delivery model](messaging.md#delivery-lifecycle).
+
+The active TTL index covers only available and leased deliveries with an expiry. Each delivery keeps the same expiry as its message through checks and a synchronization trigger. Partial indexes also narrow exhausted-attempt and expired-lease scans. Recovery tallies are emitted as metrics only after their transaction commits.
+
+## Dead-letter queries
+
+`store::dead_letters` checks the requested queue or subscription and uses one deferred read transaction to list persisted dead letters and reconstruct their messages. Results are ordered by dead-letter timestamp descending, then delivery ID descending. An expired item appears in this view after the receive path has performed its transition. The query leaves the delivery states unchanged.
+
+## Resource and key storage
+
+- `store::namespaces` owns registration, lookup and name pagination. It requests one row beyond the page limit to determine if a continuation cursor is needed.
+- `store::resources` stores queues and topics in their namespaces and persists subscription filters transactionally alongside their subscription. Target checks validate the exact queue or topic/subscription pair. Publish loads filters for the target topic to decide fan-out.
+- `store::api_keys` records issued key IDs, digests and logical identities after validating the namespace. Authentication checks revocation and compares digests in constant time. Listing retains both active and revoked metadata. Revocation preserves the original timestamp after the first successful revoke.
+
+## Schema migrations
+
+The broker supports schema version **11**. All pending scripts, including the `PRAGMA user_version` update, run in one immediate transaction at startup. A version newer than the binary supports causes startup to fail.
+
+| Migration | Schema change |
+| --- | --- |
+| 001 | Messages |
+| 002 | Queues, topics, subscriptions and filters |
+| 003 | Deliveries and deduplication |
+| 004 | Lease and receive fields and indexes |
+| 005 | Expired-lease indexes |
+| 006 | TTL, retry and dead-letter data |
+| 007 | Namespace registration and integrity checks |
+| 008 | API-key storage and listing index |
+| 009 | Lease owner |
+| 010 | Backfilled delivery TTL, consistency triggers and partial recovery indexes |
+| 011 | Namespace/message and deduplication/message indexes for bounded retention scans |
+
+Keep verified backups for upgrades. Restore from a compatible backup when reverting to a binary that cannot open the upgraded schema. [Upgrade procedure](operations.md#upgrade)
+
+## Durability and crash recovery
+
+A crash before transaction commit leaves no partial message or fan-out. A crash after commit can leave a valid publication, reservation or settlement even if the client lost the response. SQLite recovers the committed WAL on restart. Preserve the whole SQLite directory until the database has been cleanly stopped or copied with the online backup API.
+
+`actor::group_commit` is compiled for tests. It groups adjacent publishes without crossing other commands, limits groups to 16 items and 1 MiB of payload, and uses savepoints for isolated business rejections. Receipts and availability notifications occur only after the outer commit. The production actor commits each publish independently.
+
+The process tests exercise crash boundaries for publish, fan-out, receive, batch settlement and migrations. The recovery guarantees concern process failure and depend on the storage system honoring SQLite's durability requirements. [Testing and fault injection](testing.md#process-crash-and-restore-tests)

@@ -1,0 +1,36 @@
+# Broker runtime
+
+## Process entry points
+
+[`main.rs`](../src/main.rs) starts a single-threaded Tokio runtime, initializes telemetry under the service name `spool`, and runs the broker. The SQLite worker runs on its own OS thread. Statistics sampling and provider shutdown use blocking tasks. [`lib.rs`](../src/lib.rs) delegates `run()` to the broker runtime. [`broker/mod.rs`](../src/broker/mod.rs) assembles the domain, storage, security, HTTP and operations modules.
+
+## Startup sequence
+
+[`broker::runtime`](../src/broker/runtime.rs) owns the lifetime of the service.
+
+1. Parse [broker configuration](configuration.md#broker-settings), register shutdown signals, and bind the HTTP listener.
+2. Validate the actual listener address and start the storage actor. The worker opens SQLite and applies pending migrations before accepting commands.
+3. Validate configured namespaces and monitoring targets against the store. Load the initial OAuth2 signing keys and prepare the optional webhook worker.
+4. Instantiate readiness and statistics snapshots. Register observable gauges and build the versioned router.
+5. Start the server, health monitor, and any configured sampler or webhook worker in the supervisor's `JoinSet`.
+
+An unusable database or optional configuration can prevent startup. A temporary OTLP export failure is handled independently of readiness. A bound TCP listener alone leaves steps 2–5 unconfirmed.
+
+## Health and readiness
+
+[`broker::health`](../src/broker/health.rs) samples the storage actor every second. It tries to reserve a command slot, so a saturated queue can skip a check. Only one check is outstanding. The worker makes a small read against the messages table and can succeed on an empty database. The result is published in a shared snapshot.
+
+| Endpoint | What it checks | Response |
+| --- | --- | --- |
+| `GET /livez` | The HTTP server can answer. | HTTP 200 with `ok`. |
+| `GET /readyz` | The last completed storage check succeeded less than three seconds ago and shutdown is inactive. | HTTP 200 when ready, HTTP 503 at startup, after failure or when the snapshot has expired. |
+
+Both probes are unauthenticated. The readiness handler reads the snapshot without issuing a new storage command. Readiness covers actor responsiveness and a SQLite read. Windows of storage write unavailability require operational signals or a separate end-to-end probe.
+
+## Shutdown and failure propagation
+
+On Unix, SIGINT and SIGTERM initiate shutdown. The supervisor also cancels the shared shutdown token when a supervised component fails or returns unexpectedly. This flips readiness immediately and tells Axum to drain the server. An already accepted long poll can wait for its normal deadline and return an empty batch.
+
+The webhook worker finishes its in-flight batch, the sampler joins its last blocking task, and the health monitor releases its handle. The runtime waits for the component tasks, drops the remaining storage handles and joins the storage thread. Commands already accepted by the actor can still complete after a client disconnects. The process then shuts down telemetry providers with bounded time for each signal.
+
+Use a graceful container stop for normal maintenance. A forced exit leaves SQLite to recover committed WAL contents on restart. [Storage and commit boundaries](storage.md#the-sqlite-store) · [Crash tests](testing.md#process-crash-and-restore-tests)

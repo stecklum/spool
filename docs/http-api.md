@@ -1,0 +1,91 @@
+# HTTP API v1
+
+The [HTTP router](../src/broker/api.rs) exposes unauthenticated health probes and Bearer-protected application and administration routes. For remote clients use HTTPS. The versioned API uses JSON request and response bodies. Pass `Content-Type: application/json` for JSON requests and `Authorization: Bearer <credential>` for protected operations.
+
+## Wire conventions
+
+[`api::dto`](../src/broker/api/dto.rs) maps incoming JSON to validated domain types and serializes broker outcomes. [`api::error`](../src/broker/api/error.rs) maps domain and storage failures to HTTP statuses with stable error codes.
+
+- IDs such as `messageId` and `deliveryId` are positive decimal **strings**. Timestamp fields ending in `UnixMs` are Unix epoch milliseconds.
+- Queue and topic publish targets use `{"kind":"queue","name":"jobs"}` or `{"kind":"topic","name":"orders"}`. Consumption accepts a queue or `{"kind":"subscription","topic":"orders","subscription":"audit"}`.
+- Message payloads are bytes represented as padded standard Base64. Headers are arrays of name-value pairs, such as `[["source","report-api"]]`.
+- The protected API sets `Cache-Control: no-store`. Keep authorization and lease tokens out of logs.
+- The HTTP request body limit is 512 KiB, the decoded payload limit is 256 KiB, and the request-body read budget is five seconds. [Admission limits](security.md#admission-limits)
+
+## Operational endpoints
+
+The paths below are relative to `/v1/namespaces/{namespace}`. Use a credential authorized for the target.
+
+| Method and path | Request | Success |
+| --- | --- | --- |
+| `POST /publish` | `target`, `subject`, `contentType`, `payloadBase64`. Optional `headers`, `correlationId`, `deduplicationKey` and `ttlMs`. | 201 `created` or 200 `existing`. Both include `messageId`, `acceptedAtUnixMs` and `deliveryCount`. |
+| `POST /receive` | `target`, optional `limit` (1–16, default 1) and `waitMs` (0–30,000, default 0). | 200 with `deliveries`. Each item has `deliveryId`, `attemptCount`, `lease` and `message`. An empty result is `{"deliveries":[]}`. |
+| `POST /deliveries/{id}/complete` | `{"leaseToken":"<token>"}` | 204 |
+| `POST /deliveries/{id}/renew` | Same lease token body. | 200 with `token` and `expiresAtUnixMs`. |
+| `POST /deliveries/{id}/abandon` | Same lease token body. | 204 |
+| `POST /deliveries/complete-batch` | `{"settlements":[{"deliveryId":"42","leaseToken":"<token>"}]}`. Supply 1–16 unique delivery IDs. | 200 with `results` in input order. Each item contains `deliveryId` and status `completed` or `lease_lost`. |
+
+A lost lease is a 409 for individual settlement. In a valid batch it is a per-item outcome, so a lost lease does not prevent other valid leases from committing. A storage error can abort the entire batch. [Lease and retry semantics](messaging.md#delivery-lifecycle)
+
+## Example queue lifecycle
+
+1. Send this body to `POST /v1/namespaces/demo/publish`. The payload decodes to `hello`. Repeat the same request to see HTTP 200 with the original receipt.
+
+   ```json
+   {
+     "target": {"kind": "queue", "name": "jobs"},
+     "subject": "jobs.requested",
+     "contentType": "text/plain",
+     "payloadBase64": "aGVsbG8=",
+     "deduplicationKey": "hello-job-1"
+   }
+   ```
+
+2. Send `{"target":{"kind":"queue","name":"jobs"},"limit":1,"waitMs":5000}` to `POST /v1/namespaces/demo/receive`. Read `deliveries[0].deliveryId` and `deliveries[0].lease.token` from the response.
+3. Process the payload. Before the lease expires, send `{"leaseToken":"<token from receive>"}` to `POST /v1/namespaces/demo/deliveries/{id}/complete` using the returned delivery ID. HTTP 204 confirms the delivery is completed.
+
+The example assumes the queue and application exist. [Provision them in the quickstart](quickstart.md#2-create-the-queue-and-issue-a-key)
+
+## Administration endpoints
+
+Use the bootstrap credential. Paths below are relative to `/v1`.
+
+| Method and path | Request or query | Success |
+| --- | --- | --- |
+| `POST /namespaces` | `{"name":"demo"}` | 201 with `name`. |
+| `GET /namespaces` | Optional `limit` and `after`. | 200 name page. |
+| `GET /namespaces/{namespace}` | Path namespace. | 200 with `name`. |
+| `POST /namespaces/{namespace}/queues` | `{"name":"jobs"}` | 201 with `name`. |
+| `GET /namespaces/{namespace}/queues` | Optional `limit` and `after`. | 200 name page. |
+| `POST /namespaces/{namespace}/topics` | `{"name":"orders"}` | 201 with `name`. |
+| `GET /namespaces/{namespace}/topics` | Optional `limit` and `after`. | 200 name page. |
+| `POST /namespaces/{namespace}/topics/{topic}/subscriptions` | `{"name":"audit","filters":["orders.*"]}` | 201 with `name` and `filters`. |
+| `GET /namespaces/{namespace}/topics/{topic}/subscriptions` | Path namespace and topic. | 200 with `subscriptions`. |
+| `POST /namespaces/{namespace}/api-keys` | `{"application":"worker"}` | 201 with key metadata and one-time `apiKey`. |
+| `GET /namespaces/{namespace}/api-keys` | Optional `limit` and `after`. | 200 metadata page, including revoked keys. |
+| `POST /namespaces/{namespace}/api-keys/{keyId}/revoke` | Path namespace and key ID. | 204. Repeating revocation preserves the original revocation time. |
+| `POST /namespaces/{namespace}/dead-letters/query` | `target` and optional `limit` (1–16, default 10). | 200 with `deadLetters`, including `deliveryId`, `reason`, `attemptCount`, `deadLetteredAtUnixMs` and `message`. |
+| `GET /operations/statistics` | None. | 200 with the latest [statistics snapshot](operations.md#target-statistics). |
+| `POST /namespaces/{namespace}/maintenance/prune` | `completedBeforeUnixMs`, `afterMessageId`, `scanLimit`, `dryRun`. | 200 with [retention counters and cursor](operations.md#retention). |
+
+Pages return `items` and `nextAfter`. The page limit defaults to 50 and accepts 1–100. Feed the exact `nextAfter` value into the next request's `after` parameter until it is null. Key IDs are opaque and should be preserved as returned.
+
+## Errors
+
+Broker-generated API errors have the shape `{"code":"lease_lost","message":"The delivery lease is no longer valid."}`. Branch on the status and code. An intermediate proxy can return a different body format.
+
+| HTTP status | Codes and behavior |
+| --- | --- |
+| 400 | `invalid_request`, `invalid_lease_token`, `invalid_payload_encoding`. Check the path, JSON and field values. |
+| 401 | `unauthorized`. The response carries a Bearer challenge. Invalid OAuth2 access tokens can include `error="invalid_token"` in the challenge. |
+| 403 | `forbidden`. Check the logical identity and its permissions. |
+| 404 | `namespace_not_found`, `target_not_found`, `topic_not_found`, `api_key_not_found`. |
+| 408 | `request_body_timeout`. The request body did not arrive within its read budget. |
+| 409 | `namespace_already_exists`, `resource_already_exists`, `lease_lost`, `deduplication_conflict`, `no_matching_subscriptions`. |
+| 413 | `payload_too_large`. Reduce the HTTP body or decoded message size. |
+| 415 | `unsupported_media_type`. Supply a JSON request with the corresponding content type. |
+| 429 | `rate_limited`, `request_capacity_exhausted`, `authentication_capacity_exhausted`, `consumer_capacity_exhausted`. Honor `Retry-After` when present. |
+| 500 | `internal_error`. Check broker logs and consider whether a submitted write's result is unknown. |
+| 503 | `broker_unavailable`, `broker_shutting_down`, `identity_provider_unavailable`. |
+
+If a connection drops after submitting a mutation, interpret the result conservatively. Replay a deduplicated publish with the original content and key. For receive and settlement, allow lease recovery and make processing idempotent. [SDK outcome model](dotnet-sdk.md#failures-and-retry)

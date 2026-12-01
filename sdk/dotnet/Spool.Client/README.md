@@ -1,58 +1,58 @@
 # Spool.Client
 
-Typed .NET 10 client for the SPOOL message broker's `/v1` HTTP API.
+**Publish background jobs and process durable deliveries from .NET.**
+
+Spool.Client is the .NET 10 SDK for SPOOL, a self-hosted HTTP message broker for queues and topic subscriptions. Use the typed client to publish binary or JSON messages, reserve deliveries in batches, and complete them after processing. A hosted consumer can manage long polling and lease renewal for you.
 
 ```sh
 dotnet add package Spool.Client --version 1.0.0-rc.1
 ```
 
-## Connect and publish
+## Publish, receive and complete
 
-Create a namespace, a queue named `jobs`, and an application key with publish and consume permissions. Use the broker's HTTPS endpoint for deployed applications. `OAuth2CredentialProvider` supports the client credentials flow. Implement `ICredentialProvider` to supply an access token from another source. Use the bootstrap token with `SpoolAdministrationClient`.
+Use the [broker quickstart](https://github.com/stecklum/spool/blob/HEAD/docs/quickstart.md) to create the `demo` namespace, `jobs` queue, and an API key with publish and consume permission. Set `SPOOL_CLIENT_API_KEY` from your secret store. For remote deployments set `SPOOL_BROKER_URL` to the broker's HTTPS origin.
 
 ```csharp
+using System.Text;
 using Spool.Client;
 
-var address = new Uri("https://spool.example.org");
-var apiKey = Environment.GetEnvironmentVariable("SPOOL_CLIENT_API_KEY")
-    ?? throw new InvalidOperationException("Set SPOOL_CLIENT_API_KEY.");
-var client = new SpoolClient(address, "demo", new ApiKeyCredentialProvider(apiKey));
+var client = new SpoolClient(
+    new Uri(Environment.GetEnvironmentVariable("SPOOL_BROKER_URL") ?? "http://127.0.0.1:3000"),
+    "demo",
+    new ApiKeyCredentialProvider(
+        Environment.GetEnvironmentVariable("SPOOL_CLIENT_API_KEY")
+        ?? throw new InvalidOperationException("Set SPOOL_CLIENT_API_KEY.")));
+
+var jobId = Guid.NewGuid().ToString("N");
 var publisher = new MessagePublisher(client);
-
 var receipt = await publisher.PublishJsonAsync(
-    PublishTarget.Queue("jobs"), "jobs.requested", new { jobId = "sample-job" },
-    new PublishOptions { DeduplicationKey = "sample-job", TimeToLive = TimeSpan.FromMinutes(5) });
-```
+    PublishTarget.Queue("jobs"), "reports.requested", new { jobId },
+    new PublishOptions { DeduplicationKey = jobId });
 
-The first publish returns `Created`. Repeating it with the same deduplication key and identical content returns `Existing` with the original message ID. Use `PublishAsync` with an explicit content type for binary messages.
-
-## Receive and settle deliveries
-
-```csharp
+Console.WriteLine($"Published {receipt.MessageId}: {receipt.Outcome}");
 var batch = await client.ReceiveAsync(
-    DeliveryTarget.Queue("jobs"), new ReceiveOptions { Wait = TimeSpan.FromSeconds(30) });
+    DeliveryTarget.Queue("jobs"), new ReceiveOptions { Wait = TimeSpan.FromSeconds(5) });
+
 foreach (var delivery in batch)
 {
-    // Apply idempotent business effects before settling the delivery.
+    Console.WriteLine(Encoding.UTF8.GetString(delivery.Message.Payload.Span));
     await client.CompleteAsync(delivery.Lease);
 }
 ```
 
-Receive may return an empty batch. A failed operation or an expired lease can cause redelivery. Use a transactional inbox or a stable business idempotency key for side effects. `RenewAsync` extends a valid lease, and `AbandonAsync` makes a delivery eligible for retry. Use `DeliveryTarget.Subscription(topic, subscription)` for topic subscriptions.
+The example shows one job moving through the broker. In production, persist and reuse the same deduplication key and content for retries of one logical publish. A replay returns the original receipt with `Existing`. Complete after your side effect succeeds, and make processing idempotent so a redelivery is safe.
 
-Register `services.AddSpool(options => …).UseApiKey(apiKey).AddConsumer<TMessage, THandler>(target)` to run a consumer as a hosted service. Implement `IMessageHandler<TMessage>` for your processing logic. The service completes deliveries after successful handling, renews active leases, and drains in-flight work during shutdown within its configured budget.
+## Integrate with your application
 
-## Errors and retries
-
-| Error | Meaning and response |
+| Need | API |
 | --- | --- |
-| `SpoolAuthenticationException` (401) | Check the credential, expiration, and key revocation. |
-| `SpoolForbiddenException` (403) | Check the namespace, application identity, and target permissions. |
-| `SpoolDeduplicationConflictException` (409) | The same key was used with different content. Compare with the original publish. |
-| `SpoolLeaseLostException` (409) or `SpoolLeaseExpiredException` | The delivery can be assigned again. Make processing safe to repeat. |
-| `SpoolRateLimitedException` (429) | Honor `RetryAfter` when the broker supplies it. |
-| `SpoolTransportException`, `SpoolProtocolException`, `SpoolOperationCanceledException` | Inspect `Outcome`. `Unknown` can follow a successful commit if the response was lost. Retry a deduplicated publish with the same key and identical content. |
+| Publish bytes or typed JSON | `MessagePublisher.PublishAsync` or `PublishJsonAsync` |
+| Consume from a topic subscription | `DeliveryTarget.Subscription(topic, subscription)` |
+| Settle multiple deliveries | `CompleteBatchAsync` with an individual result for each lease |
+| Run a background worker | `AddSpool(...).UseApiKey(...).AddConsumer<TMessage, THandler>(target)` |
+| Use OAuth2 | `OAuth2CredentialProvider` for standard client credentials, or your own `ICredentialProvider` |
+| Provision resources and rotate keys | `SpoolAdministrationClient` with a separate bootstrap credential |
 
-The SDK budgets the requested receive wait plus 15 seconds for the exchange. Allow enough time for a 30-second long poll in each proxy, for example 60 seconds.
+The SDK exposes typed broker exceptions and a failure outcome. When a submitted write's result is `Unknown`, it may have committed. For a deduplicated publish, retry with the original key and contents. For settlement, allow lease recovery and handle possible redelivery.
 
-[Repository and broker documentation](https://github.com/stecklum/spool)
+[Full SDK guide](https://github.com/stecklum/spool/blob/HEAD/docs/dotnet-sdk.md) · [HTTP API](https://github.com/stecklum/spool/blob/HEAD/docs/http-api.md) · [Broker image](https://hub.docker.com/r/stecklum/spool)
