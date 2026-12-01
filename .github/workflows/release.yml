@@ -399,7 +399,7 @@ jobs:
     name: Verify the public release
     needs: publish
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       VERSION: ${{ needs.publish.outputs.version }}
       IMAGE_DIGEST: ${{ needs.publish.outputs.image_digest }}
@@ -411,34 +411,50 @@ jobs:
         with:
           global-json-file: global.json
       - name: Pull both platforms without registry credentials
+        shell: bash
         run: |
           export DOCKER_CONFIG
           DOCKER_CONFIG=$(mktemp -d)
           trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
-          image="docker.io/$DOCKERHUB_REPOSITORY@$IMAGE_DIGEST"
+          token=$(curl --fail --silent --show-error --max-time 30 --get https://auth.docker.io/token \
+            --data-urlencode 'service=registry.docker.io' \
+            --data-urlencode "scope=repository:$DOCKERHUB_REPOSITORY:pull" | jq -er '.token')
+          index="$DOCKER_CONFIG/index.json"
           curl --retry 10 --retry-all-errors --retry-delay 3 --retry-max-time 60 --max-time 10 \
-            --fail --silent --show-error "https://hub.docker.com/v2/repositories/$DOCKERHUB_REPOSITORY/tags/$VERSION" |
-            jq -e --arg digest "$IMAGE_DIGEST" '.digest == $digest and
-              any(.images[]; .os == "linux" and .architecture == "amd64") and
-              any(.images[]; .os == "linux" and .architecture == "arm64")' >/dev/null
-          docker pull --platform linux/arm64 "$image"
-          test "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" = linux/arm64
-          docker pull --platform linux/amd64 "$image"
-          test "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
+            --fail --silent --show-error --output "$index" \
+            --header "Authorization: Bearer $token" \
+            --header 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+            "https://registry-1.docker.io/v2/$DOCKERHUB_REPOSITORY/manifests/$VERSION"
+          actual_digest="sha256:$(sha256sum "$index" | cut -d ' ' -f 1)"
+          if [[ "$actual_digest" != "$IMAGE_DIGEST" ]]; then
+            printf 'Public image index digest is %s, expected %s\n' "$actual_digest" "$IMAGE_DIGEST" >&2
+            exit 1
+          fi
+          for arch in arm64 amd64; do
+            digest=$(jq -er --arg arch "$arch" '
+              [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest]
+              | select(length == 1) | .[0] | select(test("^sha256:[0-9a-f]{64}$"))
+            ' "$index")
+            # Each platform needs its own reference in the local Docker image store.
+            image="docker.io/$DOCKERHUB_REPOSITORY@$digest"
+            docker pull --platform "linux/$arch" "$image"
+            test "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" = "linux/$arch"
+          done
       - name: Restore and test the SDK from NuGet.org
         run: |
-          curl --retry 20 --retry-all-errors --retry-delay 4 --retry-max-time 120 --max-time 10 \
+          # A successful push can precede public package availability by several minutes.
+          curl --retry 90 --retry-all-errors --retry-delay 10 --retry-max-time 900 --max-time 10 \
             --fail --silent --show-error --output /dev/null \
             "https://api.nuget.org/v3-flatcontainer/spool.client/$VERSION/spool.client.$VERSION.nupkg"
           export NUGET_PACKAGES="$RUNNER_TEMP/spool-packages"
           project=sdk/dotnet/Spool.Client.Tests
-          dotnet restore "$project" --source https://api.nuget.org/v3/index.json \
+          dotnet restore "$project" --source https://api.nuget.org/v3/index.json --no-http-cache \
             -p:SpoolPackageVersion="$VERSION"
           dotnet test "$project" --configuration Release --no-restore \
             -p:SpoolPackageVersion="$VERSION" --filter Category!=Integration
 
   announce:
-    name: Create the GitHub release
+    name: Publish the GitHub release
     needs: [publish, verify-public]
     runs-on: ubuntu-24.04
     permissions:
@@ -451,8 +467,10 @@ jobs:
       PACKAGE_SHA256: ${{ needs.publish.outputs.package_sha256 }}
     steps:
       - name: Publish release notes
+        shell: bash
         run: |
           notes=$(mktemp)
+          trap 'rm -f -- "$notes"' EXIT
           cat >"$notes" <<MARKDOWN
           SPOOL $VERSION is available for Linux amd64 and arm64. The broker supports HTTP API v1 and SQLite schema 13.
 
@@ -465,11 +483,28 @@ jobs:
           MARKDOWN
           printf '%s\n' '```sh' "docker pull $DOCKERHUB_REPOSITORY@$IMAGE_DIGEST" \
             "dotnet add package Spool.Client --version $VERSION" '```' >> "$notes"
-          if existing=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json body --jq .body); then
-            test "$existing" = "$(cat "$notes")"
-          else
+          prerelease=false
+          if [[ "$VERSION" == *-* ]]; then prerelease=true; fi
+          if existing=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --json body,isDraft,isPrerelease); then
+            body=$(jq -r '.body // ""' <<< "$existing")
             flags=()
-            if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
+            if [[ "$body" != *"$(cat "$notes")" ]]; then
+              if [[ -n "$body" ]]; then
+                generated=$(cat "$notes")
+                printf '%s\n\n%s\n' "$body" "$generated" > "$notes"
+              fi
+              flags+=(--notes-file "$notes")
+            fi
+            if [[ $(jq -r '.isPrerelease' <<< "$existing") != "$prerelease" ]]; then
+              flags+=("--prerelease=$prerelease")
+              if $prerelease; then flags+=(--latest=false); fi
+            fi
+            if [[ $(jq -r '.isDraft' <<< "$existing") == true ]]; then flags+=(--draft=false); fi
+            if [[ ${#flags[@]} -gt 0 ]]; then
+              gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag "${flags[@]}"
+            fi
+          else
             gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-              --title "SPOOL $VERSION" --notes-file "$notes" "${flags[@]}"
+              --title "SPOOL $VERSION" --notes-file "$notes" "--prerelease=$prerelease"
           fi
