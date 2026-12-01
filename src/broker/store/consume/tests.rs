@@ -183,7 +183,7 @@ fn store_migrates_from_v3_preserving_available_deliveries() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
     let deduplicated_id: i64 = store
         .connection
         .query_row(
@@ -649,7 +649,7 @@ fn store_migrates_from_v4_preserving_delivery_states() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
     for name in [
         "deliveries_expired_queue",
         "deliveries_expired_subscription",

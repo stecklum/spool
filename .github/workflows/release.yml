@@ -194,7 +194,7 @@ jobs:
             sha256sum spool-image.tar.gz "$package" > SHA256SUMS
             {
               printf 'commit=%s\nbroker_version=%s\nsdk_version=%s\n' "$(git rev-parse HEAD)" "$SPOOL_VERSION" "$SPOOL_VERSION"
-              printf 'platform=%s\nschema=12\n' "$TARGET_PLATFORM"
+              printf 'platform=%s\nschema=13\n' "$TARGET_PLATFORM"
               printf 'http_api=/v1\nimage=%s\nimage_id=%s\nnuget=%s\n' "$SPOOL_IMAGE" "$image_id" "$package"
               printf 'rust=%s\ndotnet_sdk=%s\n' "$rust" "$dotnet"
               printf 'workflow_run=%s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
@@ -454,7 +454,7 @@ jobs:
         run: |
           notes=$(mktemp)
           cat >"$notes" <<MARKDOWN
-          SPOOL $VERSION is available for Linux amd64 and arm64. The broker supports HTTP API v1 and SQLite schema 12.
+          SPOOL $VERSION is available for Linux amd64 and arm64. The broker supports HTTP API v1 and SQLite schema 13.
 
           - Source commit: $COMMIT
           - Docker Hub image: $DOCKERHUB_REPOSITORY:$VERSION

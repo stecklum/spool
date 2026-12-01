@@ -22,7 +22,7 @@ Use the bootstrap credential with `GET /v1/operations/statistics`. The response 
 
 | Target field | What it measures |
 | --- | --- |
-| `available`, `leased`, `completed`, `deadLettered` | Physical delivery states in SQLite. |
+| `available`, `leased`, `completed`, `deadLettered` | Counts by persisted delivery state. Dead letters removed during redrive are excluded. |
 | `ready` | Available now, before TTL expiry and below the attempt limit. |
 | `delayed` | Available after a future retry time, still within TTL and under the attempt limit. |
 | `expiredLeases` | Persisted leased deliveries whose lease expiry passed. |

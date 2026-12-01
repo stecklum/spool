@@ -205,7 +205,11 @@ dialog.drawer { position: fixed; inset: 0 0 0 auto; margin: 0; border: 0; border
 .filter-summary li { background: #eaf1f1; border-radius: 4px; padding: .25rem .45rem; color: var(--muted); font-size: .75rem; overflow-wrap: anywhere; }
 .filter-summary strong { color: #264852; }
 .subject-link { max-width: min(38vw, 360px); white-space: normal; overflow-wrap: anywhere; }
-.form-actions { display: flex; justify-content: flex-end; gap: .5rem; }
+.form-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: .5rem; }
+.selection-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .55rem;
+  padding: .6rem 1rem; background: #e8f4ef; font-size: .85rem; }
+.selection-cell { width: 1%; padding-inline-end: 0; }
+.selection-cell input { width: 1.05rem; height: 1.05rem; accent-color: var(--accent); vertical-align: middle; cursor: pointer; }
 .payload-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .65rem; }
 td small { display: block; color: var(--muted); margin-top: .2rem; }
 @media (max-width: 1050px) {

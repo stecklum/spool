@@ -285,6 +285,10 @@ export function DeadLetters({ auth, params }: { auth: Auth; params: URLSearchPar
 const emptyFilters = { subject: '', id: '', state: '', from: '', to: '' }
 const deliveryStates = ['ready', 'delayed', 'available', 'leased', 'expired_lease', 'completed', 'dead_lettered', 'ttl_due']
 const dateResult = (value: string) => value ? new Date(value).getTime() : undefined
+const redriveLimit = 100
+type RedriveResult = {
+  sourceDeliveryId: string; status: 'created' | 'existing' | 'missing' | 'not_dead_lettered'; removed: boolean
+}
 
 function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dead?: boolean }) {
   const [filters, setFilters] = useState(emptyFilters)
@@ -293,14 +297,56 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
   const [cursors, setCursors] = useState<string[]>([])
   const [selected, setSelected] = useState<Item>()
   const [follow, setFollow] = useState(true)
-  const [replay, setReplay] = useState<string>()
+  const [marked, setMarked] = useState<Set<string>>(new Set())
+  const [replay, setReplay] = useState<string[]>()
   const [notice, setNotice] = useState('')
+  const [redriveIssues, setRedriveIssues] = useState('')
+  const [selectionError, setSelectionError] = useState('')
   const [filterError, setFilterError] = useState('')
   const topic = scope.kind === 'topic'
   const firstPage = !cursors.length
-  const following = follow && firstPage && !selected && !replay
+  const following = follow && firstPage && !selected && !replay && !marked.size
   const list = useLoad<Page<Item>>(path('/messages', { ...scope, before: cursors.at(-1), subject: applied.subject,
     id: applied.id, state: dead ? 'dead_lettered' : applied.state, fromMs: dateResult(applied.from), toMs: dateResult(applied.to) }))
+  const items = list.data?.items ?? []
+  const eligible = items.flatMap(item => item.state === 'dead_lettered' && item.deliveryId ? [item.deliveryId] : [])
+  const canSelect = auth.role !== 'viewer' && !topic && (dead || eligible.length > 0 || marked.size > 0)
+  const markedOnPage = eligible.filter(id => marked.has(id)).length
+  const allOnPage = eligible.length > 0 && markedOnPage === eligible.length
+
+  function toggleIds(ids: string[], checked: boolean) {
+    const next = new Set(marked)
+    for (const id of ids) {
+      if (checked) next.add(id)
+      else next.delete(id)
+    }
+    if (next.size > redriveLimit) {
+      setSelectionError('Select up to 100 dead letters per redrive.')
+      return
+    }
+    setMarked(next); setSelectionError('')
+  }
+
+  function clearSelection() {
+    setMarked(new Set()); setSelectionError('')
+  }
+
+  function redriven(results: RedriveResult[]) {
+    const created = results.filter(result => result.status === 'created').length
+    const existing = results.filter(result => result.status === 'existing').length
+    const removed = results.filter(result => result.removed).length
+    const skipped = results.filter(result => result.status === 'missing' || result.status === 'not_dead_lettered')
+    setNotice([
+      created > 0 && `${created} redriven.`,
+      existing > 0 && `${existing} already redriven.`,
+      removed > 0 && `${removed} originals removed.`,
+    ].filter(Boolean).join(' '))
+    setRedriveIssues(skipped.length ? `Skipped ${skipped.length}: ${skipped.map(result =>
+      `#${result.sourceDeliveryId} (${result.status === 'missing' ? 'missing' : 'no longer a dead letter'})`).join(', ')}.` : '')
+    const submitted = new Set(results.map(result => result.sourceDeliveryId))
+    setMarked(previous => new Set([...previous].filter(id => !submitted.has(id))))
+    setReplay(undefined); setSelectionError(''); list.refresh()
+  }
 
   useEffect(() => {
     if (!following) return
@@ -321,6 +367,7 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
     }
     setFilterError('')
     setCursors([])
+    clearSelection()
     setApplied({ ...filters, subject: filters.subject.trim() })
   }
 
@@ -334,7 +381,8 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
   return <section className="panel data-panel messages" aria-label={topic ? 'Published messages' : 'Deliveries'} aria-busy={list.loading}>
     <div className="table-toolbar">
       <div><h2 id="broker-results" tabIndex={-1}>{topic ? 'Published messages' : 'Deliveries'}</h2>
-        <p>{follow && !firstPage ? 'Auto-refresh resumes on the first page.' : 'Newest entries first'}</p>
+        <p>{follow && marked.size ? 'Auto-refresh paused while items are selected.'
+          : follow && !firstPage ? 'Auto-refresh resumes on the first page.' : 'Newest entries first'}</p>
       </div>
       <div className="heading-actions"><label className="check"><input type="checkbox" checked={follow}
         onChange={event => setFollow(event.target.checked)} /> Live first page</label>
@@ -353,7 +401,7 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
           onClick={() => setAdvanced(!advanced)}><SlidersHorizontal size={15} aria-hidden /> Dates</button>
         <Button type="submit" variant="primary">Apply filters</Button>
         {(filtered || hasDraft) && <Button variant="ghost" onClick={() => {
-          setFilters(emptyFilters); setApplied(emptyFilters); setCursors([]); setFilterError('')
+          setFilters(emptyFilters); setApplied(emptyFilters); setCursors([]); setFilterError(''); clearSelection()
         }}>Clear filters</Button>}
       </div>
       <div id="delivery-date-fields" hidden={!advanced}>
@@ -370,10 +418,24 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
             : key === 'state' ? applied[key].replaceAll('_', ' ') : applied[key]}</strong></li>)}
       </ul>}
     </form>
-    <Notice message={filterError || list.error} /><Notice message={notice} success />
+    <Notice message={filterError || list.error} /><Notice message={notice} success /><Notice message={redriveIssues} />
+    {canSelect && marked.size > 0 && <div className="selection-bar" role="group" aria-label="Dead-letter selection">
+      <strong role="status">{marked.size} selected</strong>
+      <div className="row-actions">
+        <Button onClick={clearSelection} variant="ghost">Clear selection</Button>
+        <Button onClick={() => setReplay([...marked])} variant="primary"><RotateCcw size={15} aria-hidden /> Redrive selected</Button>
+      </div>
+    </div>}
+    <Notice message={selectionError} />
     {list.data?.items.length ? <div className="table-wrap"><table>
-      <thead><tr><th>ID</th><th>Subject</th>{dead && <th>Target</th>}<th>State</th><th>{topic ? 'Deliveries' : 'Attempt'}</th><th>Accepted</th>{dead && <th>Reason</th>}<th>Actions</th></tr></thead>
-      <tbody>{list.data.items.map(item => <tr key={item.deliveryId ?? item.messageId}>
+      <thead><tr>{canSelect && <th className="selection-cell"><input type="checkbox" checked={allOnPage} disabled={!eligible.length}
+        aria-label="Select dead letters on this page" ref={input => { if (input) input.indeterminate = markedOnPage > 0 && !allOnPage }}
+        onChange={event => toggleIds(eligible, event.target.checked)} /></th>}
+        <th>ID</th><th>Subject</th>{dead && <th>Target</th>}<th>State</th><th>{topic ? 'Deliveries' : 'Attempt'}</th><th>Accepted</th>{dead && <th>Reason</th>}<th>Actions</th></tr></thead>
+      <tbody>{items.map(item => <tr key={item.deliveryId ?? item.messageId}>
+        {canSelect && <td className="selection-cell">{item.deliveryId && item.state === 'dead_lettered' && <input type="checkbox"
+          checked={marked.has(item.deliveryId)} aria-label={`Select delivery ${item.deliveryId}`}
+          onChange={event => toggleIds([item.deliveryId!], event.target.checked)} />}</td>}
         <td className="mono">#{item.deliveryId ?? item.messageId}</td>
         <td><button className="table-link subject-link" onClick={() => setSelected(item)}>{item.subject}</button></td>
         {dead && <td className="mono">{item.namespace} / {item.target}{item.subscription && `/${item.subscription}`}</td>}
@@ -382,15 +444,14 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
         <td><div className="row-actions">
           <Button variant="ghost" onClick={() => setSelected(item)}>View</Button>
           {item.deliveryId && item.state === 'dead_lettered' && auth.role !== 'viewer' &&
-            <Button variant="ghost" onClick={() => setReplay(item.deliveryId)}><RotateCcw size={14} aria-hidden /> Redrive</Button>}
+            <Button variant="ghost" onClick={() => setReplay([item.deliveryId!])}><RotateCcw size={14} aria-hidden /> Redrive</Button>}
         </div></td>
       </tr>)}</tbody></table></div> : list.loading ? <Empty text="Loading messages…" />
       : !list.error && <Empty text={filtered ? 'No entries match the applied filters.' : dead ? 'No dead letters in this scope.' : 'No entries in this resource yet.'} />}
     {(list.data || cursors.length > 0) && <Pager cursors={cursors} next={list.data?.nextBefore} update={setCursors}
       loading={list.loading || list.refreshing} count={list.data?.items.length} />}
     {selected && <MessageDialog key={selected.messageId} item={selected} auth={auth} close={() => setSelected(undefined)} />}
-    {replay && <Redrive id={replay} auth={auth} close={() => setReplay(undefined)}
-      saved={message => { setNotice(message); setReplay(undefined); list.refresh() }} />}
+    {replay && auth.role !== 'viewer' && <Redrive ids={replay} auth={auth} close={() => setReplay(undefined)} saved={redriven} />}
   </section>
 }
 
@@ -470,7 +531,8 @@ function MessageDialog({ item, auth, close }: { item: Item; auth: Auth; close: (
         {deliveries && <div className="table-wrap"><table><thead><tr><th>ID</th><th>Target</th><th>State</th><th>Attempt</th><th>Lease / completion</th></tr></thead>
           <tbody>{deliveries.deliveries.map(delivery => <tr key={delivery.id}>
             <td className="mono">#{delivery.id}</td><td>{delivery.target}{delivery.subscription ? '/' + delivery.subscription : ''}</td>
-            <td><Status value={delivery.state} />{delivery.reason && <small>{delivery.reason.replaceAll('_', ' ')}</small>}</td><td>{delivery.attempt}</td>
+            <td><Status value={delivery.removedAtMs ? 'removed_after_redrive' : delivery.state} />
+              {delivery.reason && <small>{delivery.reason.replaceAll('_', ' ')}</small>}</td><td>{delivery.attempt}</td>
             <td>{timestamp(delivery.leaseExpiresAtMs ?? delivery.completedAtMs ?? delivery.deadLetteredAtMs)}
               {delivery.leaseOwner && <small>{delivery.leaseOwner}</small>}</td>
           </tr>)}</tbody></table></div>}
@@ -480,19 +542,25 @@ function MessageDialog({ item, auth, close }: { item: Item; auth: Auth; close: (
     </>}
   </Modal>
 }
-function Redrive({ id, auth, close, saved }: { id: string; auth: Auth; close: () => void; saved: (message: string) => void }) {
+function Redrive({ ids, auth, close, saved }: { ids: string[]; auth: Auth; close: () => void; saved: (results: RedriveResult[]) => void }) {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  return <Modal title={`Redrive delivery #${id}`} close={close}>
-    <p>A fresh delivery goes to the same target. The original dead letter remains in history.</p>
+  async function submit(removeSource: boolean) {
+    setBusy(true); setError('')
+    try {
+      const { results } = await request<{ results: RedriveResult[] }>('/dead-letters/redrive', 'POST',
+        { deliveryIds: ids, removeSource }, auth.csrf)
+      saved(results)
+    } catch (error) { setError((error as Error).message) } finally { setBusy(false) }
+  }
+  return <Modal title={ids.length === 1 ? `Redrive delivery #${ids[0]}` : `Redrive ${ids.length} dead letters?`}
+    close={() => { if (!busy) close() }}>
+    <p>Each selected dead letter is sent to its original queue or subscription. Choose whether to keep the originals in the delivery lists.</p>
+    <p>Replaying an already redriven item uses its existing delivery.</p>
     <Notice message={error} />
-    <div className="form-actions"><Button onClick={close}>Cancel</Button>
-      <Button variant="primary" disabled={busy} onClick={async () => {
-        setBusy(true); setError('')
-        try {
-          const result = await request<{ deliveryId: string; existing: boolean }>(`/deliveries/${id}/redrive`, 'POST', undefined, auth.csrf)
-          saved(result.existing ? `Redrive already exists as #${result.deliveryId}.` : `Created delivery #${result.deliveryId}.`)
-        } catch (error) { setError((error as Error).message) } finally { setBusy(false) }
-      }}>Redrive</Button></div>
+    <div className="form-actions"><Button onClick={close} disabled={busy}>Cancel</Button>
+      <Button disabled={busy} onClick={() => void submit(false)}>Redrive and keep</Button>
+      <Button variant="danger" disabled={busy} onClick={() => void submit(true)}>Redrive and remove</Button>
+    </div>
   </Modal>
 }

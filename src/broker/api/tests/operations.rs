@@ -111,7 +111,7 @@ async fn broker_backup_can_be_restored_consistently() {
     let restored_path = restore_dir.join("spool.db");
     fs::copy(backup, &restored_path).unwrap();
     let db = Connection::open(&restored_path).unwrap();
-    assert_database_integrity(&db, 12);
+    assert_database_integrity(&db, 13);
     assert_eq!(
         db.query_row(
             "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name IN (

@@ -1,7 +1,6 @@
 use std::time::SystemTime;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use serde_json::{Value, json};
 
 use crate::broker::{
     delivery::DeliveryTarget,
@@ -201,39 +200,82 @@ impl SqliteMessageStore {
 
     pub(in crate::broker) fn redrive(
         &mut self,
-        source: i64,
-        audit: &Audit,
-    ) -> Result<(Value, bool), StoreError> {
+        sources: &[i64],
+        remove_source: bool,
+        actor: &str,
+    ) -> Result<(Vec<RedriveOutcome>, bool), StoreError> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(StoreError::Admin)?;
-        if let Some((message, delivery)) = tx
-            .query_row(
-                "SELECT message_id, delivery_id FROM admin_redrives WHERE source_delivery=?1",
-                [source],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional()
-            .map_err(StoreError::Admin)?
-        {
-            return Ok((redrive_receipt(source, message, delivery, true), false));
+        let mut outcomes = Vec::with_capacity(sources.len());
+        let mut created = Vec::new();
+        for &source in sources {
+            let (outcome, receipt) = redrive_on(&tx, source, remove_source, actor)?;
+            outcomes.push(outcome);
+            created.extend(receipt);
         }
-        let (ns, original_id, kind, name, subscription, state) = tx.query_row(
+        tx.commit().map_err(StoreError::Admin)?;
+        let notify = !created.is_empty();
+        for receipt in created {
+            self.record_publish(&PublishOutcome::Created(receipt));
+        }
+        Ok((outcomes, notify))
+    }
+}
+
+pub(in crate::broker) struct Redriven {
+    pub source: i64,
+    pub message: i64,
+    pub delivery: i64,
+    pub existing: bool,
+    pub removed: bool,
+}
+
+pub(in crate::broker) enum RedriveOutcome {
+    Redriven(Redriven),
+    Missing(i64),
+    NotDeadLettered(i64),
+}
+
+fn redrive_on(
+    tx: &Transaction<'_>,
+    source: i64,
+    remove_source: bool,
+    actor: &str,
+) -> Result<(RedriveOutcome, Option<PublishReceipt>), StoreError> {
+    let existing = tx
+        .query_row(
+            "SELECT message_id, delivery_id, removed_at_ms FROM admin_redrives WHERE source_delivery=?1",
+            [source],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<i64>>(2)?)),
+        )
+        .optional()
+        .map_err(StoreError::Admin)?;
+
+    let (message, delivery, removed, receipt) = if let Some((message, delivery, removed_at)) =
+        existing
+    {
+        (message, delivery, removed_at.is_some(), None)
+    } else {
+        let original = tx.query_row(
             "SELECT namespace,message_id,target_kind,target_name,subscription_name,state FROM deliveries WHERE id=?1",
             [source], |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,String>(2)?,
                 row.get::<_,String>(3)?,row.get::<_,Option<String>>(4)?,row.get::<_,String>(5)?)),
-        ).optional().map_err(StoreError::Admin)?.ok_or(StoreError::TargetNotFound)?;
+        ).optional().map_err(StoreError::Admin)?;
+        let Some((ns, original_id, kind, name, subscription, state)) = original else {
+            return Ok((RedriveOutcome::Missing(source), None));
+        };
         if state != "dead_lettered" {
-            return Err(StoreError::AdminConflict);
+            return Ok((RedriveOutcome::NotDeadLettered(source), None));
         }
         let namespace: EntityName = ns.parse().map_err(StoreError::Message)?;
         let stored = get_message_on(
-            &tx,
+            tx,
             &namespace,
             message_id_from_sql(original_id).map_err(StoreError::Message)?,
         )?
-        .ok_or(StoreError::TargetNotFound)?;
+        .ok_or(StoreError::Admin(rusqlite::Error::QueryReturnedNoRows))?;
         let original = stored.message();
         let target_name: EntityName = name.parse().map_err(StoreError::Message)?;
         let delivery_target = match (kind.as_str(), subscription) {
@@ -268,31 +310,52 @@ impl SqliteMessageStore {
         if let Some(ttl) = original.ttl() {
             message = message.with_ttl(ttl);
         }
-        let inserted = insert_message_on(&tx, &namespace, &message)?;
-        insert_deliveries(&tx, &namespace, &inserted, &[delivery_target])?;
+        let inserted = insert_message_on(tx, &namespace, &message)?;
+        insert_deliveries(tx, &namespace, &inserted, &[delivery_target])?;
         let (message_id, delivery_id) = (message_id_to_sql(inserted.id)?, tx.last_insert_rowid());
         tx.execute(
             "INSERT INTO admin_redrives(source_delivery,message_id,delivery_id) VALUES (?1,?2,?3)",
             params![source, message_id, delivery_id],
         )
         .map_err(StoreError::Admin)?;
-        audit.write(&tx)?;
-        tx.commit().map_err(StoreError::Admin)?;
-        self.record_publish(&PublishOutcome::Created(PublishReceipt::new(
-            inserted.id,
-            inserted.accepted_at,
-            1,
-        )));
-        Ok((
-            redrive_receipt(source, message_id, delivery_id, false),
-            true,
-        ))
-    }
-}
+        (
+            message_id,
+            delivery_id,
+            false,
+            Some(PublishReceipt::new(inserted.id, inserted.accepted_at, 1)),
+        )
+    };
 
-fn redrive_receipt(source: i64, message: i64, delivery: i64, existing: bool) -> Value {
-    json!({"sourceDeliveryId":source.to_string(),"messageId":message.to_string(),
-        "deliveryId":delivery.to_string(),"existing":existing})
+    let removing = remove_source && !removed;
+    if removing {
+        tx.execute(
+            "UPDATE admin_redrives SET removed_at_ms=?2 WHERE source_delivery=?1",
+            params![source, system_time_to_unix_ms(SystemTime::now())?],
+        )
+        .map_err(StoreError::Admin)?;
+    }
+    if removing || receipt.is_some() {
+        Audit {
+            actor: actor.to_owned(),
+            action: if removing {
+                "delivery.redrive_remove"
+            } else {
+                "delivery.redrive"
+            },
+            target: source.to_string(),
+        }
+        .write(tx)?;
+    }
+    Ok((
+        RedriveOutcome::Redriven(Redriven {
+            source,
+            message,
+            delivery,
+            existing: receipt.is_none(),
+            removed: removed || removing,
+        }),
+        receipt,
+    ))
 }
 
 fn exists(tx: &Connection, sql: &str, bind: impl rusqlite::Params) -> Result<bool, StoreError> {

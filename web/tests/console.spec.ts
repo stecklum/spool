@@ -149,6 +149,35 @@ test('administer resources, inspect live deliveries and apply configuration', as
     await page.getByLabel('After message ID').fill('1')
     await expect(page.getByText('Inputs changed. Run a new preview to use these settings.')).toBeVisible()
 
+    const expires: number[] = []
+    for (const suffix of ['first', 'second']) {
+      const dying = await request.post(broker + '/v1/namespaces/demo/publish', {
+        headers: authorization, data: { target: { kind: 'queue', name: 'jobs' }, subject: `jobs.${suffix}`,
+          contentType: 'application/json', payloadBase64: Buffer.from(payload).toString('base64'), ttlMs: 1000 },
+      })
+      expect(dying.status()).toBe(201)
+      expires.push((await dying.json()).acceptedAtUnixMs + 1000)
+    }
+    await expect.poll(() => Date.now()).toBeGreaterThanOrEqual(Math.max(...expires))
+    const recoveryRead = await request.post(broker + '/v1/namespaces/demo/receive', {
+      headers: authorization, data: { target: { kind: 'queue', name: 'jobs' }, limit: 2, waitMs: 0 },
+    })
+    expect(await recoveryRead.json()).toEqual({ deliveries: [] })
+    await page.getByRole('link', { name: 'Dead letters', exact: true }).click()
+    const selectPage = page.getByRole('checkbox', { name: 'Select dead letters on this page' })
+    await selectPage.check()
+    await expect(page.getByText('2 selected', { exact: true })).toBeVisible()
+    await page.getByRole('button', { name: 'Redrive selected' }).click()
+    await page.getByRole('button', { name: 'Redrive and keep' }).click()
+    await expect(page.getByText('2 redriven.', { exact: true })).toBeVisible()
+    await expect(page.getByRole('link', { name: 'Dead letters', exact: true })).toHaveAttribute('aria-current', 'page')
+    await expect(page.getByRole('checkbox', { name: /^Select delivery / })).toHaveCount(2)
+    await selectPage.check()
+    await page.getByRole('button', { name: 'Redrive selected' }).click()
+    await page.getByRole('button', { name: 'Redrive and remove' }).click()
+    await expect(page.getByText('2 already redriven. 2 originals removed.', { exact: true })).toBeVisible()
+    await expect(page.getByText('No dead letters in this scope.')).toBeVisible()
+
     await page.setViewportSize({ width: 390, height: 844 })
     await expect(page.getByRole('navigation', { name: 'Console navigation' })).toBeHidden()
     const menu = page.getByRole('button', { name: 'Open navigation' })

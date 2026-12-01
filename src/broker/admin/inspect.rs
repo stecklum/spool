@@ -240,6 +240,12 @@ pub(super) fn messages(db: &mut Connection, query: MessageQuery) -> rusqlite::Re
     let cursor = push(&mut values, query.before.unwrap_or(i64::MAX));
     let mut sql =
         format!("SELECT {select}, {display} FROM {source} WHERE ?1>=0 AND {row_id}<?{cursor}");
+    const VISIBLE_DELIVERY: &str = "d.state<>'dead_lettered' OR NOT EXISTS (
+        SELECT 1 FROM admin_redrives r WHERE r.source_delivery=d.id AND r.removed_at_ms IS NOT NULL
+    )";
+    if !topics {
+        sql.push_str(&format!(" AND ({VISIBLE_DELIVERY})"));
+    }
     sql.push_str(&query.scope.conditions(table, &mut values));
     if let Some(id) = query.id {
         sql.push_str(&format!(" AND {row_id}=?{}", push(&mut values, id)));
@@ -263,7 +269,7 @@ pub(super) fn messages(db: &mut Connection, query: MessageQuery) -> rusqlite::Re
         };
         let idx = push(&mut values, state);
         if topics {
-            sql.push_str(&format!(" AND EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id=m.id AND ({predicate})=?{idx})"));
+            sql.push_str(&format!(" AND EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id=m.id AND ({predicate})=?{idx} AND ({VISIBLE_DELIVERY}))"));
         } else {
             sql.push_str(&format!(" AND ({predicate})=?{idx}"));
         }
@@ -340,10 +346,11 @@ pub(super) fn message(
     };
     {
         let mut statement = tx.prepare(
-            "SELECT id,target_kind,target_name,subscription_name,state,attempt_count,
-            available_at_unix_ms,lease_expires_at_unix_ms,completed_at_unix_ms,dead_letter_reason,
-            dead_lettered_at_unix_ms,lease_owner_application
-            FROM deliveries WHERE message_id=?1 AND id<?2 ORDER BY id DESC LIMIT 101",
+            "SELECT d.id,d.target_kind,d.target_name,d.subscription_name,d.state,d.attempt_count,
+            d.available_at_unix_ms,d.lease_expires_at_unix_ms,d.completed_at_unix_ms,d.dead_letter_reason,
+            d.dead_lettered_at_unix_ms,d.lease_owner_application,r.removed_at_ms
+            FROM deliveries d LEFT JOIN admin_redrives r ON r.source_delivery=d.id
+            WHERE d.message_id=?1 AND d.id<?2 ORDER BY d.id DESC LIMIT 101",
         )?;
         let mut items = statement.query_map(params![id,before], |row| {
             Ok(json!({"id":row.get::<_,i64>(0)?.to_string(),"kind":row.get::<_,String>(1)?,
@@ -351,7 +358,8 @@ pub(super) fn message(
                 "state":row.get::<_,String>(4)?,"attempt":row.get::<_,i64>(5)?,
                 "availableAtMs":row.get::<_,i64>(6)?,"leaseExpiresAtMs":row.get::<_,Option<i64>>(7)?,
                 "completedAtMs":row.get::<_,Option<i64>>(8)?,"reason":row.get::<_,Option<String>>(9)?,
-                "deadLetteredAtMs":row.get::<_,Option<i64>>(10)?,"leaseOwner":row.get::<_,Option<String>>(11)?}))
+                "deadLetteredAtMs":row.get::<_,Option<i64>>(10)?,"leaseOwner":row.get::<_,Option<String>>(11)?,
+                "removedAtMs":row.get::<_,Option<i64>>(12)?}))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         let next = if items.len() == 101 {
             items.pop();
@@ -371,7 +379,9 @@ pub(super) fn counts(db: &Connection, scope: &Scope) -> rusqlite::Result<Value> 
     let conditions = scope.conditions("d", &mut values);
     db.query_row(&format!("SELECT count(*) FILTER (WHERE d.state='available'),
       count(*) FILTER (WHERE d.state='leased'),count(*) FILTER (WHERE d.state='completed'),
-      count(*) FILTER (WHERE d.state='dead_lettered'),
+      count(*) FILTER (WHERE d.state='dead_lettered' AND NOT EXISTS (
+        SELECT 1 FROM admin_redrives r WHERE r.source_delivery=d.id AND r.removed_at_ms IS NOT NULL
+      )),
       min(m.accepted_at_unix_ms) FILTER (WHERE d.state IN ('available','leased')),
       count(*) FILTER (WHERE ({EFFECTIVE})='ready'),count(*) FILTER (WHERE ({EFFECTIVE})='delayed'),
       count(*) FILTER (WHERE ({EFFECTIVE})='expired_lease'),count(*) FILTER (WHERE ({EFFECTIVE})='ttl_due')

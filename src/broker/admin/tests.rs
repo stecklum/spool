@@ -194,13 +194,13 @@ async fn administration_roles_inspection_redrive_and_revisions() {
             response.text().await.unwrap()
         );
     }
+    let publish_body = json!({"subject":"jobs.requested","target":{"kind":"topic","name":"events"},
+        "contentType":"text/plain","payloadBase64":"ZGVtbw==","deduplicationKey":"original"});
+    let publish_url = public.endpoint.join("/v1/namespaces/demo/publish").unwrap();
     let published = client
-        .post(public.endpoint.join("/v1/namespaces/demo/publish").unwrap())
+        .post(publish_url.clone())
         .bearer_auth(TOKEN)
-        .json(
-            &json!({"subject":"jobs.requested","target":{"kind":"topic","name":"events"},
-            "contentType":"text/plain","payloadBase64":"ZGVtbw==","deduplicationKey":"original"}),
-        )
+        .json(&publish_body)
         .send()
         .await
         .unwrap();
@@ -376,6 +376,146 @@ async fn administration_roles_inspection_redrive_and_revisions() {
             ("one".into(), "available".into(), 0)
         ]
     );
+
+    let other: i64 = db
+        .query_row(
+            "SELECT id FROM deliveries WHERE subscription_name='two'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "UPDATE deliveries SET state='dead_lettered', dead_letter_reason='max_attempts',
+         dead_lettered_at_unix_ms=1000, attempt_count=5 WHERE id=?1",
+        [other],
+    )
+    .unwrap();
+    let bulk = "/admin/api/v1/dead-letters/redrive";
+    let selection = json!({"deliveryIds":[other.to_string(),delivery],"removeSource":true});
+    let run_bulk = |body: Value| {
+        call(
+            &client,
+            &recovery,
+            Method::POST,
+            bulk,
+            Some(&admin),
+            Some(csrf),
+            Some(body),
+        )
+    };
+    assert_eq!(
+        run_bulk(json!({"deliveryIds":[delivery,delivery],"removeSource":true}))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    db.execute_batch(&format!(
+        "CREATE TRIGGER reject_removal BEFORE UPDATE OF removed_at_ms ON admin_redrives
+         WHEN NEW.source_delivery={} BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        delivery.parse::<i64>().unwrap()
+    ))
+    .unwrap();
+    assert_eq!(
+        run_bulk(selection.clone()).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let markers = || {
+        db.query_row(
+            "SELECT count(*), count(removed_at_ms) FROM admin_redrives",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(markers(), (1, 0));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM deliveries", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    db.execute_batch("DROP TRIGGER reject_removal").unwrap();
+    let mixed = json!({"deliveryIds":[other.to_string(),delivery,first["deliveryId"],"999999"],"removeSource":true});
+    let outcomes = json_body(run_bulk(mixed).await, StatusCode::OK).await;
+    let results = outcomes["results"].as_array().unwrap();
+    assert_eq!(
+        results
+            .iter()
+            .map(|result| result["status"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["created", "existing", "not_dead_lettered", "missing"]
+    );
+    assert_eq!(results[1]["deliveryId"], first["deliveryId"]);
+    assert_eq!(results[0]["removed"], true);
+    assert_eq!(results[1]["removed"], true);
+    let retried = json_body(run_bulk(selection).await, StatusCode::OK).await;
+    assert_eq!(retried["results"][0]["status"], "existing");
+    assert_eq!(
+        retried["results"][0]["deliveryId"],
+        results[0]["deliveryId"]
+    );
+    assert_eq!(markers(), (2, 2));
+    for sub in ["one", "two"] {
+        let visible = json_body(call(&client, &recovery, Method::GET,
+            &format!("/admin/api/v1/messages?namespace=demo&kind=subscription&name=events&subscription={sub}"),
+            Some(&admin), None, None).await, StatusCode::OK).await;
+        assert_eq!(visible["items"].as_array().unwrap().len(), 1);
+        assert_eq!(visible["items"][0]["state"], "available");
+        let response = client
+            .post(
+                public
+                    .endpoint
+                    .join("/v1/namespaces/demo/dead-letters/query")
+                    .unwrap(),
+            )
+            .bearer_auth(TOKEN)
+            .json(&json!({"target":{"kind":"subscription","topic":"events","subscription":sub}}))
+            .send()
+            .await
+            .unwrap();
+        let dead_letters = json_body(response, StatusCode::OK).await;
+        assert_eq!(dead_letters["deadLetters"], json!([]));
+        assert_eq!(
+            db.query_row(
+                include_str!("../store/scripts/select_target_statistics.sql"),
+                rusqlite::params!["demo", "topic", "events", sub, 2000],
+                |row| row.get::<_, i64>(6)
+            )
+            .unwrap(),
+            0
+        );
+    }
+    let history = json_body(
+        call(
+            &client,
+            &recovery,
+            Method::GET,
+            &detail,
+            Some(&admin),
+            None,
+            None,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(
+        history["deliveries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|delivery| delivery["removedAtMs"].is_i64())
+    );
+    let replayed_publish = client
+        .post(publish_url)
+        .bearer_auth(TOKEN)
+        .json(&publish_body)
+        .send()
+        .await
+        .unwrap();
+    let replayed_publish = json_body(replayed_publish, StatusCode::OK).await;
+    assert_eq!(replayed_publish["messageId"], receipt["messageId"]);
+    assert_eq!(replayed_publish["deliveryCount"], 2);
 
     let config_api = "/admin/api/v1/configuration";
     let config = json_body(

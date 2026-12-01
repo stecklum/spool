@@ -57,7 +57,7 @@ fn store_initializes_wal_and_schema_version() {
         ("synchronous", 2_i64),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
-        ("user_version", 12),
+        ("user_version", 13),
     ] {
         let actual: i64 = connection.pragma_query_one(None, setting).unwrap();
         assert_eq!(actual, expected, "{setting}");
@@ -77,7 +77,7 @@ fn store_initializes_wal_and_schema_version() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
     drop(store);
 
     let connection = Connection::open(&path).unwrap();
@@ -200,7 +200,7 @@ fn store_migrates_v6_to_v7_registering_existing_namespaces() {
             connection
                 .pragma_query_one::<i64>(None, "user_version")
                 .unwrap(),
-            12
+            13
         );
         let names = connection
             .prepare("SELECT name FROM namespaces ORDER BY name")
@@ -287,7 +287,7 @@ fn store_migrates_from_v7_without_changing_broker_data() {
         connection
             .pragma_query_one::<i64>(None, "user_version")
             .unwrap(),
-        12
+        13
     );
     assert_eq!(broker_data_snapshot(connection), before);
     assert_eq!(snapshot_rows(connection, namespaces_sql), namespaces);
@@ -389,7 +389,7 @@ fn store_migrates_v1_to_v8_without_losing_messages() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
     for table in [
         "messages",
         "queues",
@@ -477,7 +477,7 @@ fn store_migrates_v2_to_v8_without_losing_existing_data() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
     for sql in [
         "SELECT COUNT(*) FROM deliveries",
         "SELECT COUNT(*) FROM publish_deduplication",
@@ -964,7 +964,7 @@ fn store_migrates_from_v8_preserving_existing_deliveries() {
             .connection
             .pragma_query_one::<i64>(None, "user_version")
             .unwrap(),
-        12
+        13
     );
     assert_eq!(broker_data_snapshot(&store.connection), before);
     assert_eq!(
@@ -1067,7 +1067,7 @@ fn migration_010_backfills_delivery_expiration() {
             .connection
             .pragma_query_one::<i64>(None, "user_version")
             .unwrap(),
-        12
+        13
     );
     assert_eq!(broker_data_snapshot(&store.connection), before);
     assert_eq!(
@@ -1155,7 +1155,7 @@ fn migration_011_preserves_schema_ten_data_and_reopens() {
     for _ in 0..2 {
         let store = SqliteMessageStore::open(&path).unwrap();
         let db = &store.connection;
-        assert_database_integrity(db, 12);
+        assert_database_integrity(db, 13);
         assert_retention_indexes(db);
         assert_eq!(broker_data_snapshot(db), before);
         assert_eq!(snapshot_rows(db, deliveries), deliveries_before);
@@ -1177,7 +1177,7 @@ fn migration_012_preserves_existing_broker_data_and_adds_administration() {
 
     let store = SqliteMessageStore::open(&path).unwrap();
     let db = &store.connection;
-    crate::broker::crash_support::assert_database_integrity(db, 12);
+    crate::broker::crash_support::assert_database_integrity(db, 13);
     assert_eq!(broker_data_snapshot(db), before);
     assert_eq!(snapshot_rows(db, deliveries), deliveries_before);
     for sql in [
@@ -1188,4 +1188,46 @@ fn migration_012_preserves_existing_broker_data_and_adds_administration() {
     ] {
         assert!(snapshot_rows(db, sql).is_empty());
     }
+}
+
+#[test]
+fn migration_013_keeps_previously_redriven_dead_letters_visible() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.db");
+    let db = version_ten_delivery_database(&path);
+    db.execute_batch(include_str!("migrations/011_retention_indexes.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("migrations/012_administration.sql"))
+        .unwrap();
+    db.execute("INSERT INTO admin_redrives VALUES (4,1,1)", [])
+        .unwrap();
+    db.pragma_update(None, "user_version", 12).unwrap();
+    drop(db);
+
+    let store = SqliteMessageStore::open(&path).unwrap();
+    let db = &store.connection;
+    crate::broker::crash_support::assert_database_integrity(db, 13);
+    assert_eq!(
+        db.query_row(
+            "SELECT source_delivery,message_id,delivery_id,removed_at_ms FROM admin_redrives",
+            [],
+            |row| Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?
+            )),
+        )
+        .unwrap(),
+        (4, 1, 1, None)
+    );
+    assert_eq!(
+        db.query_row(
+            include_str!("scripts/list_dead_letters.sql"),
+            rusqlite::params!["demo", "queue", "jobs", None::<String>, 16],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        4
+    );
 }

@@ -5,5 +5,9 @@ WHERE namespace = ?1
   AND target_name = ?3
   AND subscription_name IS ?4
   AND state = 'dead_lettered'
+  AND NOT EXISTS (
+    SELECT 1 FROM admin_redrives r
+    WHERE r.source_delivery = deliveries.id AND r.removed_at_ms IS NOT NULL
+  )
 ORDER BY dead_lettered_at_unix_ms DESC, id DESC
 LIMIT ?5;

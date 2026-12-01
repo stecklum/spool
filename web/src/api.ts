@@ -15,7 +15,7 @@ export type Item = {
 }
 export type Delivery = { id: string; kind: string; target: string; subscription?: string; state: string;
   attempt: number; availableAtMs: number; leaseExpiresAtMs?: number; completedAtMs?: number;
-  deadLetteredAtMs?: number; reason?: string; leaseOwner?: string }
+  deadLetteredAtMs?: number; reason?: string; leaseOwner?: string; removedAtMs?: number }
 export type Message = { messageId: string; namespace: string; subject: string; contentType: string;
   headers: [string, string][]; acceptedAtMs: number; expiresAtMs?: number; ttlMs?: number;
   correlationId?: string; deduplicationKey?: string; payloadBase64?: string; deliveries: Delivery[]; nextBefore?: string }
