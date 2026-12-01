@@ -88,10 +88,37 @@ jobs:
             2>&1 | tee artifacts/reports/backup.log
           rg --quiet '^test result: ok\. [1-9][0-9]* passed;' artifacts/reports/crash.log
           rg --quiet '^test result: ok\. [1-9][0-9]* passed;' artifacts/reports/backup.log
-      - name: Execute SDK process integration
+      - name: Pack the SDK
         run: |
+          dotnet pack sdk/dotnet/Spool.Client/Spool.Client.csproj \
+            --configuration Release --output artifacts/nuget -p:PackageVersion="$SPOOL_VERSION" \
+            -p:ContinuousIntegrationBuild=true \
+            2>&1 | tee artifacts/reports/nuget-pack.log
+          test -s "artifacts/nuget/Spool.Client.$SPOOL_VERSION.nupkg"
+      - name: Run integration tests against the packed SDK
+        run: |
+          export NUGET_PACKAGES="$RUNNER_TEMP/spool-packages"
+          project=sdk/dotnet/Spool.Client.Tests
+          cat >"$RUNNER_TEMP/spool.nuget.config" <<'XML'
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="candidate" value="%GITHUB_WORKSPACE%/artifacts/nuget" />
+              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+            <packageSourceMapping>
+              <packageSource key="candidate"><package pattern="Spool.Client" /></packageSource>
+              <packageSource key="nuget.org"><package pattern="*" /></packageSource>
+            </packageSourceMapping>
+          </configuration>
+          XML
+          dotnet restore "$project" --configfile "$RUNNER_TEMP/spool.nuget.config" \
+            -p:SpoolPackageVersion="$SPOOL_VERSION"
+          cmp "artifacts/nuget/Spool.Client.$SPOOL_VERSION.nupkg" \
+            "$NUGET_PACKAGES/spool.client/$SPOOL_VERSION/spool.client.$SPOOL_VERSION.nupkg"
           SPOOL_INTEGRATION_BINARY="$PWD/target/release/spool" \
-            dotnet test sdk/dotnet/Spool.Client.Tests --configuration Release \
+            dotnet test "$project" --no-restore --configuration Release \
+              -p:SpoolPackageVersion="$SPOOL_VERSION" \
               --filter Category=Integration --results-directory "$PWD/artifacts/reports" \
               --logger 'trx;LogFileName=sdk-integration.trx'
           python3 - <<'PY'
@@ -114,16 +141,42 @@ jobs:
             --label "org.opencontainers.image.version=$SPOOL_VERSION" . \
             2>&1 | tee artifacts/reports/container-build.log
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$SPOOL_IMAGE")" = "$TARGET_PLATFORM"
-          bash ops/scripts/container-smoke.sh "$SPOOL_IMAGE" 2>&1 | tee artifacts/reports/container.log
-      - name: Pack the SDK
+      - name: Exercise the container from a plain Docker network
         run: |
-          dotnet pack sdk/dotnet/Spool.Client/Spool.Client.csproj \
-            --configuration Release --output artifacts/nuget -p:PackageVersion="$SPOOL_VERSION" \
-            -p:ContinuousIntegrationBuild=true \
-            2>&1 | tee artifacts/reports/nuget-pack.log
-          test -s "artifacts/nuget/Spool.Client.$SPOOL_VERSION.nupkg"
-      - name: Verify the packed SDK against the candidate image
-        run: bash ops/scripts/package-smoke.sh "$SPOOL_IMAGE" artifacts/nuget "$SPOOL_VERSION"
+          scratch=$(mktemp -d)
+          volume="spool-smoke-${scratch##*.}"
+          container=
+          cleanup() {
+            if [[ -n "$container" ]]; then docker rm -f "$container" >/dev/null; fi
+            docker volume rm "$volume" >/dev/null
+            rm -rf -- "$scratch"
+          }
+          trap cleanup EXIT
+          openssl rand -hex 32 > "$scratch/bootstrap"
+          chmod 0444 "$scratch/bootstrap"
+          docker volume create "$volume" >/dev/null
+          container=$(docker run --detach --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --tmpfs /tmp --publish 127.0.0.1::3000 \
+            --mount "type=volume,source=$volume,target=/var/lib/spool" \
+            --mount "type=bind,source=$scratch/bootstrap,target=/run/secrets/spool_bootstrap,readonly" \
+            --env SPOOL_BIND_ADDR=0.0.0.0:3000 --env SPOOL_ALLOW_REMOTE_BIND=1 \
+            --env SPOOL_API_TOKEN_FILE=/run/secrets/spool_bootstrap --env SPOOL_TELEMETRY=off \
+            "$SPOOL_IMAGE")
+          address="http://$(docker port "$container" 3000/tcp)"
+          if ! curl --noproxy '*' --fail --silent --show-error --retry 30 --retry-all-errors \
+            --retry-delay 1 --retry-max-time 35 --max-time 2 "$address/readyz" >/dev/null; then
+            docker logs "$container"
+            exit 1
+          fi
+          docker exec "$container" sh -ec '
+            test "$(id -u):$(id -g)" = 10001:10001
+            test -r /run/secrets/spool_bootstrap
+            test -w /var/lib/spool
+            test ! -w /
+            test -s /etc/ssl/certs/ca-certificates.crt
+          '
+          docker stop --timeout 60 "$container" >/dev/null
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" = 0
       - name: Record artifact identities
         run: |
           docker save "$SPOOL_IMAGE" | gzip -n > artifacts/spool-image.tar.gz
@@ -256,7 +309,75 @@ jobs:
         env:
           VERSION: ${{ steps.artifacts.outputs.version }}
         run: |
-          digest=$(bash ops/scripts/publish-image.sh "$VERSION" candidates)
+          set -euo pipefail
+          repository=stecklum/spool
+          image="docker.io/$repository"
+          scratch=$(mktemp -d)
+          trap 'rm -rf -- "$scratch"' EXIT
+
+          token=$(curl --silent --show-error --fail --max-time 30 --get https://auth.docker.io/token \
+              --data-urlencode 'service=registry.docker.io' --data-urlencode "scope=repository:$repository:pull" |
+              jq -er '.token')
+
+          # Use the anonymous pull API so the same checks also prove public visibility.
+          get_manifest() {
+              local status
+              status=$(curl --silent --show-error --max-time 30 --output "$scratch/manifest" \
+                  --write-out '%{http_code}' --header "Authorization: Bearer $token" \
+                  --header 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+                  "https://registry-1.docker.io/v2/$repository/manifests/$1") || exit 1
+              case "$status" in
+                  200) return 0 ;;
+                  404) return 1 ;;
+                  *) printf 'Docker Hub returned HTTP %s for %s\n' "$status" "$1" >&2; exit 1 ;;
+              esac
+          }
+
+          manifest_digest() {
+              printf 'sha256:%s\n' "$(sha256sum "$scratch/manifest" | cut -d ' ' -f 1)"
+          }
+
+          verify_index() {
+              jq -e --arg amd64 "$amd64_digest" --arg arm64 "$arm64_digest" '
+                  (.manifests | length) == 2 and
+                  any(.manifests[]; .platform.os == "linux" and .platform.architecture == "amd64" and .digest == $amd64) and
+                  any(.manifests[]; .platform.os == "linux" and .platform.architecture == "arm64" and .digest == $arm64)
+              ' "$scratch/manifest" >/dev/null
+          }
+
+          for arch in amd64 arm64; do
+              candidate="candidates/candidate-$arch"
+              expected=$(sed -n 's/^image_id=//p' "$candidate/release.txt")
+              [[ $expected =~ ^sha256:[0-9a-f]{64}$ ]]
+              tag="$VERSION-$arch"
+              if ! get_manifest "$tag"; then
+                  docker load --input "$candidate/spool-image.tar.gz" >&2
+                  test "$(docker image inspect "spool:$VERSION" --format '{{.Id}} {{.Os}}/{{.Architecture}}')" = "$expected linux/$arch"
+                  docker tag "spool:$VERSION" "$image:$tag"
+                  docker push "$image:$tag" >&2
+                  get_manifest "$tag"
+              fi
+              if ! jq -e --arg expected "$expected" '.config.digest == $expected' "$scratch/manifest" >/dev/null; then
+                  echo "Docker Hub tag $tag points to different image content" >&2
+                  exit 1
+              fi
+              if [[ $arch == amd64 ]]; then
+                  amd64_digest=$(manifest_digest)
+              else
+                  arm64_digest=$(manifest_digest)
+              fi
+          done
+
+          if ! get_manifest "$VERSION"; then
+              docker buildx imagetools create --tag "$image:$VERSION" \
+                  "$image@$amd64_digest" "$image@$arm64_digest" >&2
+              get_manifest "$VERSION"
+          fi
+          if ! verify_index; then
+              echo "Docker Hub tag $VERSION points to a different or incomplete image index" >&2
+              exit 1
+          fi
+          digest=$(manifest_digest)
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
       - name: Publish the NuGet package
@@ -296,14 +417,17 @@ jobs:
           test "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" = linux/arm64
           docker pull --platform linux/amd64 "$image"
           test "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
-      - name: Restore and run the SDK from NuGet.org
+      - name: Restore and test the SDK from NuGet.org
         run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends --yes sqlite3
           curl --retry 20 --retry-all-errors --retry-delay 4 --retry-max-time 120 --max-time 10 \
             --fail --silent --show-error --output /dev/null \
             "https://api.nuget.org/v3-flatcontainer/spool.client/$VERSION/spool.client.$VERSION.nupkg"
-          bash ops/scripts/package-smoke.sh "docker.io/stecklum/spool@$IMAGE_DIGEST" --nuget-org "$VERSION"
+          export NUGET_PACKAGES="$RUNNER_TEMP/spool-packages"
+          project=sdk/dotnet/Spool.Client.Tests
+          dotnet restore "$project" --source https://api.nuget.org/v3/index.json \
+            -p:SpoolPackageVersion="$VERSION"
+          dotnet test "$project" --configuration Release --no-restore \
+            -p:SpoolPackageVersion="$VERSION" --filter Category!=Integration
 
   announce:
     name: Create the GitHub release

@@ -26,8 +26,6 @@ use super::{
 };
 
 #[cfg(test)]
-mod benchmarks;
-#[cfg(test)]
 mod group_commit;
 #[cfg(test)]
 pub(super) use group_commit::run_crash_group;

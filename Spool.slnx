@@ -1,6 +1,4 @@
 <Solution>
-  <Project Path="examples/dotnet/Spool.Demo/Spool.Demo.csproj" />
   <Project Path="sdk/dotnet/Spool.Client/Spool.Client.csproj" />
-  <Project Path="sdk/dotnet/Spool.Client.Benchmarks/Spool.Client.Benchmarks.csproj" />
   <Project Path="sdk/dotnet/Spool.Client.Tests/Spool.Client.Tests.csproj" />
 </Solution>

@@ -2,11 +2,6 @@ using System.Diagnostics;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.Server.Kestrel.Core;
-using Microsoft.Extensions.Logging;
 using static Spool.Client.Tests.TestSupport;
 
 namespace Spool.Client.Tests;
@@ -21,23 +16,8 @@ public sealed class BrokerIntegrationTests
         var bootstrapToken = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
         var bootstrap = new BootstrapCredentialProvider(bootstrapToken);
 
-        var builder = WebApplication.CreateSlimBuilder();
-        builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(server =>
-            server.Listen(IPAddress.Loopback, 0, listen => listen.Protocols = HttpProtocols.Http2));
-        await using var collector = builder.Build();
-        collector.MapPost("/{**method}", async (HttpContext context) =>
-        {
-            await context.Request.Body.CopyToAsync(Stream.Null, context.RequestAborted);
-            context.Response.ContentType = "application/grpc";
-            await context.Response.Body.WriteAsync(new byte[5], context.RequestAborted);
-            context.Response.AppendTrailer("grpc-status", "0");
-        });
-        await collector.StartAsync();
-        var collectorUrl = collector.Urls.Single();
-
         IssuedApiKey producerKey, consumerKey, peerKey;
-        await using (var initial = await BrokerProcess.StartAsync(scratch.Path, bootstrapToken, collectorUrl))
+        await using (var initial = await BrokerProcess.StartAsync(scratch.Path, bootstrapToken))
         {
             var admin = new SpoolAdministrationClient(initial.Address, bootstrap);
             Assert.Equal("demo", (await admin.CreateNamespaceAsync("demo")).Name);
@@ -80,7 +60,7 @@ public sealed class BrokerIntegrationTests
             application = "peer"
             consume = ["queue:jobs"]
             """);
-        await using var broker = await BrokerProcess.StartAsync(scratch.Path, bootstrapToken, collectorUrl, policyPath);
+        await using var broker = await BrokerProcess.StartAsync(scratch.Path, bootstrapToken, policyPath);
         var administrator = new SpoolAdministrationClient(broker.Address, bootstrap);
         var producer = new SpoolClient(broker.Address, "demo", new ApiKeyCredentialProvider(producerKey.RevealApiKey()));
         var consumer = new SpoolClient(broker.Address, "demo", new ApiKeyCredentialProvider(consumerKey.RevealApiKey()));
@@ -139,7 +119,6 @@ public sealed class BrokerIntegrationTests
             key.KeyId == producerKey.Info.KeyId).RevokedAt);
         await Assert.ThrowsAsync<SpoolAuthenticationException>(() => producer.PublishAsync(Publication()));
         await broker.StopAsync();
-        await collector.StopAsync();
     }
 
     private sealed class BrokerFactAttribute : FactAttribute
@@ -163,8 +142,7 @@ public sealed class BrokerIntegrationTests
     {
         internal Uri Address { get; } = address;
 
-        internal static async Task<BrokerProcess> StartAsync(string directory, string bootstrap, string collector,
-            string? policy = null)
+        internal static async Task<BrokerProcess> StartAsync(string directory, string bootstrap, string? policy = null)
         {
             var binary = System.IO.Path.GetFullPath(Environment.GetEnvironmentVariable("SPOOL_INTEGRATION_BINARY")!);
             var start = new ProcessStartInfo(binary)
@@ -180,7 +158,7 @@ public sealed class BrokerIntegrationTests
             start.Environment["SPOOL_BIND_ADDR"] = "127.0.0.1:0";
             start.Environment["SPOOL_BROKER_DB"] = System.IO.Path.Combine(directory, "broker.db");
             start.Environment["SPOOL_API_TOKEN"] = bootstrap;
-            start.Environment["OTEL_EXPORTER_OTLP_ENDPOINT"] = collector;
+            start.Environment["SPOOL_TELEMETRY"] = "off";
             start.Environment["RUST_LOG"] = "spool=info";
             start.Environment["NO_COLOR"] = "1";
             if (policy is not null)

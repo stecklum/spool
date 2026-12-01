@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use bytes::Bytes;
 use tokio::time::timeout;
 
@@ -945,79 +943,6 @@ fn message_store_actor_serializes_resource_creation() {
         });
     runtime.shutdown_timeout(Duration::from_secs(1));
     results.expect("storage worker shutdown timed out").unwrap();
-}
-
-#[test]
-#[ignore = "manual SQLite performance baseline"]
-fn benchmark_single_message_commits() {
-    const WARMUP_MESSAGES: usize = 100;
-    const MEASURED_MESSAGES: usize = 5_000;
-    const PAYLOAD_BYTES: usize = 1_024;
-
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("spool.db");
-    let mut store = SqliteMessageStore::open(&path).unwrap();
-    let namespace = "veyra".parse().unwrap();
-    store.create_namespace(&namespace).unwrap();
-    let message = message(
-        PublishTarget::Queue("exports".parse().unwrap()),
-        Bytes::from(vec![0_u8; PAYLOAD_BYTES]),
-    );
-
-    for _ in 0..WARMUP_MESSAGES {
-        store.insert_message(&namespace, message.clone()).unwrap();
-    }
-
-    let mut latencies = Vec::with_capacity(MEASURED_MESSAGES);
-    let started = Instant::now();
-    for _ in 0..MEASURED_MESSAGES {
-        let message = message.clone();
-        let insert_started = Instant::now();
-        store.insert_message(&namespace, message).unwrap();
-        latencies.push(insert_started.elapsed());
-    }
-    let elapsed = started.elapsed();
-    let messages_per_second = MEASURED_MESSAGES as f64 / elapsed.as_secs_f64();
-
-    latencies.sort_unstable();
-    let percentile = |rank: usize| latencies[(latencies.len() * rank).div_ceil(100) - 1];
-    let mode: String = store
-        .connection
-        .pragma_query_one(None, "journal_mode")
-        .unwrap();
-    let synchronous: i64 = store
-        .connection
-        .pragma_query_one(None, "synchronous")
-        .unwrap();
-    assert_eq!(mode, "wal");
-    assert_eq!(synchronous, 2);
-
-    println!("SQLite storage benchmark");
-    println!("SQLite version: {}", rusqlite::version());
-    println!("Database:       {}", path.display());
-    println!("Journal mode:   WAL");
-    println!("Synchronous:    FULL");
-    println!("Payload size:   {PAYLOAD_BYTES} bytes");
-    println!("Warm-up:        {WARMUP_MESSAGES} messages");
-    println!("Measured:       {MEASURED_MESSAGES} messages");
-    println!("Batch size:     1 message");
-    println!("Elapsed:        {elapsed:.3?}");
-    println!("Messages/sec:   {messages_per_second:.2}");
-    println!("P50:            {:.3?}", percentile(50));
-    println!("P95:            {:.3?}", percentile(95));
-    println!("P99:            {:.3?}", percentile(99));
-    println!("Max:            {:.3?}", latencies.last().unwrap());
-    use crate::broker::benchmark_support::{Measurements, report};
-    report(
-        "sqlite-historical-single-commits",
-        serde_json::json!({"warmupOperations": WARMUP_MESSAGES, "measuredOperations": MEASURED_MESSAGES, "payloadBytes": PAYLOAD_BYTES}),
-        Measurements {
-            latencies,
-            messages: MEASURED_MESSAGES,
-            deliveries: 0,
-        }
-        .summary(elapsed),
-    );
 }
 
 #[test]

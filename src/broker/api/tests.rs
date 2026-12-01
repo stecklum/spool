@@ -13,7 +13,6 @@ use super::{
 
 mod api_keys;
 mod authorization;
-mod benchmarks;
 pub(super) mod crash_tests;
 mod oauth2;
 mod operations;

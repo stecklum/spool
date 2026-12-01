@@ -12,7 +12,8 @@
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" PrivateAssets="all" />
-    <ProjectReference Include="../Spool.Client/Spool.Client.csproj" />
+    <ProjectReference Include="../Spool.Client/Spool.Client.csproj" Condition="'$(SpoolPackageVersion)' == ''" />
+    <PackageReference Include="Spool.Client" Version="[$(SpoolPackageVersion)]" Condition="'$(SpoolPackageVersion)' != ''" />
     <Using Include="Xunit" />
     <EmbeddedResource Include="../../../tests/fixtures/broker_v1_errors.json" LogicalName="broker_v1_errors.json" />
   </ItemGroup>

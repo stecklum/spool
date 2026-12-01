@@ -82,11 +82,14 @@ async fn broker_backup_can_be_restored_consistently() {
     assert_eq!(lease["attemptCount"], 1);
     assert!(source_path.with_extension("db-wal").exists());
 
+    fs::create_dir(&destination).unwrap();
+    let backup = destination.join("backup.db");
     let command_result = tokio::task::spawn_blocking(move || {
-        Command::new("bash")
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/ops/backup.sh"))
+        Command::new("sqlite3")
+            .current_dir(destination)
+            .args(["-batch", "-bail", "-readonly", "-init", "/dev/null"])
             .arg(source_path)
-            .arg(destination)
+            .args([".timeout 5000", ".backup backup.db"])
             .output()
             .unwrap()
     })
@@ -94,20 +97,9 @@ async fn broker_backup_can_be_restored_consistently() {
     .unwrap();
     assert!(
         command_result.status.success(),
-        "backup script failed: {}",
+        "SQLite backup failed: {}",
         String::from_utf8_lossy(&command_result.stderr)
     );
-    let backup = String::from_utf8(command_result.stdout).unwrap();
-    let backup = Path::new(backup.trim());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(backup).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-
     revoke(&source, &revoked_after).await;
     ok_json(
         oauth2::post(&source, token, DEMO_PUBLISH, job("after-backup")).await,

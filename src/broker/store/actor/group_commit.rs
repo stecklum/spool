@@ -7,18 +7,6 @@ const MAX_GROUP_PAYLOAD: usize = 1024 * 1024;
 
 pub(super) type GroupHistogram = Arc<Mutex<[usize; MAX_GROUP_SIZE + 1]>>;
 
-pub(super) async fn start_grouped_message_store(
-    path: PathBuf,
-) -> Result<(MessageStoreHandle, MessageStoreWorker, GroupHistogram), StoreError> {
-    let histogram = GroupHistogram::default();
-    let worker_histogram = histogram.clone();
-    let (handle, worker) = start_message_store_with(path, move |store, receiver, availability| {
-        run_grouped_commands(store, receiver, availability, &worker_histogram);
-    })
-    .await?;
-    Ok((handle, worker, histogram))
-}
-
 fn run_grouped_commands(
     mut store: SqliteMessageStore,
     mut receiver: mpsc::Receiver<QueuedCommand>,
@@ -102,13 +90,37 @@ fn publish_group(
 
 #[tokio::test]
 async fn actor_group_commit_preserves_command_order() {
-    use crate::broker::benchmark_support as bench;
+    use super::super::tests::message_with_key;
+
+    fn counts(connection: &rusqlite::Connection) -> [i64; 5] {
+        connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM messages),
+                        count(*) FILTER (WHERE state = 'available'),
+                        count(*) FILTER (WHERE state = 'leased'),
+                        count(*) FILTER (WHERE state = 'completed'),
+                        count(*) FILTER (WHERE state = 'dead_lettered')
+                 FROM deliveries",
+                [],
+                |row| {
+                    Ok([
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ])
+                },
+            )
+            .unwrap()
+    }
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("spool.db");
     let mut store = SqliteMessageStore::open(&path).unwrap();
-    let namespace: EntityName = "benchmark".parse().unwrap();
-    let target = bench::queue("jobs");
+    let namespace: EntityName = "demo".parse().unwrap();
+    let target = crate::broker::message::PublishTarget::Queue("jobs".parse().unwrap());
+    let message = |size| message_with_key(target.clone(), vec![0; size].into(), None);
     store.create_namespace(&namespace).unwrap();
     store
         .create_entity(&EntityKey::new(namespace.clone(), target.clone()))
@@ -122,7 +134,7 @@ async fn actor_group_commit_preserves_command_order() {
                 .try_send(QueuedCommand::new(MessageStoreCommand::Publish(
                     PublishCommand {
                         namespace: namespace.clone(),
-                        message: Box::new(bench::message(target.clone(), size)),
+                        message: Box::new(message(size)),
                         response,
                     }
                 )))
@@ -174,7 +186,7 @@ async fn actor_group_commit_preserves_command_order() {
         .await
         .unwrap();
     let observer = rusqlite::Connection::open(&path).unwrap();
-    assert!(bench::database_counts(&observer, "jobs")[0] >= 3);
+    assert!(counts(&observer)[0] >= 3);
     drop(observer);
     let received = received.await.unwrap().unwrap();
     assert_eq!(received.deliveries.len(), 3);
@@ -186,13 +198,13 @@ async fn actor_group_commit_preserves_command_order() {
         ));
     }
     worker.await.unwrap();
-    let counts = *stats.lock().unwrap();
-    assert_eq!(counts.iter().sum::<usize>(), 5);
+    let groups = *stats.lock().unwrap();
+    assert_eq!(groups.iter().sum::<usize>(), 5);
     for (size, expected) in [(1, 2), (3, 1), (4, 1), (16, 1)] {
-        assert_eq!(counts[size], expected);
+        assert_eq!(groups[size], expected);
     }
     assert_eq!(
-        bench::database_counts(&rusqlite::Connection::open(&path).unwrap(), "jobs"),
+        counts(&rusqlite::Connection::open(&path).unwrap()),
         [25, 22, 3, 0, 0]
     );
 
@@ -212,7 +224,7 @@ async fn actor_group_commit_preserves_command_order() {
             (
                 PublishCommand {
                     namespace: namespace.clone(),
-                    message: Box::new(bench::message(target.clone(), size)),
+                    message: Box::new(message(size)),
                     response,
                 },
                 result,
@@ -229,17 +241,14 @@ async fn actor_group_commit_preserves_command_order() {
             if matches!(error.as_ref(), StoreError::Insert(_)))
         );
     }
-    assert_eq!(
-        bench::database_counts(&store.connection, "jobs"),
-        [25, 22, 3, 0, 0]
-    );
+    assert_eq!(counts(&store.connection), [25, 22, 3, 0, 0]);
 
-    let deduplicated = super::super::tests::message_with_key(
-        target,
-        bytes::Bytes::from_static(b"stable"),
-        Some("stable"),
-    );
-    let receipt = bench::created(store.publish(&namespace, deduplicated.clone()).unwrap());
+    let deduplicated =
+        message_with_key(target, bytes::Bytes::from_static(b"stable"), Some("stable"));
+    let PublishOutcome::Created(receipt) = store.publish(&namespace, deduplicated.clone()).unwrap()
+    else {
+        panic!("expected a new message");
+    };
     let (response, result) = oneshot::channel();
     publish_group(
         &mut store,

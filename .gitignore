@@ -34,4 +34,3 @@ oauth2.toml.*
 # Local .NET SDK and package output
 /.dotnet/
 /artifacts/nuget/
-/benchmarks/results/
