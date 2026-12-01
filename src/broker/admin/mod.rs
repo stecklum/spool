@@ -53,6 +53,8 @@ pub(in crate::broker) use session::Settings as AdminSettings;
 enum AdminError {
     Unauthorized,
     Forbidden,
+    InvalidOrigin,
+    InvalidCsrf,
     Missing,
     Busy,
     Unavailable,
@@ -76,6 +78,16 @@ impl AdminError {
                 S::FORBIDDEN,
                 "forbidden",
                 "This action requires additional permissions.",
+            ),
+            Self::InvalidOrigin => (
+                S::FORBIDDEN,
+                "invalid_origin",
+                "Open the console on its configured address before making changes.",
+            ),
+            Self::InvalidCsrf => (
+                S::FORBIDDEN,
+                "invalid_csrf",
+                "This request could not verify your session. Reload the page and try again.",
             ),
             Self::Missing => (
                 S::NOT_FOUND,
@@ -271,7 +283,7 @@ impl Console {
             .get(header::ORIGIN)
             .and_then(|value| value.to_str().ok());
         if actual != Some(self.origin().origin().ascii_serialization().as_str()) {
-            return Err(AdminError::Forbidden);
+            return Err(AdminError::InvalidOrigin);
         }
         Ok(())
     }
@@ -311,7 +323,7 @@ impl Console {
                 .and_then(|value| value.to_str().ok())
                 .unwrap_or("");
             if !bool::from(supplied.as_bytes().ct_eq(csrf.as_bytes())) {
-                return Err(AdminError::Forbidden);
+                return Err(AdminError::InvalidCsrf);
             }
         }
         Ok((identity, csrf, role))

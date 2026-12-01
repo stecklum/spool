@@ -41,36 +41,62 @@ export async function request<T>(route: string, method = 'GET', body?: unknown, 
   if (csrf) headers['X-CSRF-Token'] = csrf
   const response = await fetch(base + route, {
     method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal, cache: 'no-store',
+  }).catch(error => {
+    if (signal?.aborted) throw error
+    throw new Error(method === 'GET'
+      ? 'Could not reach the broker. Check the connection and try again.'
+      : 'The broker did not respond. Refresh before retrying to see whether the change was applied.')
   })
   if (!response.ok) {
-    const error = await response.json().catch(() => null)
-    throw new ApiError(response.status, error?.message ?? `Request returned HTTP ${response.status}.`)
+    const format = response.headers.get('Content-Type') ?? ''
+    const error = format.includes('application/json') ? await response.json().catch(() => null) : null
+    const fallback: Record<number, string> = {
+      400: 'Check the values in this form and try again.',
+      401: 'Your session has ended. Sign in again.',
+      403: 'Your session does not allow this action.',
+      404: 'This resource could not be found.',
+      409: 'The resource changed. Refresh and try again.',
+      413: 'The request is too large. Reduce the amount of data and try again.',
+      422: 'One or more values have an invalid format. Check this form and try again.',
+      429: 'The broker is busy. Wait a moment and retry.',
+      503: 'The broker is temporarily unavailable. Try again shortly.',
+    }
+    throw new ApiError(response.status, typeof error?.message === 'string' ? error.message
+      : fallback[response.status] ?? `The broker returned HTTP ${response.status}.`)
   }
   return response.status === 204 ? undefined as T : response.json()
 }
-export function path(route: string, fields: Record<string, string | number | undefined>): string {
+export function path(route: string, fields: Record<string, string | number | null | undefined>): string {
   const params = new URLSearchParams()
-  for (const [key, value] of Object.entries(fields)) if (value !== undefined && value !== '') params.set(key, String(value))
+  for (const [key, value] of Object.entries(fields)) if (value != null && value !== '') params.set(key, String(value))
   return params.size ? `${route}?${params}` : route
 }
 export function useLoad<T>(route: string | null) {
   const [stamp, setStamp] = useState(0)
   const refresh = useCallback(() => setStamp(value => value + 1), [])
-  const [result, setResult] = useState<{ route: string | null; data?: T; error?: string }>({ route: null })
+  const [result, setResult] = useState<{ route: string | null; stamp: number; data?: T; error?: string }>({ route: null, stamp: -1 })
   useEffect(() => {
     if (!route) return
     const controller = new AbortController()
     request<T>(route, 'GET', undefined, undefined, controller.signal).then(data => {
-      if (!controller.signal.aborted) setResult({ route, data })
+      if (!controller.signal.aborted) setResult({ route, stamp, data })
     }).catch(error => {
-      if (!controller.signal.aborted) setResult({ route, error: error.message })
+      if (!controller.signal.aborted) {
+        const accessDenied = error instanceof ApiError && (error.status === 401 || error.status === 403)
+        setResult(previous => ({
+          route, stamp, error: error instanceof Error ? error.message : 'The request failed.',
+          data: !accessDenied && previous.route === route ? previous.data : undefined,
+        }))
+      }
     })
     return () => controller.abort()
   }, [route, stamp])
+  const pending = !!route && (result.route !== route || result.stamp !== stamp)
   return {
     data: result.route === route ? result.data : undefined,
     error: result.route === route ? result.error : undefined,
-    loading: !!route && result.route !== route,
+    loading: pending && (result.route !== route || result.data === undefined),
+    refreshing: pending && result.route === route && result.data !== undefined,
     refresh,
   }
 }
@@ -82,8 +108,10 @@ export function useLive(scope: Scope = {}, enabled = true) {
   useEffect(() => {
     if (!enabled) return
     const events = new EventSource(base + route)
+    let lastReceived = performance.now()
     events.addEventListener('sample', event => {
       const sample: Sample = JSON.parse((event as MessageEvent).data)
+      lastReceived = performance.now()
       const point = sample.scope === 'broker' ? sample.global
         : sample.target && sample.targetAtMs ? { timeMs: sample.targetAtMs, values: sample.target } : undefined
       setState(previous => {
@@ -92,12 +120,16 @@ export function useLive(scope: Scope = {}, enabled = true) {
           points: point && points.at(-1)?.timeMs !== point.timeMs ? [...points.slice(-359), point] : points }
       })
     })
-    events.onerror = () => setState(previous => ({
-      ...previous, route, status: 'stale', points: previous.route === route ? previous.points : [],
-    }))
-    return () => events.close()
+    const markStale = () => setState(previous => previous.route === route
+      ? previous.status === 'stale' ? previous : { ...previous, status: 'stale' }
+      : { route, status: 'stale', points: [] })
+    events.onerror = markStale
+    const watchdog = window.setInterval(() => {
+      if (performance.now() - lastReceived >= 15_000) markStale()
+    }, 5000)
+    return () => { events.close(); window.clearInterval(watchdog) }
   }, [route, enabled])
-  return state.route === route ? state : { status: 'connecting' as const, points: [] as Point[], sample: undefined }
+  return enabled && state.route === route ? state : { status: 'connecting' as const, points: [] as Point[], sample: undefined }
 }
 export const number = new Intl.NumberFormat('en', { maximumFractionDigits: 2 })
 export function timestamp(ms?: number | null) { return ms == null ? '—' : new Date(ms).toLocaleString() }

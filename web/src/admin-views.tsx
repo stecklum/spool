@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Check, Download, Plus, RotateCcw, Shield, Trash2 } from 'lucide-react'
 import { Button, Empty, Field, Modal, Next, Notice, Refresh, Status } from './components'
-import { path, request, timestamp, useLoad, type ApiKey, type Diagnostic, type Document, type Page, type Revision, type Role } from './api'
+import { ApiError, path, request, timestamp, useLoad, type ApiKey, type Diagnostic, type Document, type Page, type Revision, type Role } from './api'
 
 type Auth = { role: Role; csrf: string }
 type Configuration = { configuration: Revision; deployment: Record<string, string>; limits: Record<string, number> }
@@ -15,21 +15,40 @@ const sources = [
 export function ConfigurationView({ auth }: { auth: Auth }) {
   const view = useLoad<Configuration>('/configuration')
   const history = useLoad<Page<RevisionInfo>>('/configuration/revisions')
+  const [saved, setSaved] = useState<Revision>()
   const [draft, setDraft] = useState<Revision>()
   const [historyText, setHistoryText] = useState<string>()
   const [restore, setRestore] = useState<number>()
-  const [busy, setBusy] = useState(false)
+  const [confirmation, setConfirmation] = useState<'apply' | 'reload'>()
+  const [busy, setBusy] = useState<'validate' | 'apply' | 'restore'>()
+  const [conflict, setConflict] = useState(false)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
-  const active = draft ?? view.data?.configuration
+  const current = saved ?? view.data?.configuration
+  const active = draft ?? current
   const document = active?.document
   const webhook = document?.webhook
+  const changed = !!draft && (!current
+    || sources.some(([key]) => draft.document[key] !== current.document[key])
+    || JSON.stringify(draft.document.webhook) !== JSON.stringify(current.document.webhook)
+    || JSON.stringify(draft.document.historyTargets) !== JSON.stringify(current.document.historyTargets))
+  const historyIssue = historyText == null ? undefined : checkHistory(historyText)
+
   function edit(patch: Partial<Document>) {
-    if (active) setDraft({ ...active, document: { ...active.document, ...patch } })
+    if (active) {
+      setDraft({ ...active, document: { ...active.document, ...patch } })
+      if (!conflict) setError('')
+      setSuccess('')
+    }
+  }
+  function reload() {
+    setDraft(undefined); setHistoryText(undefined); setSaved(undefined); setConfirmation(undefined)
+    setConflict(false); setError(''); setSuccess('')
+    view.refresh(); history.refresh()
   }
   async function submit(action: 'validate' | 'apply' | 'restore') {
     if (!active) return
-    setBusy(true); setError(''); setSuccess('')
+    setBusy(action); setError(''); setSuccess('')
     try {
       if (action === 'validate') {
         await request('/configuration/validate', 'POST', active.document, auth.csrf)
@@ -37,21 +56,34 @@ export function ConfigurationView({ auth }: { auth: Auth }) {
       } else {
         const updated = action === 'apply'
           ? await request<Revision>('/configuration', 'PUT', active, auth.csrf)
-          : await request<Revision>(`/configuration/revisions/${restore}/restore`, 'POST', { revision: view.data?.configuration.revision }, auth.csrf)
-        setDraft(updated); setHistoryText(undefined); setRestore(undefined); view.refresh(); history.refresh()
+          : await request<Revision>(`/configuration/revisions/${restore}/restore`, 'POST', { revision: current?.revision }, auth.csrf)
+        setSaved(updated); setDraft(undefined); setHistoryText(undefined); setRestore(undefined)
+        setConfirmation(undefined); setConflict(false); view.refresh(); history.refresh()
         setSuccess(`Revision ${updated.revision} is active.`)
       }
-    } catch (failure) { setError((failure as Error).message) }
-    finally { setBusy(false) }
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.status === 409 && action !== 'validate') {
+        setConfirmation(undefined); setRestore(undefined); setConflict(true)
+        setError('Someone changed the active revision. Your draft is still here. Copy any edits you want to keep, then reload the saved configuration.')
+      } else setError((failure as Error).message)
+    } finally { setBusy(undefined) }
   }
   return <>
-    <div className="page-heading"><div><h1>Configuration</h1><p>Validate, apply and restore broker configuration revisions.</p></div>
-      {active && <div className="heading-actions"><Button onClick={() => { setDraft(undefined); setHistoryText(undefined); view.refresh() }}>Reload</Button>
-        <Button onClick={() => void submit('validate')} disabled={busy}><Check size={16} /> Validate</Button>
-        <Button variant="primary" onClick={() => void submit('apply')} disabled={busy}>Apply changes</Button></div>}
-    </div>
+    <div className="page-heading"><div><h1>Configuration</h1><p>Manage broker settings and revision history.</p></div></div>
+    {active && <div className="panel configuration-toolbar">
+      <div className="configuration-state"><strong>Revision {current?.revision}</strong>
+        <p>{conflict ? 'A newer revision is available' : changed ? 'Unsaved changes' : 'All changes saved'}</p></div>
+      <div className="row-actions">
+        <Button onClick={() => changed ? setConfirmation('reload') : reload()} disabled={!!busy || view.loading || view.refreshing}>Reload saved</Button>
+        <Button onClick={() => void submit('validate')} disabled={!!busy || !!historyIssue}>
+          <Check size={16} aria-hidden /> {busy === 'validate' ? 'Validating…' : 'Validate'}</Button>
+        <Button variant="primary" onClick={() => { setError(''); setConfirmation('apply') }}
+          disabled={!!busy || !changed || !!historyIssue || conflict || view.loading || view.refreshing}>Apply changes</Button>
+      </div>
+    </div>}
+    {view.loading && <Empty text="Loading configuration…" />}
     <Notice message={view.error || error} /><Notice message={success} success />
-    {document && <div className="form-grid">
+    {document && <fieldset className="form-grid configuration-fields" disabled={!!busy} aria-label="Broker settings">
       {sources.map(([key, title, description]) => <section className="panel settings-panel" key={key}>
         <h2>{title}</h2><p>{description}</p>
         <textarea aria-label={title} className="code-input" rows={8} spellCheck={false} value={document[key]}
@@ -69,6 +101,7 @@ export function ConfigurationView({ auth }: { auth: Auth }) {
       </section>
       <section className="panel settings-panel"><h2>Telemetry history</h2><p>Enter up to 32 targets, one namespace and target per line.</p>
         <textarea aria-label="Telemetry history targets" className="code-input" rows={6} placeholder="production queue:jobs"
+          spellCheck={false} aria-invalid={!!historyIssue} aria-describedby={historyIssue ? 'history-target-error' : 'history-target-format'}
           value={historyText ?? document.historyTargets.map(target => `${target.namespace} ${target.target}`).join('\n')}
           onChange={event => {
             const text = event.target.value
@@ -78,28 +111,65 @@ export function ConfigurationView({ auth }: { auth: Auth }) {
               return { namespace, target: reference.join(' ') }
             }) })
           }} />
+        <p id="history-target-format">Use <code>queue:jobs</code>, <code>topic:events</code> or <code>subscription:events/notifications</code>.</p>
+        {historyIssue && <p id="history-target-error" className="form-error">{historyIssue}</p>}
       </section>
       <section className="panel settings-panel"><h2>Deployment</h2><p>Settings supplied by the running installation.</p>
         <dl className="definition">{Object.entries({ ...view.data?.deployment, ...view.data?.limits }).map(([name, value]) =>
           <div key={name}><dt>{name.replace(/([a-z])([A-Z])/g, '$1 $2')}</dt><dd>{value}</dd></div>)}</dl>
     </section>
-    </div>}
+    </fieldset>}
     <section className="panel data-panel"><div className="table-toolbar"><h2>Revision history</h2></div>
       <Notice message={history.error} />
       <div className="table-wrap"><table><thead><tr><th>Revision</th><th>Saved</th><th>Actor</th><th>Actions</th></tr></thead>
         <tbody>{history.data?.items.map(item => <tr key={item.revision}>
           <td className="mono">{item.revision}</td><td>{timestamp(item.savedAtMs)}</td><td>{item.actor}</td>
-          <td>{item.revision === view.data?.configuration.revision ? <Status value="active" />
-            : <Button onClick={() => { setRestore(item.revision); setError('') }} variant="ghost"><RotateCcw size={15} /> Restore</Button>}</td>
+          <td>{item.revision === current?.revision ? <Status value="active" />
+            : <Button onClick={() => { setRestore(item.revision); setError('') }} disabled={!!busy || conflict || !current}
+              variant="ghost"><RotateCcw size={15} aria-hidden /> Restore</Button>}</td>
         </tr>)}</tbody></table></div>
     </section>
-    {restore !== undefined && <Modal title={`Restore revision ${restore}?`} close={() => setRestore(undefined)}>
-      <p>The broker will validate the saved configuration and create a new active revision.</p>
+    {restore !== undefined && <Modal title={`Restore revision ${restore}?`} close={() => { if (!busy) setRestore(undefined) }}>
+      <p>The broker will validate the saved configuration and create a new active revision.{changed && ' Restoring will discard the current draft.'}</p>
       <Notice message={error} />
-      <div className="row-actions"><Button onClick={() => setRestore(undefined)}>Cancel</Button>
-        <Button onClick={() => void submit('restore')} variant="primary" disabled={busy}>Restore revision</Button></div>
+      <div className="row-actions"><Button onClick={() => setRestore(undefined)} disabled={!!busy}>Cancel</Button>
+        <Button onClick={() => void submit('restore')} variant="primary" disabled={!!busy}>{busy === 'restore' ? 'Restoring…' : 'Restore revision'}</Button></div>
+    </Modal>}
+    {confirmation && <Modal title={confirmation === 'apply' ? 'Apply configuration changes?' : 'Discard the draft?'}
+      close={() => { if (!busy) setConfirmation(undefined) }}>
+      <p>{confirmation === 'apply'
+        ? 'The broker will validate the draft and make it active as a new revision. You can restore a previous revision from the history.'
+        : 'Reloading will replace your local edits with the active configuration.'}</p>
+      {confirmation === 'apply' && <Notice message={error} />}
+      <div className="row-actions"><Button onClick={() => setConfirmation(undefined)} disabled={!!busy}>Cancel</Button>
+        <Button variant="primary" disabled={!!busy} onClick={() => confirmation === 'reload' ? reload() : void submit('apply')}>
+          {confirmation === 'reload' ? 'Discard and reload' : busy === 'apply' ? 'Applying…' : 'Apply revision'}
+        </Button></div>
     </Modal>}
   </>
+}
+
+const entityName = /^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)*$/
+const isEntityName = (value: string) => value.length <= 64 && entityName.test(value)
+
+function checkHistory(text: string): string | undefined {
+  const targets = new Set<string>()
+  for (const [index, raw] of text.split('\n').entries()) {
+    const line = raw.trim()
+    if (!line) continue
+    const [namespace, reference, extra] = line.split(/\s+/)
+    const [kind, name, suffix] = (reference ?? '').split(':')
+    const names = name?.split('/') ?? []
+    const supported = kind === 'queue' || kind === 'topic' || kind === 'subscription'
+    if (extra || suffix !== undefined || !isEntityName(namespace) || !supported
+      || names.length !== (kind === 'subscription' ? 2 : 1) || !names.every(isEntityName)) {
+      return `Line ${index + 1} needs a namespace and a valid target, for example production queue:jobs.`
+    }
+    const key = `${namespace} ${reference}`
+    if (targets.has(key)) return `Line ${index + 1} repeats a target already listed above.`
+    targets.add(key)
+  }
+  if (targets.size > 32) return 'Enter at most 32 history targets.'
 }
 
 type AccessRole = { issuer: string; subject: string; role: Role }
@@ -192,36 +262,46 @@ export function RetentionView({ auth }: { auth: Auth }) {
   const [date, setDate] = useState('')
   const [after, setAfter] = useState('0')
   const [limit, setLimit] = useState(100)
-  const [preview, setPreview] = useState<Prune>()
+  const [resultInput, setResultInput] = useState<Prune>()
   const [result, setResult] = useState<Pruned>()
   const [confirm, setConfirm] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   async function run(input: Prune, dryRun: boolean) {
+    if (!Number.isFinite(input.completedBeforeUnixMs) || input.completedBeforeUnixMs > Date.now() - 7 * 86400_000) {
+      setError('Choose a cutoff at least seven days in the past.')
+      return
+    }
     setBusy(true); setError('')
-    if (dryRun) { setPreview(undefined); setResult(undefined) }
+    if (dryRun) { setResultInput(undefined); setResult(undefined) }
     try {
       const row = await request<Pruned>('/retention', 'POST', { ...input, dryRun }, auth.csrf)
-      setResult(row); setPreview(dryRun ? input : undefined); setConfirm(false)
+      setResult(row); setResultInput(input); setConfirm(false)
     } catch (failure) { setError((failure as Error).message) }
     finally { setBusy(false) }
   }
-  const parameters = { namespace, completedBeforeUnixMs: new Date(date).valueOf(), afterMessageId: after, scanLimit: limit }
-  const validPreview = preview && JSON.stringify(preview) === JSON.stringify(parameters)
+  const parameters = { namespace: namespace.trim(), completedBeforeUnixMs: new Date(date).valueOf(), afterMessageId: after, scanLimit: limit }
+  const currentResult = !!resultInput && JSON.stringify(resultInput) === JSON.stringify(parameters)
+  const canApply = currentResult && result?.dryRun && result.eligibleMessages > 0 && auth.role === 'admin'
   return <>
     <div className="page-heading"><div><h1>Retention</h1><p>Preview and prune fully completed messages outside the retention window.</p></div></div>
     <section className="panel settings-panel">
       <h2>Prune a namespace</h2><p>The cutoff must be at least seven days old. Open, dead-lettered and deduplicated messages are protected.</p>
       <form className="filter-grid" onSubmit={event => { event.preventDefault(); void run(parameters, true) }}>
-        <Field label="Namespace"><input value={namespace} onChange={event => setNamespace(event.target.value)} required /></Field>
-        <Field label="Completed before"><input type="datetime-local" value={date} onChange={event => setDate(event.target.value)} required /></Field>
-        <Field label="After message ID"><input inputMode="numeric" pattern="[0-9]+" value={after} onChange={event => setAfter(event.target.value)} required /></Field>
-        <Field label="Scan limit"><input type="number" min={1} max={100} value={limit} onChange={event => setLimit(Number(event.target.value))} required /></Field>
-        <Button variant="primary" type="submit" disabled={busy}>Preview</Button>
+        <Field label="Namespace"><input value={namespace} onChange={event => setNamespace(event.target.value)} required disabled={busy} /></Field>
+        <Field label="Completed before (local time)"><input type="datetime-local" value={date}
+          onChange={event => setDate(event.target.value)} required disabled={busy} /></Field>
+        <Field label="After message ID"><input inputMode="numeric" pattern="[0-9]+" value={after}
+          onChange={event => setAfter(event.target.value)} required disabled={busy} /></Field>
+        <Field label="Scan limit"><input type="number" min={1} max={100} value={limit}
+          onChange={event => setLimit(Number(event.target.value))} required disabled={busy} /></Field>
+        <Button variant="primary" type="submit" disabled={busy}>{busy && !confirm ? 'Previewing…' : 'Preview'}</Button>
       </form>
       <Notice message={error} />
     </section>
     {result && <section className="panel settings-panel"><h2>{result.dryRun ? 'Preview results' : 'Prune results'}</h2>
+      {resultInput && <p>{resultInput.namespace} · Completed before {timestamp(resultInput.completedBeforeUnixMs)} · After ID {resultInput.afterMessageId}</p>}
+      {!currentResult && <p className="form-error" role="status">Inputs changed. Run a new preview to use these settings.</p>}
       <dl className="definition">
         <div><dt>Scanned messages</dt><dd>{result.scannedMessages}</dd></div><div><dt>Eligible messages</dt><dd>{result.eligibleMessages}</dd></div>
         <div><dt>Eligible deliveries</dt><dd>{result.eligibleDeliveries}</dd></div><div><dt>Deleted messages</dt><dd>{result.deletedMessages}</dd></div>
@@ -231,15 +311,15 @@ export function RetentionView({ auth }: { auth: Auth }) {
         {result.nextAfterMessageId && <Button onClick={() => {
           const cursor = result.nextAfterMessageId!
           setAfter(cursor); void run({ ...parameters, afterMessageId: cursor }, true)
-        }} disabled={busy}>Preview next page</Button>}
-        {auth.role === 'admin' && validPreview && result.eligibleMessages > 0 && <Button variant="danger" onClick={() => setConfirm(true)}>
+        }} disabled={busy || !currentResult}>Preview next page</Button>}
+        {canApply && <Button variant="danger" disabled={busy} onClick={() => setConfirm(true)}>
           <Trash2 size={16} /> Apply prune</Button>}
       </div>
     </section>}
-    {confirm && preview && <Modal title="Permanently prune messages?" close={() => setConfirm(false)}>
-      <p>The broker checks the selected page again before deleting eligible messages and their deliveries.</p><Notice message={error} />
-      <div className="row-actions"><Button onClick={() => setConfirm(false)}>Cancel</Button>
-        <Button variant="danger" disabled={busy} onClick={() => void run(preview, false)}>Delete eligible messages</Button></div>
+    {confirm && canApply && resultInput && <Modal title="Permanently prune messages?" close={() => { if (!busy) setConfirm(false) }}>
+      <p>The preview found {result.eligibleMessages} eligible messages in <strong>{resultInput.namespace}</strong>. The broker checks this page again before deleting messages and their deliveries.</p><Notice message={error} />
+      <div className="row-actions"><Button onClick={() => setConfirm(false)} disabled={busy}>Cancel</Button>
+        <Button variant="danger" disabled={busy} onClick={() => void run(resultInput, false)}>{busy ? 'Deleting…' : 'Delete eligible messages'}</Button></div>
     </Modal>}
   </>
 }

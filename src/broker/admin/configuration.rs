@@ -14,6 +14,7 @@ use crate::broker::{
         rate_limit::RateLimits,
     },
     store::{
+        StoreError,
         actor::MessageStoreHandle,
         administration::{Audit, Resource, ResourceKind},
     },
@@ -335,17 +336,31 @@ async fn prepare(
         .namespaces()
         .chain(oauth2.iter().flat_map(|config| config.namespaces()))
     {
-        store.get_namespace(namespace.clone()).await?;
+        store.get_namespace(namespace.clone()).await.map_err(|error| {
+            configuration_reference(error, "Application authorization or broker OAuth 2.0 references a missing namespace. Create it before applying this configuration.")
+        })?;
     }
     for target in monitoring.iter().flatten() {
         store
             .require_delivery_target(target.namespace.clone(), target.target.clone())
-            .await?;
+            .await
+            .map_err(|error| {
+                configuration_reference(
+                    error,
+                    "Statistics monitoring references a missing queue or subscription.",
+                )
+            })?;
     }
     if let Some(binding) = &webhook {
         store
             .require_delivery_target(binding.namespace().clone(), binding.target().clone())
-            .await?;
+            .await
+            .map_err(|error| {
+                configuration_reference(
+                    error,
+                    "Webhook delivery references a missing queue or subscription.",
+                )
+            })?;
     }
     let mut history = Vec::new();
     if document.history_targets.len() > 32 {
@@ -386,7 +401,13 @@ async fn prepare(
                     name.parse()
                         .map_err(|_| AdminError::Invalid("Invalid topic."))?,
                 )
-                .await?;
+                .await
+                .map_err(|error| {
+                    configuration_reference(
+                        error,
+                        "Telemetry history references a topic that does not exist.",
+                    )
+                })?;
         } else {
             store
                 .require_delivery_target(
@@ -397,7 +418,13 @@ async fn prepare(
                     DeliveryTarget::parse_reference(&target.target)
                         .ok_or(AdminError::Invalid("Invalid history target."))?,
                 )
-                .await?;
+                .await
+                .map_err(|error| {
+                    configuration_reference(
+                        error,
+                        "Telemetry history references a missing queue or subscription.",
+                    )
+                })?;
         }
         history.push(scope);
     }
@@ -435,6 +462,15 @@ async fn prepare(
         oauth2_source: document.oauth2_toml.clone(),
         webhook_source: document.webhook.clone(),
     })
+}
+
+fn configuration_reference(error: StoreError, message: &'static str) -> AdminError {
+    match error {
+        StoreError::NamespaceNotFound | StoreError::TopicNotFound | StoreError::TargetNotFound => {
+            AdminError::Invalid(message)
+        }
+        error => error.into(),
+    }
 }
 
 fn require_origin(url: &Url, allowed: &[String]) -> Result<(), AdminError> {

@@ -55,4 +55,4 @@ The example shows one job moving through the broker. In production, persist and 
 
 The SDK exposes typed broker exceptions and a failure outcome. When a submitted write's result is `Unknown`, it may have committed. For a deduplicated publish, retry with the original key and contents. For settlement, allow lease recovery and handle possible redelivery.
 
-[Full SDK guide](https://github.com/stecklum/spool/blob/HEAD/docs/dotnet-sdk.md) · [HTTP API](https://github.com/stecklum/spool/blob/HEAD/docs/http-api.md) · [Broker image](https://hub.docker.com/r/stecklum/spool)
+[Full SDK guide](https://github.com/stecklum/spool/blob/HEAD/docs/dotnet-sdk.md) · [HTTP API](https://github.com/stecklum/spool/blob/HEAD/docs/http-api.md) · [Broker image](https://hub.docker.com/r/tstecklum/spool)

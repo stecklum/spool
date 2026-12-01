@@ -15,6 +15,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  DOCKERHUB_REPOSITORY: tstecklum/spool
+
 jobs:
   checks:
     name: CI checks
@@ -312,7 +315,7 @@ jobs:
           VERSION: ${{ steps.artifacts.outputs.version }}
         run: |
           set -euo pipefail
-          repository=stecklum/spool
+          repository="$DOCKERHUB_REPOSITORY"
           image="docker.io/$repository"
           scratch=$(mktemp -d)
           trap 'rm -rf -- "$scratch"' EXIT
@@ -331,6 +334,9 @@ jobs:
               case "$status" in
                   200) return 0 ;;
                   404) return 1 ;;
+                  401|403)
+                      printf 'Docker Hub denied anonymous pull access to %s (HTTP %s). Check the repository name and public visibility.\n' "$repository" "$status" >&2
+                      exit 1 ;;
                   *) printf 'Docker Hub returned HTTP %s for %s\n' "$status" "$1" >&2; exit 1 ;;
               esac
           }
@@ -409,9 +415,9 @@ jobs:
           export DOCKER_CONFIG
           DOCKER_CONFIG=$(mktemp -d)
           trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
-          image="docker.io/stecklum/spool@$IMAGE_DIGEST"
+          image="docker.io/$DOCKERHUB_REPOSITORY@$IMAGE_DIGEST"
           curl --retry 10 --retry-all-errors --retry-delay 3 --retry-max-time 60 --max-time 10 \
-            --fail --silent --show-error "https://hub.docker.com/v2/repositories/stecklum/spool/tags/$VERSION" |
+            --fail --silent --show-error "https://hub.docker.com/v2/repositories/$DOCKERHUB_REPOSITORY/tags/$VERSION" |
             jq -e --arg digest "$IMAGE_DIGEST" '.digest == $digest and
               any(.images[]; .os == "linux" and .architecture == "amd64") and
               any(.images[]; .os == "linux" and .architecture == "arm64")' >/dev/null
@@ -451,13 +457,13 @@ jobs:
           SPOOL $VERSION is available for Linux amd64 and arm64. The broker supports HTTP API v1 and SQLite schema 12.
 
           - Source commit: $COMMIT
-          - Docker Hub image: stecklum/spool:$VERSION
+          - Docker Hub image: $DOCKERHUB_REPOSITORY:$VERSION
           - Multi-platform image digest: $IMAGE_DIGEST
           - NuGet package: [Spool.Client $VERSION](https://www.nuget.org/packages/Spool.Client/$VERSION)
           - Candidate package SHA-256 before NuGet repository signing: $PACKAGE_SHA256
 
           MARKDOWN
-          printf '%s\n' '```sh' "docker pull stecklum/spool@$IMAGE_DIGEST" \
+          printf '%s\n' '```sh' "docker pull $DOCKERHUB_REPOSITORY@$IMAGE_DIGEST" \
             "dotnet add package Spool.Client --version $VERSION" '```' >> "$notes"
           if existing=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json body --jq .body); then
             test "$existing" = "$(cat "$notes")"

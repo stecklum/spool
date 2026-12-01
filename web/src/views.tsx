@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useState, type FormEvent } from 'react'
-import { Activity, ArrowDownToLine, ArrowLeft, ArrowUpRight, Box, Clock3, Gauge, Layers3, Plus, Radio, RotateCcw, ShieldCheck, Trash2 } from 'lucide-react'
+import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Box, ChevronRight, Clock3, Copy, Gauge, GitBranch, Layers3, ListTodo, Plus, Radio, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Trash2, TriangleAlert } from 'lucide-react'
 import { activity, backlog, httpTraffic, latency, settlements, throughput } from './series'
-import { Button, Empty, Field, LiveStatus, Metric, Modal, Next, Notice, Refresh, Status } from './components'
+import { Button, Empty, Field, LiveStatus, Metric, Modal, Notice, Pager, Refresh, Status } from './components'
 import {
   type History, type Item, type Kind, type Message,
   type Page, type Point, type Resource, type Role, type Scope,
@@ -12,18 +12,37 @@ const Chart = lazy(() => import('./charts'))
 type Auth = { role: Role; csrf: string }
 type Live = ReturnType<typeof useLive>
 const rangeChoices = [[15, '15 minutes'], [60, '1 hour'], [360, '6 hours'], [1440, '24 hours']] as const
+const chartGroups = {
+  Traffic: [
+    { title: 'Message throughput', description: 'Published, received and completed per second', series: throughput },
+    { title: 'HTTP & webhook traffic', description: 'Requests, rejections and delivery attempts per second', series: httpTraffic },
+  ],
+  Storage: [
+    { title: 'HTTP & storage latency', description: 'Estimated p95, in milliseconds', series: latency },
+    { title: 'Storage pressure', description: 'Channel occupancy, including reserved capacity',
+      series: [{ key: 'storage.channel.used', label: 'Slots in use' }] },
+  ],
+  Reliability: [
+    { title: 'Retries & errors', description: 'Retry, lease loss and rejection signals per second', series: activity },
+    { title: 'Lease & publish activity', description: 'Lease renewals, abandons and deduplication per second', series: settlements },
+  ],
+}
 
 function useSeries(scope: Scope, live: Live, minutes: number) {
   const history = useLoad<History>(path('/telemetry/history', { ...scope, minutes }))
+  const end = live.sample?.timeMs
   const points = useMemo(() => {
-    const floor = Date.now() - minutes * 60_000
+    const floor = (end ?? Date.now()) - minutes * 60_000
     const values = new Map<number, Point>()
     for (const point of [...(history.data?.points ?? []), ...live.points]) {
       if (point.timeMs >= floor) values.set(point.timeMs, point)
     }
     return [...values.values()].sort((a, b) => a.timeMs - b.timeMs)
-  }, [history.data, live.points, minutes])
-  return { points, cadence: history.data?.bucketMs, error: history.error, refresh: history.refresh }
+  }, [history.data, live.points, minutes, end])
+  return {
+    points, cadence: history.data?.bucketMs, error: history.error, refresh: history.refresh,
+    loading: history.loading, bounds: end == null ? undefined : [end - minutes * 60_000, end] as const,
+  }
 }
 function Range({ minutes, change }: { minutes: number; change: (minutes: number) => void }) {
   return <select aria-label="Chart time range" className="range" value={minutes} onChange={event => change(Number(event.target.value))}>
@@ -31,36 +50,42 @@ function Range({ minutes, change }: { minutes: number; change: (minutes: number)
   </select>
 }
 export function Dashboard({ live }: { live: Live }) {
-  const [minutes, setMinutes] = useState(60)
+  const [minutes, setMinutes] = useState(15)
+  const [group, setGroup] = useState<keyof typeof chartGroups>('Traffic')
   const series = useSeries({}, live, minutes)
   const metric = live.sample?.global?.values
+  const ready = live.status === 'live' ? live.sample?.ready : undefined
+  const HealthIcon = ready === false ? TriangleAlert : Activity
   return <>
-    <div className="page-heading"><div><h1>Overview</h1><p>Broker health, traffic and storage in one place.</p></div>
-      <div className="heading-actions"><LiveStatus status={live.status} /><Range minutes={minutes} change={setMinutes} /></div>
+    <div className="page-heading"><div><h1>Overview</h1></div>
+      <a className="button secondary" href="#queues">Browse queues <ArrowRight size={16} aria-hidden /></a>
     </div>
-    <div className="health-strip"><div className="health-icon"><Activity size={21} /></div>
-      <div><strong>{live.sample ? live.sample.ready ? 'Broker ready' : 'Broker not ready' : 'Waiting for broker'}</strong>
-        <p>{live.sample ? `Last update at ${timestamp(live.sample.timeMs)}` : 'The console is opening a live connection.'}</p></div>
-      <div className="health-version"><span>Storage</span><strong>SQLite WAL</strong></div>
+    <div className={`health-strip ${ready === true ? 'healthy' : ready === false ? 'unhealthy' : 'unknown'}`}>
+      <div className="health-icon"><HealthIcon size={21} aria-hidden /></div>
+      <div className="health-copy"><strong>{ready === true ? 'Broker ready' : ready === false ? 'Broker not ready' : 'Waiting for broker'}</strong>
+        <p>{live.sample ? `Last signal ${timestamp(live.sample.timeMs)}` : 'Waiting for the first telemetry sample.'}</p></div>
+      <LiveStatus status={live.status} />
     </div>
-    <div className="metrics-grid">
+    <div className="metrics-grid metric-band" aria-label="Broker metrics">
       <Metric label="Published" value={metric?.['messages.created/s']} unit="/s" icon={<ArrowUpRight size={17} />} />
       <Metric label="Completed" value={metric?.['deliveries.completed/s']} unit="/s" icon={<ShieldCheck size={17} />} />
       <Metric label="HTTP p95" value={metric?.['http.request.duration.p95Ms']} unit="ms" icon={<Clock3 size={17} />} />
       <Metric label="Storage channel" value={metric?.['storage.channel.used']} unit="/ 32" icon={<Layers3 size={17} />} />
     </div>
-    {series.error && <Notice message="Historical samples are temporarily unavailable. Live data can still appear." />}
-    <Suspense fallback={<Empty text="Loading diagrams…" />}><div className="chart-grid">
-      <Chart title="Message throughput" description="Published, received and completed per second" series={throughput} {...series} />
-      <Chart title="HTTP & storage latency" description="Histogram upper-bound estimates in milliseconds" series={latency} {...series} />
-      <Chart title="Retries & errors" description="Retry, lease loss and rejection signals per second" series={activity} {...series} />
-      <Chart title="Storage pressure" description="Channel occupancy, including reserved capacity"
-        series={[{ key: 'storage.channel.used', label: 'Slots in use' }]} {...series} />
-      <Chart title="HTTP & webhook traffic" description="Requests, rejections and delivery attempts per second"
-        series={httpTraffic} {...series} />
-      <Chart title="Lease & publish activity" description="Lease renewals, abandons and deduplication per second"
-        series={settlements} {...series} />
-    </div></Suspense>
+    <section className="telemetry-area" aria-label="Broker telemetry">
+      <div className="section-toolbar">
+        <div className="segmented" role="group" aria-label="Telemetry category">
+          {(Object.keys(chartGroups) as (keyof typeof chartGroups)[]).map(label =>
+            <button type="button" className={group === label ? 'selected' : ''} aria-pressed={group === label}
+              key={label} onClick={() => setGroup(label)}>{label}</button>)}
+        </div>
+        <Range minutes={minutes} change={setMinutes} />
+      </div>
+      {series.error && <Notice message="Historical samples are temporarily unavailable. Live samples may still be available." />}
+      <Suspense fallback={<Empty text="Loading diagrams…" />}><div className="chart-grid dashboard-charts">
+        {chartGroups[group].map(chart => <Chart key={chart.title} {...chart} {...series} />)}
+      </div></Suspense>
+    </section>
   </>
 }
 
@@ -74,54 +99,75 @@ function initial(kind: Kind, namespace: string): Resource {
   return { kind, namespace, name: '', topic: kind === 'subscription' ? '' : undefined, filters: kind === 'subscription' ? ['*'] : [] }
 }
 
-export function Resources({ kind, auth }: { kind: Kind; auth: Auth }) {
-  const [namespace, setNamespace] = useState('')
-  const [after, setAfter] = useState<string>()
-  const [selected, setSelected] = useState<Resource>()
+const resourcePages: Record<Kind, string> = {
+  namespace: 'namespaces', queue: 'queues', topic: 'topics', subscription: 'subscriptions',
+}
+const resourceIcons = { namespace: Box, queue: ListTodo, topic: GitBranch, subscription: Layers3 }
+
+function resourceLink(kind: Kind, namespace: string, name?: string, topic?: string, filter?: string) {
+  return path('#' + resourcePages[kind], { namespace, name, topic, filter })
+}
+
+export function Resources({ kind, auth, params }: { kind: Kind; auth: Auth; params: URLSearchParams }) {
+  const namespace = kind === 'namespace' ? '' : params.get('namespace') ?? ''
+  const name = params.get('name')
+  const topic = params.get('topic') ?? undefined
+  if (kind !== 'namespace' && name && namespace && (kind !== 'subscription' || topic)) {
+    const resource = { kind, namespace, name, topic, filters: [] }
+    return <ResourceDetail key={params.toString()} resource={resource} auth={auth} listNamespace={params.get('filter') ?? ''} />
+  }
+  return <ResourceCatalog key={namespace} kind={kind} auth={auth} namespace={namespace} />
+}
+
+function ResourceCatalog({ kind, auth, namespace }: { kind: Kind; auth: Auth; namespace: string }) {
+  const [namespaceInput, setNamespaceInput] = useState(namespace)
+  const [cursors, setCursors] = useState<string[]>([])
   const [editor, setEditor] = useState<{ resource: Resource; mode: 'create' | 'update' | 'delete' }>()
   const [message, setMessage] = useState('')
-  const list = useLoad<Page<Resource>>(path('/resources', { kind, namespace: namespace || undefined, after }))
-  const namespaces = useLoad<Page<Resource>>('/resources?kind=namespace')
+  const list = useLoad<Page<Resource>>(path('/resources', { kind, namespace, after: cursors.at(-1) }))
+  const namespaces = useLoad<Page<Resource>>(kind === 'namespace' ? null : '/resources?kind=namespace')
   const [title, description] = groups[kind]
-  if (selected && selected.kind !== 'namespace') {
-    return <><Button onClick={() => setSelected(undefined)} variant="ghost"><ArrowLeft size={16} /> {title}</Button>
-      <ResourceDetail key={`${selected.namespace}/${selected.topic}/${selected.name}`} resource={selected} auth={auth} /></>
-  }
+  const ResourceIcon = resourceIcons[kind]
   return <>
     <div className="page-heading"><div><h1>{title}</h1><p>{description}</p></div><div className="heading-actions">
-      <Refresh run={list.refresh} />
+      <Refresh run={list.refresh} busy={list.loading || list.refreshing} />
       {auth.role === 'admin' && <Button variant="primary" onClick={() => setEditor({ resource: initial(kind, namespace), mode: 'create' })}>
         <Plus size={17} /> New {kind}
       </Button>}
     </div></div>
     <Notice message={message} success />
     <Notice message={list.error} />
-    <section className="panel data-panel">
-      <div className="table-toolbar">
-        <h2>{title}</h2>
-        {kind !== 'namespace' && <div className="toolbar-field"><label htmlFor="namespace-filter">Namespace</label>
-          <input id="namespace-filter" list="resource-namespaces" placeholder="All namespaces" value={namespace}
-            onChange={event => { setNamespace(event.target.value); setAfter(undefined) }} />
-          <datalist id="resource-namespaces">{namespaces.data?.items.map(item => <option key={item.name} value={item.name} />)}</datalist>
-        </div>}
-      </div>
+    <section className="panel data-panel" aria-label={title} aria-busy={list.loading}>
+      {kind !== 'namespace' && <form className="table-toolbar resource-filter" onSubmit={event => {
+        event.preventDefault()
+        window.location.hash = resourceLink(kind, namespaceInput.trim())
+      }}>
+        <Field label="Namespace"><input list="resource-namespaces" placeholder="All namespaces" value={namespaceInput}
+          onChange={event => setNamespaceInput(event.target.value)} /></Field>
+        <datalist id="resource-namespaces">{namespaces.data?.items.map(item => <option key={item.name} value={item.name} />)}</datalist>
+        <Button type="submit"><Search size={15} aria-hidden /> Filter</Button>
+        {namespace && <a className="button ghost" href={resourceLink(kind, '')}>Clear namespace</a>}
+      </form>}
       {list.loading ? <Empty text="Loading resources…" /> : list.data?.items.length ? <div className="table-wrap">
         <table><thead><tr><th>Name</th>{kind !== 'namespace' && <th>Namespace</th>}
           {kind === 'subscription' && <><th>Topic</th><th>Filters</th></>}<th>Actions</th></tr></thead>
-          <tbody>{list.data.items.map(resource => <tr key={`${resource.namespace}/${resource.topic}/${resource.name}`}>
-            <td><button className="table-link" onClick={() => resource.kind === 'namespace'
-              ? window.location.assign('#queues') : setSelected(resource)}><Box size={16} />{resource.name}</button></td>
-            {kind !== 'namespace' && <td className="mono">{resource.namespace}</td>}
-            {kind === 'subscription' && <><td>{resource.topic}</td><td>{resource.filters.join(', ')}</td></>}
-            <td><div className="row-actions">
-              {kind !== 'namespace' && <Button variant="ghost" onClick={() => setSelected(resource)}>Inspect <ArrowUpRight size={14} /></Button>}
-              {auth.role === 'admin' && kind === 'subscription' && <Button variant="ghost" onClick={() => setEditor({ resource, mode: 'update' })}>Edit filters</Button>}
-              {auth.role === 'admin' && <Button variant="ghost" onClick={() => setEditor({ resource, mode: 'delete' })}><Trash2 size={15} /> Delete</Button>}
-            </div></td>
-          </tr>)}</tbody></table>
-      </div> : <Empty text={`No ${title.toLowerCase()} match this view.`} />}
-      <div className="pager">{after && <Button onClick={() => setAfter(undefined)}>First page</Button>}
-        <Next cursor={list.data?.nextAfter} move={setAfter} /></div>
+          <tbody>{list.data.items.map(resource => {
+            const url = resource.kind === 'namespace' ? resourceLink('queue', resource.name)
+              : resourceLink(kind, resource.namespace, resource.name, resource.topic, namespace)
+            return <tr key={`${resource.namespace}/${resource.topic}/${resource.name}`}>
+              <td><a className="table-link" href={url}><ResourceIcon size={16} aria-hidden />{resource.name}</a></td>
+              {kind !== 'namespace' && <td className="mono">{resource.namespace}</td>}
+              {kind === 'subscription' && <><td>{resource.topic}</td><td>{resource.filters.join(', ')}</td></>}
+              <td><div className="row-actions">
+                <a className="button ghost" href={url}>{kind === 'namespace' ? 'Browse queues' : 'Inspect'} <ArrowUpRight size={14} aria-hidden /></a>
+                {auth.role === 'admin' && kind === 'subscription' && <Button variant="ghost" onClick={() => setEditor({ resource, mode: 'update' })}>Edit filters</Button>}
+                {auth.role === 'admin' && <Button variant="ghost" onClick={() => setEditor({ resource, mode: 'delete' })}><Trash2 size={15} aria-hidden /> Delete</Button>}
+              </div></td>
+            </tr>
+          })}</tbody></table>
+      </div> : !list.error && <Empty text={namespace ? `No ${title.toLowerCase()} in ${namespace}.` : `No ${title.toLowerCase()} yet.`} />}
+      {(list.data || cursors.length > 0) && <Pager cursors={cursors} next={list.data?.nextAfter} update={setCursors}
+        loading={list.loading || list.refreshing} count={list.data?.items.length} />}
     </section>
     {editor && <ResourceEditor {...editor} auth={auth} close={() => setEditor(undefined)}
       saved={() => { setMessage(`Resource ${editor.mode === 'delete' ? 'deleted' : 'saved'}.`); list.refresh(); setEditor(undefined) }} />}
@@ -163,94 +209,186 @@ function ResourceEditor({ resource, mode, auth, close, saved }: { resource: Reso
   </Modal>
 }
 
-function ResourceDetail({ resource, auth }: { resource: Resource; auth: Auth }) {
+const oldest = [{ key: 'oldestMs', label: 'Age (ms)' }]
+
+function ResourceDetail({ resource, auth, listNamespace }: { resource: Resource; auth: Auth; listNamespace: string }) {
   const scope = scopeFor(resource)
   const live = useLive(scope)
-  const [minutes, setMinutes] = useState(60)
+  const [minutes, setMinutes] = useState(15)
   const series = useSeries(scope, live, minutes)
   const counts = live.sample?.target
   return <>
-    <div className="page-heading"><div><h1>{resource.name}</h1><p>{resource.namespace} / {resource.topic ? resource.topic + ' / ' : ''}{resource.kind}</p></div>
-      <div className="heading-actions"><LiveStatus status={live.status} /><Range minutes={minutes} change={setMinutes} /></div>
+    <nav className="resource-path" aria-label="Resource path">
+      <a href={resourceLink(resource.kind, listNamespace)}>{groups[resource.kind][0]}</a>
+      <ChevronRight size={15} aria-hidden />
+      <a href={resourceLink('queue', resource.namespace)}>{resource.namespace}</a>
+      {resource.topic && <><ChevronRight size={15} aria-hidden />
+        <a href={resourceLink('topic', resource.namespace, resource.topic)}>{resource.topic}</a></>}
+    </nav>
+    <div className="page-heading"><h1>{resource.name}</h1>
+      <div className="heading-actions">
+        <Button onClick={() => document.getElementById('broker-results')?.focus()}>
+          Browse messages <ArrowDownToLine size={15} aria-hidden />
+        </Button>
+        <a className="button secondary" href={path('#dead-letters', { namespace: resource.namespace,
+          kind: resource.kind === 'topic' ? undefined : scope.kind,
+          name: resource.kind === 'topic' ? undefined : scope.name, subscription: scope.subscription })}>
+          {resource.kind === 'topic' ? 'Namespace dead letters' : 'View dead letters'} <ArrowRight size={16} aria-hidden />
+        </a>
+      </div>
     </div>
-    <div className="metrics-grid">
+    <div className="metrics-grid metric-band" aria-label="Delivery totals">
       <Metric label="Pending" value={counts?.pending} icon={<Layers3 size={17} />} />
       <Metric label="Ready" value={counts?.ready} icon={<Gauge size={17} />} />
       <Metric label="Leased" value={counts?.leased} icon={<Clock3 size={17} />} />
       <Metric label="Dead letters" value={counts?.deadLettered} icon={<Radio size={17} />} />
     </div>
-    <Suspense fallback={<Empty text="Loading diagrams…" />}><div className="chart-grid">
-      <Chart title="Backlog over time" description="Pending, ready, leased and dead-lettered deliveries" series={backlog} {...series} />
-      <Chart title="Oldest pending delivery" description="Time since acceptance in milliseconds"
-        series={[{ key: 'oldestMs', label: 'Age (ms)' }]} {...series} />
-    </div></Suspense>
-    {series.error && <Notice message="Historical samples are temporarily unavailable." />}
+    <section className="telemetry-area" aria-label="Resource telemetry">
+      <div className="section-toolbar">
+        <h2>Delivery activity</h2>
+        <div className="heading-actions"><LiveStatus status={live.status} /><Range minutes={minutes} change={setMinutes} /></div>
+      </div>
+      {series.error && <Notice message="Historical samples are temporarily unavailable." />}
+      <Suspense fallback={<Empty text="Loading diagrams…" />}><div className="chart-grid resource-charts">
+        <Chart title="Backlog over time" description="Pending, ready, leased and dead-lettered deliveries" series={backlog} {...series} />
+        <Chart title="Oldest pending delivery" description="Time since acceptance in milliseconds" series={oldest} {...series} />
+      </div></Suspense>
+    </section>
     <Messages scope={scope} auth={auth} />
   </>
 }
 
-export function DeadLetters({ auth }: { auth: Auth }) {
-  const [namespace, setNamespace] = useState('')
+export function DeadLetters({ auth, params }: { auth: Auth; params: URLSearchParams }) {
+  const namespace = params.get('namespace') ?? ''
+  const kind = params.get('kind') ?? undefined
+  const name = params.get('name') ?? undefined
+  const subscription = params.get('subscription') ?? undefined
+  const target = kind === 'subscription' && subscription ? `${name}/${subscription}` : name
+  const [namespaceInput, setNamespaceInput] = useState(namespace)
   return <>
-    <div className="page-heading"><div><h1>Dead letters</h1><p>Inspect terminal failures and send a fresh delivery to the same target.</p></div>
-      <Field label="Namespace"><input value={namespace} placeholder="All namespaces" onChange={event => setNamespace(event.target.value)} /></Field>
+    <div className="page-heading"><div><h1>Dead letters</h1><p>Inspect terminal failures and redrive deliveries.</p></div>
+      <form className="heading-actions" onSubmit={event => {
+        event.preventDefault()
+        window.location.hash = path('#dead-letters', { namespace: namespaceInput.trim() })
+      }}>
+        <Field label="Namespace"><input value={namespaceInput} placeholder="All namespaces" onChange={event => setNamespaceInput(event.target.value)} /></Field>
+        <Button type="submit">Filter</Button>
+      </form>
     </div>
-    <Messages key={namespace} scope={{ namespace: namespace || undefined }} auth={auth} dead />
+    {target && <div className="scope-banner"><span>Target <strong>{namespace} / {target}</strong></span>
+      <a className="button ghost" href={path('#dead-letters', { namespace })}>All dead letters in {namespace}</a>
+    </div>}
+    <Messages key={params.toString()} scope={{ namespace: namespace || undefined, kind, name, subscription }} auth={auth} dead />
   </>
 }
 
+const emptyFilters = { subject: '', id: '', state: '', from: '', to: '' }
+const deliveryStates = ['ready', 'delayed', 'available', 'leased', 'expired_lease', 'completed', 'dead_lettered', 'ttl_due']
+const dateResult = (value: string) => value ? new Date(value).getTime() : undefined
+
 function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dead?: boolean }) {
-  const [filters, setFilters] = useState({ subject: '', id: '', state: '', from: '', to: '' })
-  const [applied, setApplied] = useState(filters)
-  const [before, setBefore] = useState<string>()
+  const [filters, setFilters] = useState(emptyFilters)
+  const [applied, setApplied] = useState(emptyFilters)
+  const [advanced, setAdvanced] = useState(false)
+  const [cursors, setCursors] = useState<string[]>([])
   const [selected, setSelected] = useState<Item>()
   const [follow, setFollow] = useState(true)
   const [replay, setReplay] = useState<string>()
   const [notice, setNotice] = useState('')
-  const date = (value: string) => value ? new Date(value).getTime() : undefined
-  const list = useLoad<Page<Item>>(path('/messages', { ...scope, before, subject: applied.subject,
-    id: applied.id, state: dead ? 'dead_lettered' : applied.state, fromMs: date(applied.from), toMs: date(applied.to) }))
+  const [filterError, setFilterError] = useState('')
+  const topic = scope.kind === 'topic'
+  const firstPage = !cursors.length
+  const following = follow && firstPage && !selected && !replay
+  const list = useLoad<Page<Item>>(path('/messages', { ...scope, before: cursors.at(-1), subject: applied.subject,
+    id: applied.id, state: dead ? 'dead_lettered' : applied.state, fromMs: dateResult(applied.from), toMs: dateResult(applied.to) }))
+
   useEffect(() => {
-    if (!follow || before || selected) return
-    const timer = window.setInterval(list.refresh, 10000)
-    return () => clearInterval(timer)
-  }, [follow, before, selected, list.refresh])
-  return <section className="panel data-panel">
-    <div className="table-toolbar"><div><h2>{scope.kind === 'topic' ? 'Published messages' : 'Deliveries'}</h2>
-      {list.loading && <small>Loading page…</small>}</div>
-      <div className="heading-actions"><label className="check"><input type="checkbox" checked={follow} onChange={event => setFollow(event.target.checked)} /> Live first page</label>
-        <Refresh run={list.refresh} /></div>
+    if (!following) return
+    const refreshVisible = () => { if (!document.hidden) list.refresh() }
+    const timer = window.setInterval(refreshVisible, 10000)
+    document.addEventListener('visibilitychange', refreshVisible)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', refreshVisible)
+    }
+  }, [following, list.refresh])
+
+  function submitFilters(event: FormEvent) {
+    event.preventDefault()
+    if (filters.from && filters.to && new Date(filters.from) > new Date(filters.to)) {
+      setFilterError('The start of the acceptance range must be before its end.')
+      return
+    }
+    setFilterError('')
+    setCursors([])
+    setApplied({ ...filters, subject: filters.subject.trim() })
+  }
+
+  const setFilter = (key: keyof typeof filters, value: string) => setFilters({ ...filters, [key]: value })
+  const filtered = Object.values(applied).some(Boolean)
+  const hasDraft = Object.values(filters).some(Boolean)
+  const labels = {
+    id: topic ? 'Message ID' : 'Delivery ID', subject: 'Subject', state: 'State',
+    from: 'Accepted after', to: 'Accepted before',
+  }
+  return <section className="panel data-panel messages" aria-label={topic ? 'Published messages' : 'Deliveries'} aria-busy={list.loading}>
+    <div className="table-toolbar">
+      <div><h2 id="broker-results" tabIndex={-1}>{topic ? 'Published messages' : 'Deliveries'}</h2>
+        <p>{follow && !firstPage ? 'Auto-refresh resumes on the first page.' : 'Newest entries first'}</p>
+      </div>
+      <div className="heading-actions"><label className="check"><input type="checkbox" checked={follow}
+        onChange={event => setFollow(event.target.checked)} /> Live first page</label>
+        <Refresh run={list.refresh} busy={list.loading || list.refreshing} /></div>
     </div>
-    <form className="filter-grid message-filters" onSubmit={event => { event.preventDefault(); setBefore(undefined); setApplied(filters) }}>
-      <Field label={scope.kind === 'topic' ? 'Message ID' : 'Delivery ID'}><input inputMode="numeric" pattern="[0-9]*" value={filters.id}
-        onChange={event => setFilters({ ...filters, id: event.target.value })} /></Field>
-      <Field label="Subject prefix"><input value={filters.subject} onChange={event => setFilters({ ...filters, subject: event.target.value })} /></Field>
-      {!dead && <Field label="State"><select value={filters.state} onChange={event => setFilters({ ...filters, state: event.target.value })}>
-        <option value="">All states</option>{['ready', 'delayed', 'available', 'leased', 'expired_lease', 'completed', 'dead_lettered', 'ttl_due'].map(value =>
-          <option value={value} key={value}>{value.replaceAll('_', ' ')}</option>)}</select></Field>}
-      <Field label="Accepted after"><input type="datetime-local" value={filters.from}
-        onChange={event => setFilters({ ...filters, from: event.target.value })} /></Field>
-      <Field label="Accepted before"><input type="datetime-local" value={filters.to}
-        onChange={event => setFilters({ ...filters, to: event.target.value })} /></Field>
-      <Button type="submit">Apply filters</Button>
+    <form className="message-filters" onSubmit={submitFilters}>
+      <div className="filter-grid">
+        <Field label={labels.id}><input inputMode="numeric" pattern="[0-9]*" placeholder="Exact ID" value={filters.id}
+          onChange={event => setFilter('id', event.target.value)} /></Field>
+        <Field label="Subject prefix"><input value={filters.subject} placeholder="e.g. orders."
+          onChange={event => setFilter('subject', event.target.value)} /></Field>
+        {!dead && <Field label="State"><select value={filters.state} onChange={event => setFilter('state', event.target.value)}>
+          <option value="">All states</option>{deliveryStates.map(value =>
+            <option value={value} key={value}>{value.replaceAll('_', ' ')}</option>)}</select></Field>}
+        <button type="button" className="button secondary" aria-expanded={advanced} aria-controls="delivery-date-fields"
+          onClick={() => setAdvanced(!advanced)}><SlidersHorizontal size={15} aria-hidden /> Dates</button>
+        <Button type="submit" variant="primary">Apply filters</Button>
+        {(filtered || hasDraft) && <Button variant="ghost" onClick={() => {
+          setFilters(emptyFilters); setApplied(emptyFilters); setCursors([]); setFilterError('')
+        }}>Clear filters</Button>}
+      </div>
+      <div id="delivery-date-fields" hidden={!advanced}>
+        <div className="filter-grid date-filters">
+          <Field label={labels.from}><input type="datetime-local" value={filters.from}
+            onChange={event => setFilter('from', event.target.value)} /></Field>
+          <Field label={labels.to}><input type="datetime-local" value={filters.to}
+            onChange={event => setFilter('to', event.target.value)} /></Field>
+        </div>
+      </div>
+      {filtered && <ul className="filter-summary" aria-label="Applied filters">
+        {(Object.keys(applied) as (keyof typeof applied)[]).filter(key => applied[key]).map(key =>
+          <li key={key}>{labels[key]} <strong>{key === 'from' || key === 'to' ? timestamp(dateResult(applied[key]))
+            : key === 'state' ? applied[key].replaceAll('_', ' ') : applied[key]}</strong></li>)}
+      </ul>}
     </form>
-    <Notice message={list.error} /><Notice message={notice} success />
+    <Notice message={filterError || list.error} /><Notice message={notice} success />
     {list.data?.items.length ? <div className="table-wrap"><table>
-      <thead><tr><th>ID</th><th>Subject</th><th>State</th><th>{scope.kind === 'topic' ? 'Deliveries' : 'Attempt'}</th><th>Accepted</th>{dead && <th>Reason</th>}<th>Action</th></tr></thead>
+      <thead><tr><th>ID</th><th>Subject</th>{dead && <th>Target</th>}<th>State</th><th>{topic ? 'Deliveries' : 'Attempt'}</th><th>Accepted</th>{dead && <th>Reason</th>}<th>Actions</th></tr></thead>
       <tbody>{list.data.items.map(item => <tr key={item.deliveryId ?? item.messageId}>
         <td className="mono">#{item.deliveryId ?? item.messageId}</td>
-        <td><button className="table-link" onClick={() => setSelected(item)}>{item.subject}</button></td>
+        <td><button className="table-link subject-link" onClick={() => setSelected(item)}>{item.subject}</button></td>
+        {dead && <td className="mono">{item.namespace} / {item.target}{item.subscription && `/${item.subscription}`}</td>}
         <td><Status value={item.status} /></td><td>{item.attempt ?? item.deliveryCount ?? '—'}</td>
         <td>{timestamp(item.acceptedAtMs)}</td>{dead && <td>{item.reason?.replaceAll('_', ' ')}</td>}
         <td><div className="row-actions">
           <Button variant="ghost" onClick={() => setSelected(item)}>View</Button>
           {item.deliveryId && item.state === 'dead_lettered' && auth.role !== 'viewer' &&
-            <Button variant="ghost" onClick={() => setReplay(item.deliveryId)}><RotateCcw size={14} /> Redrive</Button>}
+            <Button variant="ghost" onClick={() => setReplay(item.deliveryId)}><RotateCcw size={14} aria-hidden /> Redrive</Button>}
         </div></td>
-      </tr>)}</tbody></table></div> : !list.loading && <Empty text="No matching messages or deliveries." />}
-    <div className="pager">{before && <Button onClick={() => setBefore(undefined)}>First page</Button>}
-      <Next cursor={list.data?.nextBefore} move={setBefore} /></div>
-    {selected && <MessageDialog key={selected.messageId} id={selected.messageId} auth={auth} close={() => setSelected(undefined)} />}
+      </tr>)}</tbody></table></div> : list.loading ? <Empty text="Loading messages…" />
+      : !list.error && <Empty text={filtered ? 'No entries match the applied filters.' : dead ? 'No dead letters in this scope.' : 'No entries in this resource yet.'} />}
+    {(list.data || cursors.length > 0) && <Pager cursors={cursors} next={list.data?.nextBefore} update={setCursors}
+      loading={list.loading || list.refreshing} count={list.data?.items.length} />}
+    {selected && <MessageDialog key={selected.messageId} item={selected} auth={auth} close={() => setSelected(undefined)} />}
     {replay && <Redrive id={replay} auth={auth} close={() => setReplay(undefined)}
       saved={message => { setNotice(message); setReplay(undefined); list.refresh() }} />}
   </section>
@@ -269,43 +407,76 @@ function decodePayload(message: Message): { bytes: Uint8Array<ArrayBuffer>; text
   }
   return { bytes, mode: 'Binary' }
 }
-function MessageDialog({ id, auth, close }: { id: string; auth: Auth; close: () => void }) {
-  const [payload, setPayload] = useState(false)
-  const [before, setBefore] = useState<string>()
-  const data = useLoad<Message>(path(`/messages/${id}`, { payload: payload ? 'true' : undefined, before }))
-  const message = data.data
-  const body = message ? decodePayload(message) : null
+function MessageDialog({ item, auth, close }: { item: Item; auth: Auth; close: () => void }) {
+  const [reveal, setReveal] = useState(false)
+  const [cursors, setCursors] = useState<string[]>([])
+  const [copied, setCopied] = useState(false)
+  const [copyError, setCopyError] = useState('')
+  const route = `/messages/${item.messageId}`
+  const metadata = useLoad<Message>(route)
+  const page = useLoad<Message>(cursors.length ? path(route, { before: cursors.at(-1) }) : null)
+  const payload = useLoad<Message>(reveal && auth.role !== 'viewer' ? path(route, { payload: 'true' }) : null)
+  const message = metadata.data
+  const deliveries = cursors.length ? page.data : message
+  const body = useMemo(() => payload.data ? decodePayload(payload.data) : null, [payload.data])
   const download = () => {
     if (!body) return
     const url = URL.createObjectURL(new Blob([body.bytes], { type: 'application/octet-stream' }))
-    const link = document.createElement('a'); link.href = url; link.download = `spool-message-${id}.bin`; link.click()
+    const link = document.createElement('a'); link.href = url; link.download = `spool-message-${item.messageId}.bin`; link.click()
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
-  return <Modal title={`Message #${id}`} close={close}>
-    <Notice message={data.error} />
-    {data.loading && <Empty text="Loading message…" />}
+  async function copyPayload() {
+    if (body?.text == null) return
+    setCopyError('')
+    try { await navigator.clipboard.writeText(body.text); setCopied(true) }
+    catch { setCopyError('Clipboard access is unavailable. Select the text or download the payload.') }
+  }
+  return <Modal title={`Message #${item.messageId}`} close={close} drawer>
+    <div className="message-overview">
+      <div><h3>{item.subject}</h3>
+        <p>{item.namespace} / {item.target}{item.subscription && ` / ${item.subscription}`}</p></div>
+      <Status value={item.status} />
+    </div>
+    <Notice message={metadata.error} />
+    {metadata.loading && <Empty text="Loading message…" />}
     {message && <>
-      <dl className="definition">
-        {Object.entries({ Subject: message.subject, Namespace: message.namespace, 'Content type': message.contentType,
-          Accepted: timestamp(message.acceptedAtMs), Expires: timestamp(message.expiresAtMs), 'TTL (ms)': message.ttlMs,
-          Correlation: message.correlationId, Deduplication: message.deduplicationKey }).map(([label, value]) =>
-          <div key={label}><dt>{label}</dt><dd>{value ?? '—'}</dd></div>)}
+      <dl className="definition message-definition">
+        {Object.entries({ 'Content type': message.contentType, Accepted: timestamp(message.acceptedAtMs),
+          Expires: message.expiresAtMs && timestamp(message.expiresAtMs), 'TTL (ms)': message.ttlMs,
+          Correlation: message.correlationId, Deduplication: message.deduplicationKey }).filter(([, value]) => value != null)
+          .map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
       </dl>
-      {message.headers.length > 0 && <details><summary>Headers</summary><pre className="payload">{JSON.stringify(message.headers, null, 2)}</pre></details>}
-      <h3>Delivery history</h3>
-      <div className="table-wrap"><table><thead><tr><th>ID</th><th>Target</th><th>State</th><th>Attempt</th><th>Lease / completion</th></tr></thead>
-        <tbody>{message.deliveries.map(delivery => <tr key={delivery.id}>
-          <td className="mono">#{delivery.id}</td><td>{delivery.target}{delivery.subscription ? '/' + delivery.subscription : ''}</td>
-          <td><Status value={delivery.state} />{delivery.reason && <small>{delivery.reason}</small>}</td><td>{delivery.attempt}</td>
-          <td>{timestamp(delivery.leaseExpiresAtMs ?? delivery.completedAtMs ?? delivery.deadLetteredAtMs)}
-            {delivery.leaseOwner && <small>{delivery.leaseOwner}</small>}</td>
-        </tr>)}</tbody></table></div>
-      <Next cursor={message.nextBefore} move={setBefore} />
-      <div className="payload-head"><h3>Payload</h3>
-        {body ? <Button onClick={download}><ArrowDownToLine size={15} /> Download bytes</Button>
-          : auth.role !== 'viewer' && <Button onClick={() => setPayload(true)}>Show payload</Button>}</div>
-      {body ? body.text != null ? <pre className="payload">{body.text}</pre> : <p>{body.mode} · {body.bytes.length} bytes</p> :
-        auth.role === 'viewer' ? <p>Payload access requires the Operator role.</p> : null}
+      {message.headers.length > 0 && <details className="drawer-section"><summary>Headers ({message.headers.length})</summary>
+        <pre className="payload">{JSON.stringify(message.headers, null, 2)}</pre></details>}
+      <section className="drawer-section" aria-label="Payload">
+        <div className="payload-head"><div><h3>Payload</h3>{body && <p>{body.mode} · {body.bytes.length.toLocaleString()} bytes</p>}</div>
+          <div className="row-actions">
+            {body ? <>
+              {body.text != null && navigator.clipboard && <Button onClick={() => void copyPayload()}><Copy size={15} aria-hidden /> {copied ? 'Copied' : 'Copy text'}</Button>}
+              <Button onClick={download}><ArrowDownToLine size={15} aria-hidden /> Download bytes</Button>
+            </> : auth.role !== 'viewer' && <Button disabled={payload.loading} onClick={() => reveal ? payload.refresh() : setReveal(true)}>
+              {payload.loading ? 'Loading payload…' : 'Show payload'}
+            </Button>}
+          </div>
+        </div>
+        <Notice message={payload.error || copyError} />
+        {body?.text != null && <pre className="payload" tabIndex={0} aria-label="Payload text">{body.text}</pre>}
+        {auth.role === 'viewer' && <p>Payload access requires the Operator role.</p>}
+      </section>
+      <section className="drawer-section" aria-label="Delivery history">
+        <h3>Delivery history</h3>
+        <Notice message={page.error} />
+        {page.loading && <Empty text="Loading deliveries…" />}
+        {deliveries && <div className="table-wrap"><table><thead><tr><th>ID</th><th>Target</th><th>State</th><th>Attempt</th><th>Lease / completion</th></tr></thead>
+          <tbody>{deliveries.deliveries.map(delivery => <tr key={delivery.id}>
+            <td className="mono">#{delivery.id}</td><td>{delivery.target}{delivery.subscription ? '/' + delivery.subscription : ''}</td>
+            <td><Status value={delivery.state} />{delivery.reason && <small>{delivery.reason.replaceAll('_', ' ')}</small>}</td><td>{delivery.attempt}</td>
+            <td>{timestamp(delivery.leaseExpiresAtMs ?? delivery.completedAtMs ?? delivery.deadLetteredAtMs)}
+              {delivery.leaseOwner && <small>{delivery.leaseOwner}</small>}</td>
+          </tr>)}</tbody></table></div>}
+        {(cursors.length > 0 || deliveries?.nextBefore) && <Pager cursors={cursors} next={deliveries?.nextBefore}
+          update={setCursors} loading={page.loading} count={deliveries?.deliveries.length} />}
+      </section>
     </>}
   </Modal>
 }

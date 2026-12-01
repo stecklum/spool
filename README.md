@@ -4,7 +4,7 @@
 
 SPOOL keeps background jobs and application events in a durable queue while your workers are busy, offline, or being redeployed. Run the broker in a single container, publish over HTTP, and process deliveries with a typed .NET client.
 
-[Quickstart](docs/quickstart.md) · [Broker console](docs/admin.md) · [Documentation](docs/README.md) · [Docker Hub](https://hub.docker.com/r/stecklum/spool) · [NuGet](https://www.nuget.org/packages/Spool.Client)
+[Quickstart](docs/quickstart.md) · [Broker console](docs/admin.md) · [Documentation](docs/README.md) · [Docker Hub](https://hub.docker.com/r/tstecklum/spool) · [NuGet](https://www.nuget.org/packages/Spool.Client)
 
 ## What can you build?
 
@@ -78,7 +78,7 @@ Open the [broker console](docs/admin.md) to watch throughput and backlog, follow
 
 | Artifact | Platform |
 | --- | --- |
-| `stecklum/spool` | Linux containers on amd64 and arm64 |
+| `tstecklum/spool` | Linux containers on amd64 and arm64 |
 | `Spool.Client` | .NET 10 |
 
 Run one broker per SQLite database. Configure application permissions per namespace with API keys or OAuth2 access tokens. Use the health endpoints to probe the process and storage, and enable OpenTelemetry exports if you operate a compatible backend. [Security](docs/security.md) · [Operations](docs/operations.md) · [Architecture and module index](docs/README.md)

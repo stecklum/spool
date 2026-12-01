@@ -32,7 +32,7 @@ docker run -d --name spool --restart unless-stopped --stop-timeout 60 \
   --mount type=volume,source=spool-data,target=/var/lib/spool \
   --mount "type=bind,source=$PWD/config,target=/etc/spool,readonly" \
   --mount "type=bind,source=$PWD/bootstrap.token,target=/run/secrets/spool_bootstrap,readonly" \
-  stecklum/spool:1.0.0-rc.1
+  tstecklum/spool:1.0.0-rc.1
 
 curl --fail --retry 10 --retry-connrefused --retry-delay 1 \
   http://127.0.0.1:3000/readyz

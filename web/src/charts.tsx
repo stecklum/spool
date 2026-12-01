@@ -1,20 +1,23 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import * as echarts from 'echarts/core'
 import { LineChart } from 'echarts/charts'
-import { AriaComponent, GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
+import { AriaComponent, GridComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import type { Point } from './api'
 import { number } from './api'
-
-echarts.use([LineChart, AriaComponent, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer])
 import type { Series } from './series'
-const colors = ['#078c78', '#4b61ce', '#b86b16', '#c14457', '#46636f']
 
-export default function Chart({ title, description, series, points, cadence = 5000 }: {
-  title: string; description: string; series: Series[]; points: Point[]; cadence?: number
+echarts.use([LineChart, AriaComponent, GridComponent, TooltipComponent, CanvasRenderer])
+const colors = ['#007f70', '#4158bf', '#a76216', '#a83555', '#486474']
+
+export default function Chart({ title, description, series, points, cadence = 5000, bounds, loading }: {
+  title: string; description: string; series: Series[]; points: Point[]; cadence?: number;
+  bounds?: readonly [number, number]; loading?: boolean;
 }) {
   const element = useRef<HTMLDivElement>(null)
   const instance = useRef<echarts.EChartsType | null>(null)
+  const [hidden, setHidden] = useState<string[]>([])
+  const selectedCount = series.filter(item => !hidden.includes(item.key)).length
   const hasData = points.some(point => series.some(({ key }) => point.values[key] != null))
   useEffect(() => {
     if (!hasData || !element.current) return
@@ -26,37 +29,50 @@ export default function Chart({ title, description, series, points, cadence = 50
   }, [hasData])
   useEffect(() => {
     if (!instance.current) return
-    const timestamps = points.map(point => point.timeMs)
+    const first = points[0]?.timeMs
+    const last = points.at(-1)?.timeMs
+    const loneSample = first != null && first === last
     instance.current.setOption({
       animation: false,
       aria: { enabled: true, label: { description: `${title}. ${description}` } },
-      color: colors,
-      grid: { left: 50, top: 38, right: 20, bottom: 36 },
+      grid: { left: 48, top: 12, right: 20, bottom: 32, outerBoundsMode: 'same' },
       tooltip: { trigger: 'axis', confine: true, valueFormatter: (value: unknown) =>
         typeof value === 'number' ? number.format(value) : 'No sample' },
-      legend: { top: 4, left: 4, textStyle: { color: '#526269', fontSize: 11 } },
       xAxis: { type: 'time', axisLabel: { color: '#627277', fontSize: 10 }, axisLine: { lineStyle: { color: '#d8e2df' } },
-        min: timestamps[0] === timestamps.at(-1) ? timestamps[0] - cadence : undefined,
-        max: timestamps[0] === timestamps.at(-1) ? timestamps[0] + cadence : undefined },
+        min: bounds?.[0] ?? (loneSample ? first - cadence : 'dataMin'),
+        max: bounds?.[1] ?? (loneSample ? last + cadence : 'dataMax') },
       yAxis: { type: 'value', min: 0, splitNumber: 4, axisLabel: { color: '#627277', fontSize: 10 },
         splitLine: { lineStyle: { color: '#e5ecea', type: 'dashed' } } },
-      series: series.map((item, index) => {
+      series: series.flatMap((item, index) => {
+        if (hidden.includes(item.key)) return []
         const data: (number | null)[][] = []
         points.forEach((point, position) => {
           const prior = points[position - 1]
           if (prior && point.timeMs - prior.timeMs > cadence * 2.5) data.push([point.timeMs - 1, null])
           data.push([point.timeMs, point.values[item.key] ?? null])
         })
-        return { name: item.label, type: 'line', data, connectNulls: false, symbol: 'circle',
-          showSymbol: data.length < 5, symbolSize: 5, lineStyle: { width: 2 },
-          areaStyle: index === 0 ? { opacity: 0.07 } : undefined }
+        return [{ id: item.key, name: item.label, type: 'line', data, connectNulls: false, symbol: 'circle',
+          showSymbol: data.length < 5, symbolSize: 5, lineStyle: { width: 2, color: colors[index] },
+          itemStyle: { color: colors[index] }, areaStyle: index === 0 ? { opacity: 0.08 } : undefined }]
       }),
-    }, true)
-  }, [title, description, series, points, cadence, hasData])
+    }, { replaceMerge: ['series'] })
+  }, [title, description, series, points, cadence, bounds, hasData, hidden])
   return <section className="panel chart" aria-label={title}>
     <header><h2>{title}</h2><p>{description}</p></header>
+    {hasData && <div className="chart-legend" role="group" aria-label={`${title} series`}>
+      {series.map((item, index) => {
+        const visible = !hidden.includes(item.key)
+        const latest = points.at(-1)?.values[item.key]
+        return <button type="button" key={item.key} aria-pressed={visible} disabled={visible && selectedCount === 1}
+          style={{ color: colors[index] }} onClick={() => setHidden(previous => visible
+            ? [...previous, item.key] : previous.filter(key => key !== item.key))}>
+          <span className="chart-swatch" aria-hidden /><span>{item.label}</span>
+          {latest != null && <strong>{number.format(latest)}</strong>}
+        </button>
+      })}
+    </div>}
     {hasData ? <div ref={element} className="chart-surface" role="img" aria-label={`${title} time series`} />
-      : <div className="chart-surface empty">Waiting for samples</div>}
+      : <div className="chart-surface empty">{loading ? 'Loading samples…' : 'No samples in this time range.'}</div>}
     {hasData && <details className="sample-details"><summary>Recent samples</summary><div className="table-wrap">
       <table><thead><tr><th>Time</th>{series.map(item => <th key={item.key}>{item.label}</th>)}</tr></thead>
         <tbody>{points.slice(-8).reverse().map(point => <tr key={point.timeMs}>
@@ -66,4 +82,3 @@ export default function Chart({ title, description, series, points, cadence = 50
     </details>}
   </section>
 }
-
