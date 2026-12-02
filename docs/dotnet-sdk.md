@@ -33,7 +33,7 @@ For a queue use `DeliveryTarget.Queue("jobs")`. For a topic consumer use `Delive
 
 ## Administration client
 
-`ISpoolAdministrationClient` and `SpoolAdministrationClient` use a separate origin and credential provider in the [federated profile](auth-profiles.md#federated-setup). Supply an `ICredentialProvider` that obtains a token for the management audience. Spool checks the assigned permission for each request. The legacy `BootstrapCredentialProvider` constructor remains available for legacy deployments.
+`ISpoolAdministrationClient` and `SpoolAdministrationClient` use a separate origin and credential provider in the [federated profile](auth-profiles.md#federated-setup). Supply an `ICredentialProvider` that obtains a token for the management audience. Spool checks the assigned permission for each request.
 
 ```csharp
 var managementCredentials = new OAuth2CredentialProvider(new OAuth2Options
@@ -50,7 +50,7 @@ await admin.CreateQueueAsync("demo", "jobs");
 
 `SignManagementAssertionAsync` is a `Func<CancellationToken, ValueTask<string>>` provided by your signing integration. Generate a fresh signed JWT for each callback with the configured client ID and the token endpoint as its audience. The `Resource` value instead identifies the management API for the access token being requested. [JWT bearer client authentication](https://www.rfc-editor.org/rfc/rfc7523) · [Resource indicators](https://www.rfc-editor.org/rfc/rfc8707)
 
-`PageOptions.After` accepts the previous page's `NextAfter`. The default page size is 50. In the legacy HTTP API, key creation returns `IssuedApiKey`. Store the value from `RevealApiKey()` in your secret store when it is issued. Later list calls return `ApiKeyInfo` only, with `ExpiresAt` when the key has a stored expiration. [HTTP administration endpoints](http-api.md#administration-endpoints)
+`PageOptions.After` accepts the previous page's `NextAfter`. The default page size is 50. The management API lists and creates queues, topics and subscriptions. Use `spoolctl` for namespace provisioning and application key lifecycle. [Management endpoints](http-api.md#administration-endpoints)
 
 ## Models and lease handles
 
@@ -72,7 +72,6 @@ Use a stable deduplication key to identify one business operation across retry a
 | Provider | Use |
 | --- | --- |
 | [`ApiKeyCredentialProvider`](../sdk/dotnet/Spool.Client/Authentication/Credentials.cs) | Application key issued by the broker. Suitable for a worker or producer with local SPOOL permissions. |
-| `BootstrapCredentialProvider` | Privileged credential for legacy administration. Register separately from the application's credential provider. |
 | [`OAuth2CredentialProvider`](../sdk/dotnet/Spool.Client/Authentication/OAuth2CredentialProvider.cs) | Client credentials against an HTTPS token endpoint. Set `TokenEndpoint`, `ClientId`, exactly one of `ClientSecret` and `ClientAssertionProvider`, and optional `Resource` or `Scope`. |
 | Custom `ICredentialProvider` | Return a Bearer value obtained from a separate credential source or identity-provider client. Use this when the provider requires an additional token request field such as `audience`. |
 
@@ -131,7 +130,7 @@ public sealed class ReportHandler : IMessageHandler<ReportJob>
 }
 ```
 
-`AddSpool` registers the operational client, publisher and selected credential provider as singletons. `AddConsumer` registers a hosted service and resolves its handler in a fresh async DI scope per delivery. Choose `UseApiKey`, `UseOAuth2` or `UseCredentials` for the operational client. When an application needs both clients, add `UseAdministration(managementAddress, managementCredentials)` to the builder. The legacy `UseAdministration(bootstrapToken)` overload continues to use the operational base address.
+`AddSpool` registers the operational client, publisher and selected credential provider as singletons. `AddConsumer` registers a hosted service and resolves its handler in a fresh async DI scope per delivery. Choose `UseApiKey`, `UseOAuth2` or `UseCredentials` for the operational client. When an application needs both clients, add `UseAdministration(managementAddress, managementCredentials)` to the builder.
 
 ## Transport and wire validation
 

@@ -19,25 +19,18 @@ SPOOL uses SQLite WAL on a persistent volume. It commits messages and their deli
 
 ## Start with one queue
 
-The [quickstart](docs/quickstart.md) starts the image with a persistent volume, provisions `demo/jobs`, and issues an application credential. Its baseline configuration is four environment variables.
+The [quickstart](docs/quickstart.md) runs SPOOL in the standalone profile with a persistent volume. Use `spoolctl` to provision `demo/jobs` over a private Unix socket and issue an expiring application key. Point the container at your profile configuration with `SPOOL_AUTH_CONFIG=/etc/spool/auth.toml`.
 
-```dotenv
-SPOOL_BIND_ADDR=0.0.0.0:3000
-SPOOL_ALLOW_REMOTE_BIND=1
-SPOOL_API_TOKEN_FILE=/run/secrets/spool_bootstrap
-SPOOL_TELEMETRY=off
-```
+The example publishes the broker port to loopback. For remote clients, put an HTTPS reverse proxy or load balancer of your choice in front of the broker. [Deployment and configuration](docs/configuration.md)
 
-The example binds the published port to loopback. For remote clients, put an HTTPS reverse proxy or load balancer of your choice in front of the broker. [Deployment and configuration](docs/configuration.md)
-
-For standalone deployments with expiring application keys or federated deployments with separate administrative access, see [Authentication profiles](docs/auth-profiles.md).
+Use the [federated profile](docs/auth-profiles.md#federated-setup) to connect an identity provider and expose the web console on a separate management origin.
 
 ## Publish and receive from .NET
 
 Install the prerelease in a .NET 10 project.
 
 ```sh
-dotnet add package Spool.Client --version 1.0.0-rc.1
+dotnet add package Spool.Client --version 1.0.0-rc.2
 ```
 
 With the quickstart queue and `SPOOL_CLIENT_API_KEY` set, this example publishes a job, receives it, and completes its lease. It uses a fresh key for each run. A real producer should persist and reuse the same key when retrying the same business request.
@@ -74,7 +67,7 @@ For a long-running worker, the SDK offers typed handlers, automatic lease renewa
 
 ## See your broker in action
 
-Open the [broker console](docs/admin.md) to watch throughput and backlog, follow a topic message into its subscriptions, or inspect and redrive a dead letter. Administrators can manage resources, API keys and configuration revisions from the same container. Sign in with an OpenID Connect identity provider such as Auth0, or try the console through a private local recovery listener.
+Open the [broker console](docs/admin.md) to watch throughput and backlog, follow a topic message into its subscriptions, or inspect and redrive a dead letter. Administrators can manage resources, API keys and configuration revisions from the same container. Sign in through the identity provider configured for the federated profile.
 
 ## Run and operate SPOOL
 

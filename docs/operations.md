@@ -18,7 +18,7 @@ target = "subscription:orders/audit"
 
 [`broker::operations`](../src/broker/operations.rs) schedules one sample at a time every 15 seconds and stores the last fully successful snapshot. [`store::statistics`](../src/broker/store/statistics.rs) opens a read-only connection and samples all targets in a single transaction with one shared time. It uses a 100 ms busy timeout and an interruptible one-second query budget. Sampling observes delivery state without running recovery.
 
-Use the bootstrap credential with `GET /v1/operations/statistics`. The response contains `status`, `sampledAtUnixMs`, and `targets`. The status is `disabled` without configuration, `unavailable` before the first successful sample, `fresh` for a sample younger than 45 seconds, or `stale` past that age. A stale response retains the last known values. Treat missing data or failed sampling as unknown.
+Use OpenTelemetry target gauges to monitor configured queues and subscriptions. The [federated console](admin.md#read-the-charts) can also show scoped live and historical data. A sample is stale after 45 seconds. Treat missing data or failed sampling as unknown.
 
 | Target field | What it measures |
 | --- | --- |
@@ -56,28 +56,19 @@ Useful signals include sustained 429s, low readiness, a growing pending backlog,
 
 ## Retention
 
-[`store::retention`](../src/broker/store/retention.rs) implements manual pruning. With the bootstrap credential, use `POST /v1/namespaces/{namespace}/maintenance/prune` to inspect or remove eligible completed message histories. Start with `dryRun: true`.
+[`store::retention`](../src/broker/store/retention.rs) implements manual pruning. In the federated console, open **Retention** to inspect or remove eligible completed message histories. Start with **Preview**.
 
-```json
-{
-  "completedBeforeUnixMs": 1700000000000,
-  "afterMessageId": "0",
-  "scanLimit": 100,
-  "dryRun": true
-}
-```
+Select the namespace and a cutoff at least seven days before the broker's current time. An eligible message has at least one delivery, and all its deliveries completed by the cutoff. The operation retains active deliveries, dead letters, messages with a deduplication key and messages referenced by a deduplication record.
 
-Replace the example timestamp with the desired cutoff at least seven days before the broker's current time. An eligible message has at least one delivery, and all its deliveries completed by the cutoff. The operation retains active deliveries, dead letters, messages with a deduplication key and messages referenced by a deduplication record.
+Each operation scans up to 100 message IDs and can remove at most 1,000 deliveries. It removes the complete eligible fan-out and its message in the same transaction. Oversized fan-outs are skipped and counted. If a valid fan-out would exceed the remaining budget, the next page can resume before that message. Use **Preview next page** to continue with the same cutoff.
 
-Each call scans up to 100 message IDs and can remove at most 1,000 deliveries. It removes the complete eligible fan-out and its message in the same transaction. Oversized fan-outs are skipped and counted. If a valid fan-out would exceed the remaining budget, the next page can resume before that message. Use `nextAfterMessageId` for the next request, with the same cutoff, until the cursor is null.
-
-The response reports `dryRun`, `scannedMessages`, `eligibleMessages`, `eligibleDeliveries`, `deletedMessages`, `deletedDeliveries`, `skippedOversizedFanouts` and `nextAfterMessageId`. A dry run executes the selection without deleting rows. Run a fresh pass with `dryRun: false` once the selected namespace and cutoff are correct. Pruned space can be reused by SQLite.
+The preview shows scanned messages, eligible messages and deliveries, and skipped oversized fan-outs. Review the counts and select **Apply prune** to delete eligible entries. The broker checks eligibility again and reports the number of deleted messages and deliveries. SQLite can reuse the freed space.
 
 ## Backup and restore
 
 Use SQLite's online backup API to take a live, consistent copy. For example, with the SQLite CLI use `sqlite3 -readonly /path/to/spool.db ".timeout 5000" ".backup /path/to/new-backup.db"` with a fresh destination in a private directory. Use paths appropriate to your volume mount. Committed changes can still reside in the live WAL, so use the backup API for live copies.
 
-Run `PRAGMA integrity_check;` and `PRAGMA foreign_key_check;` against the backup. Expect `ok` and zero result rows respectively. Keep the bootstrap token, operator TOML and TLS settings securely alongside your recovery procedure. Database backups contain payloads and credential digests.
+Run `PRAGMA integrity_check;` and `PRAGMA foreign_key_check;` against the backup. Expect `ok` and zero result rows respectively. Keep the deployment TOML, identity-provider credentials and TLS settings securely alongside your recovery procedure. Database backups contain payloads and credential digests.
 
 Restore into a new data directory with ownership writable by the broker user. Start a compatible broker with a different endpoint and check readiness, messages, credentials, lease recovery and application permissions. A database restore brings back the database's state at the backup point, including older key-revocation status. Reconcile security changes and missing business operations before exposing the recovered instance. A rewind can also allow IDs allocated after the backup to reappear. Account for this if external inboxes or webhook receivers key on delivery IDs.
 
