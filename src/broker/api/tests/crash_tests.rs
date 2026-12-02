@@ -233,11 +233,11 @@ async fn publish_after_throttle(
     address: &Url,
     token: &str,
     body: &Value,
-) -> Value {
+) -> Response {
     for _ in 0..6 {
         let response = post(client, address, token, DEMO_PUBLISH, body).await;
         if response.status() != StatusCode::TOO_MANY_REQUESTS {
-            return ok_json(response, StatusCode::CREATED).await;
+            return response;
         }
         let delay: u64 = response.headers()["retry-after"]
             .to_str()
@@ -303,9 +303,12 @@ async fn crash_parent_restarts_release_broker_without_losing_acknowledged_messag
         let mut acknowledged = Vec::with_capacity(100);
         for index in 0..100 {
             let key = format!("message-{index}");
-            let body =
+            let body = ok_json(
                 publish_after_throttle(&client, &address, &producer, &publication(&key, b"work"))
-                    .await;
+                    .await,
+                StatusCode::CREATED,
+            )
+            .await;
             assert_eq!(body["outcome"], "created");
             acknowledged.push(receipt(&body, &key));
         }
@@ -348,7 +351,8 @@ async fn crash_parent_restarts_release_broker_without_losing_acknowledged_messag
             json!([{"deliveryId":four[1]["deliveryId"],"status":"completed"}])
         );
         let repeat = publication("message-0", b"work");
-        let before_revoke = post(&client, &address, &revoked, DEMO_PUBLISH, &repeat).await;
+        // The second key shares the producer application's rate budget.
+        let before_revoke = publish_after_throttle(&client, &address, &revoked, &repeat).await;
         assert_eq!(before_revoke.status(), StatusCode::OK);
         let revoke = format!("/v1/namespaces/demo/api-keys/{revoked_id}/revoke");
         assert_eq!(
