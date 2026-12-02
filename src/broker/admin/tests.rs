@@ -75,6 +75,8 @@ async fn administration_roles_inspection_redrive_and_revisions() {
         assets: directory.path().to_path_buf(),
         oidc: None,
         outbound: Vec::new(),
+        idle: Duration::from_secs(30 * 60),
+        absolute: Duration::from_secs(8 * 60 * 60),
     };
     let token: ApiToken = TOKEN.parse().unwrap();
     let console = Console::new(
@@ -210,6 +212,7 @@ async fn administration_roles_inspection_redrive_and_revisions() {
     let identity = Identity {
         issuer: "https://issuer.example/".into(),
         subject: "viewer-1".into(),
+        authenticated_at: None,
     };
     let key = (identity.issuer.clone(), identity.subject.clone());
     console
@@ -593,6 +596,207 @@ async fn administration_roles_inspection_redrive_and_revisions() {
     recovery.shutdown().await;
     drop(console);
     drop(configuration);
+    drop(store);
+    worker.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn administration_target_filters_namespaces_and_invalidates_sessions_on_policy_change() {
+    use crate::broker::access::AccessConfig;
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("broker.db");
+    let (store, worker) = start_message_store(database.clone()).await.unwrap();
+    for namespace in ["demo", "private"] {
+        store
+            .create_namespace(namespace.parse().unwrap())
+            .await
+            .unwrap();
+    }
+
+    let auth_file = directory.path().join("auth.toml");
+    let secret_file = directory.path().join("oidc-secret");
+    std::fs::write(&secret_file, "local-test-secret").unwrap();
+    std::fs::write(
+        &auth_file,
+        format!(
+            r#"version = 1
+[data.api_keys]
+enabled = true
+max_ttl = "2160h"
+[management]
+bind_addr = "127.0.0.1:3001"
+origin = "https://console.example"
+[management.oidc]
+issuer = "https://issuer.example/"
+client_id = "console"
+client_secret_file = "{}"
+idle_timeout = "30m"
+absolute_timeout = "8h"
+privileged_max_auth_age = "5m"
+privileged_acr = "strong"
+[management.oauth2]
+issuer = "https://issuer.example/"
+jwks_url = "https://issuer.example/jwks"
+audience = "https://console.example"
+max_token_ttl = "5m"
+[control]
+socket = "{}/control.sock"
+allowed_uids = [20001]
+"#,
+            secret_file.display(),
+            directory.path().display(),
+        ),
+    )
+    .unwrap();
+    let auth = Arc::new(AccessConfig::load(&auth_file).unwrap());
+    let management = auth.management.as_ref().unwrap();
+    let settings = Settings::for_target(&management.origin, &management.oidc).unwrap();
+    let policy = Access::start(store.clone(), auth).await.unwrap();
+    let grant = r#"version = 1
+[[console_grants]]
+issuer = "https://issuer.example/"
+subject = "operator"
+role = "operator"
+scope = "namespace"
+namespace = "demo"
+"#;
+    let revision = policy
+        .apply(0, grant.to_owned(), "test".into())
+        .await
+        .unwrap();
+    let configuration =
+        Configuration::start_target(Some((0, Document::default())), store.clone(), Vec::new())
+            .await
+            .unwrap();
+    let stop = CancellationToken::new();
+    let console = Console::new_target(
+        settings,
+        store.clone(),
+        configuration.clone(),
+        policy.clone(),
+        Health::default(),
+        stop.clone(),
+        Deployment {
+            bind_address: "127.0.0.1:3001".into(),
+            database,
+            telemetry: "off".into(),
+            version: env!("CARGO_PKG_VERSION"),
+        },
+    )
+    .await
+    .unwrap();
+    let session = console
+        .shared
+        .sessions
+        .replace_session(
+            Identity {
+                issuer: "https://issuer.example/".into(),
+                subject: "operator".into(),
+                authenticated_at: Some((now_ms() / 1000) as u64),
+            },
+            false,
+            true,
+            Some(revision),
+            &HeaderMap::new(),
+        )
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let server = TestServer::start(console.clone().router()).await;
+    let client = Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let namespaces = "/admin/api/v1/resources?kind=namespace";
+    let items = json_body(
+        call(
+            &client,
+            &server,
+            Method::GET,
+            namespaces,
+            Some(&session),
+            None,
+            None,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(items["items"].as_array().unwrap().len(), 1);
+    assert_eq!(items["items"][0]["namespace"], "demo");
+    for route in [
+        "/admin/api/v1/messages?namespace=private",
+        "/admin/api/v1/telemetry/live?namespace=private",
+        "/admin/api/v1/telemetry/history",
+        "/admin/api/v1/telemetry/diagnostics?kind=log",
+    ] {
+        let response = call(
+            &client,
+            &server,
+            Method::GET,
+            route,
+            Some(&session),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{route}");
+    }
+    let stream = call(
+        &client,
+        &server,
+        Method::GET,
+        "/admin/api/v1/telemetry/live?namespace=demo",
+        Some(&session),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(stream.status(), StatusCode::OK);
+    let mut stream = stream;
+    let sample = stream.chunk().await.unwrap().unwrap();
+    assert!(
+        std::str::from_utf8(&sample)
+            .unwrap()
+            .contains("\"scope\":\"demo/all\"")
+    );
+    assert!(!std::str::from_utf8(&sample).unwrap().contains("\"global\""));
+
+    let revoked = policy
+        .apply(revision, "version = 1".into(), "test".into())
+        .await
+        .unwrap();
+    policy
+        .apply(revoked, grant.into(), "test".into())
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), stream.chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    let response = call(
+        &client,
+        &server,
+        Method::GET,
+        namespaces,
+        Some(&session),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    stop.cancel();
+    server.shutdown().await;
+    drop(console);
+    drop(configuration);
+    drop(policy);
     drop(store);
     worker.join().await.unwrap();
 }

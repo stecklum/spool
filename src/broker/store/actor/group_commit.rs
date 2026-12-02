@@ -147,13 +147,16 @@ async fn actor_group_commit_preserves_command_order() {
     let (response, received) = oneshot::channel();
     assert!(
         sender
-            .try_send(QueuedCommand::new(MessageStoreCommand::ReceiveBatch {
-                access: ConsumerAccess::Trusted,
-                namespace: namespace.clone(),
-                target: DeliveryTarget::Queue("jobs".parse().unwrap()),
-                limit: 100,
-                response,
-            }))
+            .try_send(QueuedCommand::new(
+                ReceiveBatchRequest {
+                    access: ConsumerAccess::Trusted,
+                    namespace: namespace.clone(),
+                    target: DeliveryTarget::Queue("jobs".parse().unwrap()),
+                    limit: 100,
+                    guard: None,
+                }
+                .command(response)
+            ))
             .is_ok()
     );
     for _ in 0..17 {

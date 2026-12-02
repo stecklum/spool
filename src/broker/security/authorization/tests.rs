@@ -26,6 +26,7 @@ fn authorization_policy_enforces_explicit_resource_permissions() {
             namespace: namespace.parse().unwrap(),
             application: application.parse().unwrap(),
             key_id: ApiKeyId::try_from_wire("AAAAAAAAAAAAAAAAAAAAAA").unwrap(),
+            expires_at: None,
         })
     };
     let bootstrap = Principal::Bootstrap;

@@ -61,7 +61,8 @@ fn store_issues_api_keys_without_persisting_plaintext_secrets() {
             "application",
             "secret_digest",
             "created_at_unix_ms",
-            "revoked_at_unix_ms"
+            "revoked_at_unix_ms",
+            "expires_at_unix_ms"
         ]
     );
     let mut expected = [first.info.id, second.info.id];
@@ -118,6 +119,7 @@ fn store_authenticates_and_revokes_api_keys_across_restart() {
         namespace: namespace.clone(),
         application: application.clone(),
         key_id,
+        expires_at: None,
     };
     assert_eq!(
         store.authenticate_api_key(first_id, &first_digest).unwrap(),
@@ -193,4 +195,66 @@ fn store_authenticates_and_revokes_api_keys_across_restart() {
             .unwrap(),
         Some(identity(second_id))
     );
+}
+
+#[test]
+fn expiring_api_keys_store_the_deadline_and_reject_expired_credentials() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.db");
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    let namespace: EntityName = "demo".parse().unwrap();
+    let application: EntityName = "worker".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
+    let audit = Audit {
+        actor: "unix:20001".into(),
+        action: "key.issue",
+        target: "demo/worker".into(),
+    };
+    for ttl in [Duration::ZERO, MAX_API_KEY_TTL + Duration::from_secs(1)] {
+        assert!(matches!(
+            store.issue_api_key(&namespace, application.clone(), ttl, &audit),
+            Err(StoreError::InvalidApiKeyLifetime)
+        ));
+    }
+
+    let issued = store
+        .issue_api_key(&namespace, application.clone(), MAX_API_KEY_TTL, &audit)
+        .unwrap();
+    let expires_at = issued.info.expires_at.unwrap();
+    assert_eq!(
+        expires_at.duration_since(issued.info.created_at).unwrap(),
+        MAX_API_KEY_TTL
+    );
+    let id = issued.info.id;
+    let digest = issued.credential.digest();
+    let identity = store.authenticate_api_key(id, &digest).unwrap().unwrap();
+    assert_eq!(identity.expires_at, Some(expires_at));
+    assert!(store.api_key_is_active(id).unwrap());
+    let (keys, _) = store
+        .list_api_keys(&namespace, None, 100)
+        .unwrap()
+        .into_parts();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].expires_at, Some(expires_at));
+    let rows: Vec<(String, String)> = store
+        .connection
+        .prepare("SELECT actor, target FROM admin_audit WHERE action = 'key.issue'")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(rows, vec![(audit.actor, audit.target)]);
+
+    store
+        .connection
+        .execute(
+            "UPDATE api_keys SET created_at_unix_ms = 1, expires_at_unix_ms = 2 WHERE id = ?1",
+            [id.to_wire_string()],
+        )
+        .unwrap();
+    drop(store);
+    let store = SqliteMessageStore::open(&path).unwrap();
+    assert_eq!(store.authenticate_api_key(id, &digest).unwrap(), None);
+    assert!(!store.api_key_is_active(id).unwrap());
 }

@@ -1,3 +1,4 @@
+use crate::broker::store::LATEST_SCHEMA_VERSION;
 use std::path::Path;
 
 use bytes::Bytes;
@@ -122,7 +123,7 @@ fn crash_parent_publish_rolls_back_uncommitted_fanout() {
             kill_at(&path, point);
 
             let db = Connection::open(&path).unwrap();
-            assert_database_integrity(&db, 13);
+            assert_database_integrity(&db, LATEST_SCHEMA_VERSION);
             assert_eq!(counts(&db), (1, 1, 1));
             assert_eq!(tests::broker_data_snapshot(&db), original);
             drop(db);
@@ -142,7 +143,7 @@ fn crash_parent_publish_rolls_back_uncommitted_fanout() {
                 ),
                 ["audit", "delivery", "search"].map(|name| vec![Value::Text(name.into())])
             );
-            assert_database_integrity(&store.connection, 13);
+            assert_database_integrity(&store.connection, LATEST_SCHEMA_VERSION);
         }
         println!(
             "{point:?}: {REPETITIONS}/{REPETITIONS} rollbacks, integrity checks and successful fan-out retries"
@@ -185,7 +186,7 @@ fn crash_parent_preserves_group_commit_atomicity() {
             kill_at(&path, point);
 
             let db = Connection::open(&path).unwrap();
-            assert_database_integrity(&db, 13);
+            assert_database_integrity(&db, LATEST_SCHEMA_VERSION);
             if committed {
                 assert_eq!(counts(&db), (3, 7, 3));
                 assert_eq!(tests::snapshot_rows(&db,
@@ -218,7 +219,7 @@ fn crash_parent_preserves_group_commit_atomicity() {
                 Err(super::StoreError::DeduplicationConflict)
             ));
             assert_eq!(counts(&store.connection), (3, 7, 3));
-            assert_database_integrity(&store.connection, 13);
+            assert_database_integrity(&store.connection, LATEST_SCHEMA_VERSION);
         }
         println!("{point:?}: {REPETITIONS}/{REPETITIONS} atomic groups and no premature responses");
     }
@@ -244,7 +245,7 @@ fn schema(db: &Connection) -> Vec<Vec<Value>> {
 }
 
 fn assert_upgraded(db: &Connection) {
-    assert_database_integrity(db, 13);
+    assert_database_integrity(db, LATEST_SCHEMA_VERSION);
     tests::assert_retention_indexes(db);
     assert_eq!(
         tests::snapshot_rows(

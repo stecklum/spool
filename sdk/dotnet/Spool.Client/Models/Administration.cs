@@ -12,7 +12,10 @@ public sealed record ApiKeyInfo(
     string Namespace,
     string Application,
     DateTimeOffset CreatedAt,
-    DateTimeOffset? RevokedAt);
+    DateTimeOffset? RevokedAt)
+{
+    public DateTimeOffset? ExpiresAt { get; init; }
+}
 
 [DebuggerDisplay("API key {Info.KeyId} (credential redacted)")]
 public sealed class IssuedApiKey

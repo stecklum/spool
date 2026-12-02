@@ -6,13 +6,14 @@ import { ApiError, path, request, timestamp, useLoad, type ApiKey, type Diagnost
 type Auth = { role: Role; csrf: string }
 type Configuration = { configuration: Revision; deployment: Record<string, string>; limits: Record<string, number> }
 type RevisionInfo = { revision: number; savedAtMs: number; actor: string }
-const sources = [
+const configSources = [
   ['authorizationToml', 'Application authorization', 'Manage application identities and resource permissions.'],
   ['oauth2Toml', 'Broker OAuth 2.0', 'Configure machine token validation and application bindings.'],
   ['monitoringToml', 'Statistics monitoring', 'Choose the targets exported through the broker statistics endpoint.'],
 ] as const
 
-export function ConfigurationView({ auth }: { auth: Auth }) {
+export function ConfigurationView({ auth, managedPolicy }: { auth: Auth; managedPolicy: boolean }) {
+  const sources = managedPolicy ? configSources.slice(2) : configSources
   const view = useLoad<Configuration>('/configuration')
   const history = useLoad<Page<RevisionInfo>>('/configuration/revisions')
   const [saved, setSaved] = useState<Revision>()
@@ -172,10 +173,10 @@ function checkHistory(text: string): string | undefined {
   if (targets.size > 32) return 'Enter at most 32 history targets.'
 }
 
-type AccessRole = { issuer: string; subject: string; role: Role }
+type AccessRole = { issuer: string; subject: string; role: Role; namespace?: string }
 type Roles = { items: AccessRole[]; issuer?: string }
 type Issued = { keyId: string; apiKey: string }
-export function AccessView({ auth }: { auth: Auth }) {
+export function AccessView({ auth, managedPolicy, canIssueKeys }: { auth: Auth; managedPolicy: boolean; canIssueKeys: boolean }) {
   const [namespace, setNamespace] = useState('')
   const [after, setAfter] = useState<string>()
   const [application, setApplication] = useState('')
@@ -213,24 +214,26 @@ export function AccessView({ auth }: { auth: Auth }) {
       <div className="heading-actions"><Field label="Namespace"><input list="access-namespaces" value={namespace} placeholder="Choose a namespace"
         onChange={event => { setNamespace(event.target.value); setAfter(undefined) }} /></Field>
       <datalist id="access-namespaces">{namespaces.data?.items.map(item => <option key={item.name} value={item.name} />)}</datalist>
-      <Button onClick={() => open('issue')} disabled={!namespace} variant="primary"><Plus size={16} /> Issue key</Button></div></div>
+      {canIssueKeys && <Button onClick={() => open('issue')} disabled={!namespace} variant="primary"><Plus size={16} /> Issue key</Button>}</div></div>
       <Notice message={keys.error} />
-      {keys.data?.items.length ? <div className="table-wrap"><table><thead><tr><th>Key ID</th><th>Application</th><th>Issued</th><th>Status</th><th>Actions</th></tr></thead>
+      {keys.data?.items.length ? <div className="table-wrap"><table><thead><tr><th>Key ID</th><th>Application</th><th>Issued</th><th>Expires</th><th>Status</th><th>Actions</th></tr></thead>
         <tbody>{keys.data.items.map(item => <tr key={item.keyId}><td className="mono">{item.keyId}</td><td>{item.application}</td>
-          <td>{timestamp(item.createdAtMs)}</td><td><Status value={item.revokedAtMs ? 'revoked' : 'active'} /></td>
+          <td>{timestamp(item.createdAtMs)}</td><td>{timestamp(item.expiresAtMs)}</td>
+          <td><Status value={item.revokedAtMs ? 'revoked' : item.expiresAtMs != null && item.expiresAtMs <= Date.now() ? 'expired' : 'active'} /></td>
           <td>{!item.revokedAtMs && <Button onClick={() => { setKey(item); open('revoke') }} variant="ghost">Revoke</Button>}</td></tr>)}</tbody>
       </table></div> : <Empty text={namespace ? 'No API keys to display.' : 'Enter a namespace to find its keys.'} />}
       <div className="pager"><Next cursor={keys.data?.nextAfter} move={setAfter} /></div>
     </section>
     <section className="panel data-panel"><div className="table-toolbar"><div><h2>Console roles</h2>
-      <p>{roles.data?.issuer ?? 'Configure an OIDC issuer to grant access to users.'}</p></div>
-      {roles.data?.issuer && <Button variant="primary" onClick={() => { setSubject(''); setRole('viewer'); open('role') }}>
+      <p>{managedPolicy ? 'Apply role changes through the local policy command.' : roles.data?.issuer ?? 'Configure an OIDC issuer to grant access to users.'}</p></div>
+      {!managedPolicy && roles.data?.issuer && <Button variant="primary" onClick={() => { setSubject(''); setRole('viewer'); open('role') }}>
         <Plus size={16} /> Assign role</Button>}</div>
       <Notice message={roles.error} />
-      {roles.data?.items.length ? <div className="table-wrap"><table><thead><tr><th>Subject</th><th>Role</th><th>Actions</th></tr></thead>
-        <tbody>{roles.data.items.map(item => <tr key={item.issuer + item.subject}><td className="mono">{item.subject}</td><td><Status value={item.role} /></td>
-          <td><div className="row-actions"><Button variant="ghost" onClick={() => { setSubject(item.subject); setRole(item.role); open('role') }}>Edit role</Button>
-            <Button variant="ghost" onClick={() => { setSubject(item.subject); open('remove') }}>Remove</Button></div></td></tr>)}</tbody>
+      {roles.data?.items.length ? <div className="table-wrap"><table><thead><tr><th>Subject</th><th>Role</th><th>Scope</th>{!managedPolicy && <th>Actions</th>}</tr></thead>
+        <tbody>{roles.data.items.map(item => <tr key={JSON.stringify([item.issuer, item.subject, item.namespace])}><td className="mono">{item.subject}</td><td><Status value={item.role} /></td>
+          <td>{item.namespace ?? 'Broker'}</td>
+          {!managedPolicy && <td><div className="row-actions"><Button variant="ghost" onClick={() => { setSubject(item.subject); setRole(item.role); open('role') }}>Edit role</Button>
+            <Button variant="ghost" onClick={() => { setSubject(item.subject); open('remove') }}>Remove</Button></div></td>}</tr>)}</tbody>
       </table></div> : <Empty text="No console roles assigned." />}
     </section>
     {action && <Modal title={action === 'issue' ? 'Issue API key' : action === 'revoke' ? 'Revoke API key' : action === 'remove' ? 'Remove console role' : 'Assign console role'} close={close}>

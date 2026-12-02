@@ -44,6 +44,31 @@ struct RawBrokerConfig {
     monitoring_path: Option<String>,
 }
 
+pub(crate) struct TargetNetwork {
+    pub bind_addr: SocketAddr,
+    pub database_path: PathBuf,
+    allow_remote_bind: bool,
+}
+
+impl TargetNetwork {
+    pub(crate) fn from_env() -> Result<Self, ConfigError> {
+        let bind_addr = parse_bind_addr(read_env("SPOOL_BIND_ADDR")?.as_deref())?;
+        let allow_remote_bind = allow_remote_bind(read_env("SPOOL_ALLOW_REMOTE_BIND")?.as_deref())?;
+        let database_path = database_path(read_env("SPOOL_BROKER_DB")?)?;
+        let network = Self {
+            bind_addr,
+            database_path,
+            allow_remote_bind,
+        };
+        network.validate_listener(bind_addr)?;
+        Ok(network)
+    }
+
+    pub(crate) fn validate_listener(&self, address: SocketAddr) -> Result<(), ConfigError> {
+        validate_bind_addr(address, self.allow_remote_bind)
+    }
+}
+
 impl BrokerConfig {
     pub(crate) fn from_env(managed: bool) -> Result<Self, ConfigError> {
         let optional = |name| if managed { Ok(None) } else { read_env(name) };
@@ -73,24 +98,9 @@ impl TryFrom<RawBrokerConfig> for BrokerConfig {
 
     fn try_from(raw: RawBrokerConfig) -> Result<Self, Self::Error> {
         let bind_addr = parse_bind_addr(raw.bind_addr.as_deref())?;
-        let allow_remote_bind = match raw.allow_remote_bind.as_deref() {
-            None => false,
-            Some("1") => true,
-            Some(_) => {
-                return Err(ConfigError::Invalid {
-                    name: "SPOOL_ALLOW_REMOTE_BIND",
-                    reason: "expected value 1",
-                });
-            }
-        };
+        let allow_remote_bind = allow_remote_bind(raw.allow_remote_bind.as_deref())?;
         validate_bind_addr(bind_addr, allow_remote_bind)?;
-        let database_path = raw.database_path.unwrap_or_else(|| "spool.db".into());
-        if database_path.is_empty() {
-            return Err(ConfigError::Invalid {
-                name: "SPOOL_BROKER_DB",
-                reason: "database path must not be empty",
-            });
-        }
+        let database_path = database_path(raw.database_path)?;
         let api_token = bootstrap_token(raw.api_token.as_deref(), raw.api_token_file.as_deref())?;
         let webhook = match (raw.webhook_namespace, raw.webhook_target, raw.webhook_url) {
             (None, None, None) => None,
@@ -152,7 +162,7 @@ impl TryFrom<RawBrokerConfig> for BrokerConfig {
         Ok(Self {
             bind_addr,
             allow_remote_bind,
-            database_path: PathBuf::from(database_path),
+            database_path,
             api_token,
             webhook,
             oauth2,
@@ -160,6 +170,28 @@ impl TryFrom<RawBrokerConfig> for BrokerConfig {
             monitoring,
         })
     }
+}
+
+fn allow_remote_bind(value: Option<&str>) -> Result<bool, ConfigError> {
+    match value {
+        None => Ok(false),
+        Some("1") => Ok(true),
+        Some(_) => Err(ConfigError::Invalid {
+            name: "SPOOL_ALLOW_REMOTE_BIND",
+            reason: "expected value 1",
+        }),
+    }
+}
+
+fn database_path(value: Option<String>) -> Result<PathBuf, ConfigError> {
+    let path = value.unwrap_or_else(|| "spool.db".into());
+    if path.is_empty() {
+        return Err(ConfigError::Invalid {
+            name: "SPOOL_BROKER_DB",
+            reason: "database path must not be empty",
+        });
+    }
+    Ok(path.into())
 }
 
 fn bootstrap_token(value: Option<&str>, file: Option<&str>) -> Result<ApiToken, ConfigError> {

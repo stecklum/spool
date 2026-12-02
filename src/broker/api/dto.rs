@@ -334,6 +334,8 @@ struct ApiKeyInfoDto {
     application: String,
     created_at_unix_ms: i64,
     revoked_at_unix_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at_unix_ms: Option<i64>,
 }
 
 impl TryFrom<ApiKeyInfo> for ApiKeyInfoDto {
@@ -346,6 +348,7 @@ impl TryFrom<ApiKeyInfo> for ApiKeyInfoDto {
             application: info.application.as_str().into(),
             created_at_unix_ms: unix_millis(info.created_at)?,
             revoked_at_unix_ms: info.revoked_at.map(unix_millis).transpose()?,
+            expires_at_unix_ms: info.expires_at.map(unix_millis).transpose()?,
         })
     }
 }

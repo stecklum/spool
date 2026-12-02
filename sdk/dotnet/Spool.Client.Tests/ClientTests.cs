@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Spool.Client.Protocol;
 using static Spool.Client.Tests.TestSupport;
@@ -177,7 +178,7 @@ public sealed class ClientTests
         ExpectGet(demo + $"/api-keys?limit=1&after={KeyId}", new
         {
             items = new[] { new { keyId = KeyId, @namespace = "demo", application = "worker", createdAtUnixMs = Now.ToUnixTimeMilliseconds(),
-                revokedAtUnixMs = Now.AddSeconds(1).ToUnixTimeMilliseconds() } },
+                revokedAtUnixMs = Now.AddSeconds(1).ToUnixTimeMilliseconds(), expiresAtUnixMs = Now.AddDays(1).ToUnixTimeMilliseconds() } },
             nextAfter = (string?)null
         });
         calls.Enqueue((HttpMethod.Post, demo + $"/api-keys/{KeyId}/revoke", body =>
@@ -201,9 +202,12 @@ public sealed class ClientTests
         Assert.Equal(Now, letter.DeadLetteredAt);
         var issued = await admin.CreateApiKeyAsync("demo", "worker");
         Assert.Equal(ApiKey, issued.RevealApiKey());
+        Assert.Null(issued.Info.ExpiresAt);
         Assert.DoesNotContain(ApiKey, issued.ToString());
         Assert.DoesNotContain(ApiKey, JsonSerializer.Serialize(issued));
-        Assert.Equal(Now.AddSeconds(1), Assert.Single((await admin.ListApiKeysAsync("demo", new(1, KeyId))).Items).RevokedAt);
+        var metadata = Assert.Single((await admin.ListApiKeysAsync("demo", new(1, KeyId))).Items);
+        Assert.Equal(Now.AddSeconds(1), metadata.RevokedAt);
+        Assert.Equal(Now.AddDays(1), metadata.ExpiresAt);
         await admin.RevokeApiKeyAsync("demo", KeyId);
         Assert.Empty(calls);
 
@@ -221,6 +225,40 @@ public sealed class ClientTests
         ));
         void ExpectPage(string path, string name) =>
             ExpectGet(path + "?limit=1&after=a", new { items = new[] { new { name } }, nextAfter = name });
+    }
+
+    [Fact]
+    public async Task Administration_registration_keeps_management_origin_and_credentials_separate()
+    {
+        var management = new Uri("https://ops.example.test/");
+        const string managementToken = "management.access.token";
+        var managementCredentials = new UnresponsiveProvider(Task.FromResult(managementToken));
+        var services = new ServiceCollection();
+        services.AddSpool(options => options.BaseAddress = Address)
+            .UseApiKey(ApiKey)
+            .UseAdministration(management, managementCredentials);
+        services.AddSingleton<IHttpClientFactory>(Factory.From(request =>
+        {
+            var uri = Assert.IsType<Uri>(request.RequestUri, exactMatch: false);
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.Equal("Bearer", request.Headers.Authorization?.Scheme);
+            if (uri.AbsolutePath == "/v1/namespaces/demo/queues")
+            {
+                Assert.Equal(new Uri(management, uri.AbsolutePath), uri);
+                Assert.Equal(managementToken, request.Headers.Authorization?.Parameter);
+                return Json(new { name = "jobs" }, HttpStatusCode.Created);
+            }
+
+            Assert.Equal(new Uri(Address, "/v1/namespaces/demo/publish"), uri);
+            Assert.Equal(ApiKey, request.Headers.Authorization?.Parameter);
+            return Receipt();
+        }));
+
+        using var provider = services.BuildServiceProvider();
+        var admin = provider.GetRequiredService<ISpoolAdministrationClient>();
+        Assert.Equal("jobs", (await admin.CreateQueueAsync("demo", "jobs")).Name);
+        var client = provider.GetRequiredService<ISpoolClient>();
+        Assert.Equal(PublishOutcome.Created, (await client.PublishAsync(Publication())).Outcome);
     }
 
     [Fact]

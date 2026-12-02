@@ -2,6 +2,8 @@
 
 SPOOL authenticates a credential, resolves a logical application identity when applicable, and checks the requested namespace and resource against local policy. Provision a separate logical identity whenever two services should have independent permissions, leases or rate budgets.
 
+For `SPOOL_AUTH_CONFIG` deployments, use the [standalone and federated profiles guide](auth-profiles.md) for credential types, the separate management listener, key expiration and local recovery. The legacy configuration in this guide applies when `SPOOL_AUTH_CONFIG` is unset.
+
 ## Credential dispatch
 
 [`api::authentication`](../src/broker/api/authentication.rs) accepts one `Authorization: Bearer <credential>` header on protected routes. The token must fit in 16 KiB. It selects a credential path using the token's shape. The router removes the raw header after authentication and passes the typed principal to handlers.

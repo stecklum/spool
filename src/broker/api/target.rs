@@ -1,0 +1,652 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::broker::{
+    access::{Access, DataConfig, ManagementPermission, OAuthProfile, Snapshot},
+    security::{
+        ApiKey, OAuth2Identity,
+        oauth2::{AccessTokenVerifier, OAuth2Error, VerifiedAccessToken},
+    },
+    store::{
+        ReceiveGuard,
+        administration::{Audit, Resource, ResourceKind},
+    },
+};
+
+use super::*;
+
+#[derive(Clone)]
+struct DataAccess {
+    access: Access,
+    verifier: Option<Arc<AccessTokenVerifier>>,
+    keys_enabled: bool,
+    legacy_keys_until: Option<SystemTime>,
+}
+
+#[derive(Clone)]
+struct ManagementAccess {
+    access: Access,
+    verifier: Arc<AccessTokenVerifier>,
+    limits: Arc<RateLimits>,
+}
+
+#[derive(Clone)]
+struct ManagementCaller {
+    snapshot: Arc<Snapshot>,
+    token: VerifiedAccessToken,
+}
+
+impl ManagementCaller {
+    fn require(
+        &self,
+        namespace: &EntityName,
+        permission: ManagementPermission,
+    ) -> Result<(), ApiError> {
+        self.snapshot
+            .management_allowed(
+                &self.token.issuer,
+                &self.token.subject,
+                &self.token.client_id,
+                namespace,
+                permission,
+            )
+            .then_some(())
+            .ok_or(ApiError::Forbidden)
+    }
+
+    fn audit(&self, action: &'static str, target: String) -> Audit {
+        Audit {
+            actor: format!(
+                "oauth2:{} · {} · {}",
+                self.token.issuer, self.token.subject, self.token.client_id
+            ),
+            action,
+            target,
+        }
+    }
+}
+
+fn verifier(profile: &OAuthProfile) -> Result<Arc<AccessTokenVerifier>, OAuth2Error> {
+    AccessTokenVerifier::new(
+        profile.issuer.clone(),
+        profile.audience.clone(),
+        profile.jwks_url.clone(),
+        profile.max_token_ttl,
+    )
+    .map(Arc::new)
+}
+
+pub(in crate::broker) fn data(
+    store: MessageStoreHandle,
+    access: Access,
+    config: &DataConfig,
+    health: Health,
+    shutdown: CancellationToken,
+) -> Result<Router, OAuth2Error> {
+    let mut state = BrokerApiState::new(store, shutdown, AuthorizationPolicy::default());
+    state.health = health;
+    let protected = operational_routes()
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(middleware::from_fn_with_state(
+            (
+                state.clone(),
+                DataAccess {
+                    access: access.clone(),
+                    verifier: config.oauth2.as_ref().map(verifier).transpose()?,
+                    keys_enabled: config.api_keys.enabled,
+                    legacy_keys_until: config
+                        .api_keys
+                        .legacy_keys_until_unix_secs
+                        .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds))),
+                },
+            ),
+            protect_data,
+        ));
+    Ok(Router::new()
+        .route("/livez", get(|| async { "ok" }))
+        .route(
+            "/readyz",
+            get(readiness).layer(middleware::from_fn_with_state(access, require_policy)),
+        )
+        .nest("/v1", protected)
+        .layer(middleware::from_fn_with_state(
+            BrokerMetrics::new(&metrics::meter()),
+            observe_http,
+        ))
+        .with_state(state))
+}
+
+pub(in crate::broker) fn management(
+    store: MessageStoreHandle,
+    access: Access,
+    profile: &OAuthProfile,
+    health: Health,
+    shutdown: CancellationToken,
+) -> Result<Router, OAuth2Error> {
+    let mut state = BrokerApiState::new(store, shutdown, AuthorizationPolicy::default());
+    state.health = health;
+    let protected = Router::new()
+        .route(
+            "/namespaces/{namespace}/queues",
+            get(management_list_queues).post(management_create_queue),
+        )
+        .route(
+            "/namespaces/{namespace}/topics",
+            get(management_list_topics).post(management_create_topic),
+        )
+        .route(
+            "/namespaces/{namespace}/topics/{topic}/subscriptions",
+            get(management_list_subscriptions).post(management_create_subscription),
+        )
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(middleware::from_fn_with_state(
+            (
+                state.clone(),
+                ManagementAccess {
+                    access: access.clone(),
+                    verifier: verifier(profile)?,
+                    limits: Arc::new(RateLimits::new(&AuthorizationPolicy::default())),
+                },
+            ),
+            protect_management,
+        ));
+    Ok(Router::new()
+        .route("/livez", get(|| async { "ok" }))
+        .route(
+            "/readyz",
+            get(readiness).layer(middleware::from_fn_with_state(access, require_policy)),
+        )
+        .nest("/v1", protected)
+        .layer(middleware::from_fn_with_state(
+            BrokerMetrics::new(&metrics::meter()),
+            observe_http,
+        ))
+        .with_state(state))
+}
+
+async fn require_policy(State(access): State<Access>, request: Request, next: Next) -> Response {
+    if access.snapshot().revision == 0 {
+        return no_store(ApiError::BrokerUnavailable.into_response());
+    }
+    next.run(request).await
+}
+
+fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn access_token(request: &Request) -> Result<&str, ApiError> {
+    authentication::bearer_token(request.headers())
+        .filter(|value| value.len() <= 16 * 1024)
+        .ok_or(ApiError::Unauthorized)
+}
+
+fn token_expiry(seconds: u64) -> Result<SystemTime, ApiError> {
+    UNIX_EPOCH
+        .checked_add(Duration::from_secs(seconds))
+        .ok_or(ApiError::InvalidAccessToken)
+}
+
+fn snapshot(access: &Access) -> Result<Arc<Snapshot>, ApiError> {
+    let snapshot = access.snapshot();
+    if snapshot.revision == 0 {
+        return Err(ApiError::BrokerUnavailable);
+    }
+    Ok(snapshot)
+}
+
+async fn verify_jwt(
+    verifier: &AccessTokenVerifier,
+    wire: &str,
+) -> Result<VerifiedAccessToken, ApiError> {
+    if wire.splitn(4, '.').count() != 3 {
+        return Err(ApiError::Unauthorized);
+    }
+    verifier
+        .authenticate(wire)
+        .await
+        .map_err(|error| match error {
+            OAuth2Error::InvalidToken => ApiError::InvalidAccessToken,
+            OAuth2Error::UnmappedIdentity => ApiError::Forbidden,
+            OAuth2Error::KeysUnavailable => ApiError::IdentityProviderUnavailable,
+        })
+}
+
+async fn protect_data(
+    State((state, data)): State<(BrokerApiState, DataAccess)>,
+    request: Request,
+    next: Next,
+) -> Response {
+    no_store(
+        data_request(&state, &data, request, next)
+            .await
+            .into_response(),
+    )
+}
+
+async fn data_request(
+    state: &BrokerApiState,
+    data: &DataAccess,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let snapshot = snapshot(&data.access)?;
+    snapshot.limits.global()?;
+    let _request_permit = state
+        .request_slots
+        .try_acquire()
+        .map_err(|_| ApiError::RequestCapacityExhausted)?;
+    let wire = access_token(&request)?;
+    let verification = state
+        .authentication_slots
+        .try_acquire()
+        .map_err(|_| ApiError::AuthenticationCapacityExhausted)?;
+    let (principal, key_id, expiry) = if wire.starts_with("spool_k") && data.keys_enabled {
+        let key = ApiKey::try_from_wire(wire).map_err(|_| ApiError::Unauthorized)?;
+        let identity = state
+            .store
+            .authenticate_api_key(key.id(), key.digest())
+            .await?
+            .ok_or(ApiError::Unauthorized)?;
+        let expiry = identity
+            .expires_at
+            .or(data.legacy_keys_until)
+            .filter(|expires| *expires > SystemTime::now())
+            .ok_or(ApiError::Unauthorized)?;
+        let key_id = identity.key_id;
+        let span = tracing::Span::current();
+        span.record("auth_method", "api_key");
+        span.record("credential_id", key_id.to_wire_string());
+        (Principal::ApiKey(identity), Some(key_id), expiry)
+    } else {
+        let verifier = data.verifier.as_ref().ok_or(ApiError::Unauthorized)?;
+        let token = verify_jwt(verifier, wire).await?;
+        if snapshot.key_is_blocked(&token.issuer, &token.key_id) {
+            return Err(ApiError::InvalidAccessToken);
+        }
+        let (namespace, application) = snapshot
+            .data_identity(&token.issuer, &token.subject, &token.client_id)
+            .ok_or(ApiError::Forbidden)?;
+        let expires_at = token_expiry(token.expires_at_unix_secs)?;
+        tracing::Span::current().record("auth_method", "oauth2");
+        (
+            Principal::OAuth2(OAuth2Identity {
+                issuer: token.issuer,
+                subject: token.subject,
+                client_id: token.client_id,
+                namespace: namespace.clone(),
+                application: application.clone(),
+            }),
+            None,
+            expires_at,
+        )
+    };
+    drop(verification);
+
+    let identity = principal
+        .application_identity()
+        .ok_or(ApiError::Forbidden)?;
+    tracing::Span::current().record("application", identity.application().as_str());
+    snapshot.limits.application(&identity)?;
+    if state.shutdown.is_cancelled() {
+        return Err(ApiError::ShuttingDown);
+    }
+    if data.access.snapshot().revision != snapshot.revision {
+        return Err(ApiError::Forbidden);
+    }
+
+    request.headers_mut().remove(AUTHORIZATION);
+    request.extensions_mut().insert(principal);
+    request.extensions_mut().insert(state.body_timeout);
+    request.extensions_mut().insert(RequestAccess {
+        authorization: snapshot.authorization.clone(),
+        limits: snapshot.limits.clone(),
+        receive_guard: Some(ReceiveGuard::new(
+            data.access.subscribe(),
+            snapshot,
+            key_id,
+            Some(expiry),
+        )),
+    });
+    Ok(next.run(request).await)
+}
+
+async fn protect_management(
+    State((state, management)): State<(BrokerApiState, ManagementAccess)>,
+    request: Request,
+    next: Next,
+) -> Response {
+    no_store(
+        management_request(&state, &management, request, next)
+            .await
+            .into_response(),
+    )
+}
+
+async fn management_request(
+    state: &BrokerApiState,
+    management: &ManagementAccess,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    management.limits.global()?;
+    let _request_permit = state
+        .request_slots
+        .try_acquire()
+        .map_err(|_| ApiError::RequestCapacityExhausted)?;
+    let wire = access_token(&request)?;
+    let verification = state
+        .authentication_slots
+        .try_acquire()
+        .map_err(|_| ApiError::AuthenticationCapacityExhausted)?;
+    let token = verify_jwt(&management.verifier, wire).await?;
+    drop(verification);
+    if state.shutdown.is_cancelled() {
+        return Err(ApiError::ShuttingDown);
+    }
+    let snapshot = snapshot(&management.access)?;
+    if snapshot.key_is_blocked(&token.issuer, &token.key_id) {
+        return Err(ApiError::InvalidAccessToken);
+    }
+    tracing::Span::current().record("auth_method", "oauth2_management");
+    request.headers_mut().remove(AUTHORIZATION);
+    request.extensions_mut().insert(state.body_timeout);
+    request
+        .extensions_mut()
+        .insert(ManagementCaller { snapshot, token });
+    Ok(next.run(request).await)
+}
+
+async fn management_list_queues(
+    State(state): State<BrokerApiState>,
+    Extension(caller): Extension<ManagementCaller>,
+    ApiPath(namespace): ApiPath<String>,
+    query: ApiQuery<PageQuery>,
+) -> Result<Json<NamePageResponse>, ApiError> {
+    caller.require(
+        &parse_namespace(&namespace)?,
+        ManagementPermission::QueueList,
+    )?;
+    list_queues(State(state), ApiPath(namespace), query).await
+}
+
+async fn management_list_topics(
+    State(state): State<BrokerApiState>,
+    Extension(caller): Extension<ManagementCaller>,
+    ApiPath(namespace): ApiPath<String>,
+    query: ApiQuery<PageQuery>,
+) -> Result<Json<NamePageResponse>, ApiError> {
+    caller.require(
+        &parse_namespace(&namespace)?,
+        ManagementPermission::TopicList,
+    )?;
+    list_topics(State(state), ApiPath(namespace), query).await
+}
+
+async fn management_list_subscriptions(
+    State(state): State<BrokerApiState>,
+    Extension(caller): Extension<ManagementCaller>,
+    ApiPath((namespace, topic)): ApiPath<(String, String)>,
+) -> Result<Json<SubscriptionsResponse>, ApiError> {
+    caller.require(
+        &parse_namespace(&namespace)?,
+        ManagementPermission::SubscriptionList,
+    )?;
+    list_subscriptions(State(state), ApiPath((namespace, topic))).await
+}
+
+async fn management_create_queue(
+    State(state): State<BrokerApiState>,
+    Extension(caller): Extension<ManagementCaller>,
+    ApiPath(namespace): ApiPath<String>,
+    ApiJson(input): ApiJson<NameDto>,
+) -> Result<(StatusCode, Json<NameDto>), ApiError> {
+    let namespace = parse_namespace(&namespace)?;
+    caller.require(&namespace, ManagementPermission::QueueCreate)?;
+    let name = input.name.parse()?;
+    let target = format!("{}/queue:{}", namespace.as_str(), input.name);
+    write_resource(
+        &state.store,
+        Resource {
+            kind: ResourceKind::Queue,
+            namespace,
+            name,
+            topic: None,
+        },
+        Vec::new(),
+        caller.audit("queue.create", target),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(input)))
+}
+
+async fn management_create_topic(
+    State(state): State<BrokerApiState>,
+    Extension(caller): Extension<ManagementCaller>,
+    ApiPath(namespace): ApiPath<String>,
+    ApiJson(input): ApiJson<NameDto>,
+) -> Result<(StatusCode, Json<NameDto>), ApiError> {
+    let namespace = parse_namespace(&namespace)?;
+    caller.require(&namespace, ManagementPermission::TopicCreate)?;
+    let name = input.name.parse()?;
+    let target = format!("{}/topic:{}", namespace.as_str(), input.name);
+    write_resource(
+        &state.store,
+        Resource {
+            kind: ResourceKind::Topic,
+            namespace,
+            name,
+            topic: None,
+        },
+        Vec::new(),
+        caller.audit("topic.create", target),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(input)))
+}
+
+async fn management_create_subscription(
+    State(state): State<BrokerApiState>,
+    Extension(caller): Extension<ManagementCaller>,
+    ApiPath((namespace, topic)): ApiPath<(String, String)>,
+    ApiJson(input): ApiJson<SubscriptionDto>,
+) -> Result<(StatusCode, Json<SubscriptionDto>), ApiError> {
+    let namespace = parse_namespace(&namespace)?;
+    caller.require(&namespace, ManagementPermission::SubscriptionCreate)?;
+    let topic = topic.parse::<EntityName>()?;
+    let name = input.name.parse::<EntityName>()?;
+    let definition = SubscriptionDefinition::try_new(
+        SubscriptionKey::new(namespace.clone(), topic.clone(), name.clone()),
+        input.filters,
+    )?;
+    let response = SubscriptionDto::from(&definition);
+    let target = format!(
+        "{}/subscription:{}/{}",
+        namespace.as_str(),
+        topic.as_str(),
+        name.as_str()
+    );
+    write_resource(
+        &state.store,
+        Resource {
+            kind: ResourceKind::Subscription,
+            namespace,
+            name,
+            topic: Some(topic),
+        },
+        response.filters.clone(),
+        caller.audit("subscription.create", target),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+async fn write_resource(
+    store: &MessageStoreHandle,
+    resource: Resource,
+    filters: Vec<String>,
+    audit: Audit,
+) -> Result<(), ApiError> {
+    store
+        .administer(move |store| {
+            store
+                .resource(resource, filters, false, false, &audit)
+                .map(|()| ((), true))
+        })
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    use crate::broker::{access::AccessConfig, store::actor::start_message_store};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn target_standalone_requires_active_policy_and_scoped_expiring_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("auth.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+version = 1
+
+[data.api_keys]
+enabled = true
+max_ttl = "2160h"
+
+[control]
+socket = "/run/spool-control/admin.sock"
+allowed_uids = [20001]
+"#,
+        )
+        .unwrap();
+        let config = Arc::new(AccessConfig::load(&config_path).unwrap());
+        let (store, worker) = start_message_store(directory.path().join("spool.db"))
+            .await
+            .unwrap();
+        let access = Access::start(store.clone(), config.clone()).await.unwrap();
+        let router = data(
+            store.clone(),
+            access.clone(),
+            &config.data,
+            Health::default(),
+            CancellationToken::new(),
+        )
+        .unwrap();
+
+        let publish = "/v1/namespaces/demo/publish";
+        let request = |path: &str, credential: &str| {
+            Request::post(path)
+                .header(AUTHORIZATION, format!("Bearer {credential}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"target":{"kind":"queue","name":"jobs"},"subject":"reports.requested","contentType":"application/octet-stream","payloadBase64":"AA=="}"#))
+                .unwrap()
+        };
+        let root_secret = "a".repeat(64);
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(request(publish, &root_secret))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let namespace: EntityName = "demo".parse().unwrap();
+        let application: EntityName = "report-api".parse().unwrap();
+        store.create_namespace(namespace.clone()).await.unwrap();
+        store
+            .create_entity(EntityKey::new(
+                namespace.clone(),
+                PublishTarget::Queue("jobs".parse().unwrap()),
+            ))
+            .await
+            .unwrap();
+        access
+            .apply(
+                0,
+                r#"
+version = 1
+
+[[applications]]
+namespace = "demo"
+application = "report-api"
+publish = ["queue:jobs"]
+"#
+                .into(),
+                "test:operator".into(),
+            )
+            .await
+            .unwrap();
+
+        let legacy = store
+            .create_api_key(namespace.clone(), application.clone())
+            .await
+            .unwrap();
+        for rejected in [root_secret, legacy.credential.to_wire_string()] {
+            assert_eq!(
+                router
+                    .clone()
+                    .oneshot(request(publish, &rejected))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let issued = store
+            .issue_api_key(
+                namespace,
+                application,
+                Duration::from_secs(60),
+                Audit {
+                    actor: "test:operator".into(),
+                    action: "api_key.issue",
+                    target: "demo/report-api".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let key = issued.credential.to_wire_string();
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(request("/v1/namespaces", &key))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(request("/v1/namespaces/other/publish", &key))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            router
+                .oneshot(request(publish, &key))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+        drop(access);
+        drop(store);
+        worker.join().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod federated;

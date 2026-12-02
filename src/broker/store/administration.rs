@@ -203,6 +203,7 @@ impl SqliteMessageStore {
         sources: &[i64],
         remove_source: bool,
         actor: &str,
+        allowed_namespaces: Option<&str>,
     ) -> Result<(Vec<RedriveOutcome>, bool), StoreError> {
         let tx = self
             .connection
@@ -211,6 +212,20 @@ impl SqliteMessageStore {
         let mut outcomes = Vec::with_capacity(sources.len());
         let mut created = Vec::new();
         for &source in sources {
+            if let Some(allowed) = allowed_namespaces {
+                let authorized: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM deliveries WHERE id=?1
+                         AND namespace IN (SELECT value FROM json_each(?2)))",
+                        params![source, allowed],
+                        |row| row.get(0),
+                    )
+                    .map_err(StoreError::Admin)?;
+                if !authorized {
+                    outcomes.push(RedriveOutcome::Missing(source));
+                    continue;
+                }
+            }
             let (outcome, receipt) = redrive_on(&tx, source, remove_source, actor)?;
             outcomes.push(outcome);
             created.extend(receipt);

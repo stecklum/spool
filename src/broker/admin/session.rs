@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -15,7 +15,13 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::OnceCell;
 
-use crate::{broker::security::oauth2::JwksProvider, config::ApiToken};
+use crate::{
+    broker::{
+        access::OidcConfig,
+        security::oauth2::{JwksProvider, OAuth2Error},
+    },
+    config::ApiToken,
+};
 
 use super::AdminError;
 
@@ -49,6 +55,7 @@ impl Role {
 pub(super) struct Identity {
     pub issuer: String,
     pub subject: String,
+    pub authenticated_at: Option<u64>,
 }
 
 impl Identity {
@@ -66,33 +73,79 @@ pub(super) struct Session {
     pub csrf: String,
     created: Instant,
     last_used: Instant,
+    policy_revision: Option<i64>,
 }
 
 struct Flow {
     created: Instant,
+    started_at: u64,
     state: String,
     nonce: String,
     verifier: String,
 }
 
-#[derive(Default)]
 pub(super) struct Sessions {
     sessions: Mutex<HashMap<[u8; 32], Session>>,
     flows: Mutex<HashMap<[u8; 32], Flow>>,
     attempts: Mutex<Vec<Instant>>,
+    idle: Duration,
+    absolute: Duration,
+}
+
+impl Default for Sessions {
+    fn default() -> Self {
+        Self::new(IDLE, ABSOLUTE)
+    }
 }
 
 impl Sessions {
+    pub(super) fn new(idle: Duration, absolute: Duration) -> Self {
+        Self {
+            sessions: Mutex::default(),
+            flows: Mutex::default(),
+            attempts: Mutex::default(),
+            idle,
+            absolute,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn new_session(
         &self,
         identity: Identity,
         recovery: bool,
         secure: bool,
     ) -> Result<String, AdminError> {
+        self.replace_session(identity, recovery, secure, None, &HeaderMap::new())
+    }
+
+    pub(super) fn replace_session(
+        &self,
+        identity: Identity,
+        recovery: bool,
+        secure: bool,
+        policy_revision: Option<i64>,
+        headers: &HeaderMap,
+    ) -> Result<String, AdminError> {
         let now = Instant::now();
         let token = random()?;
+        let csrf = random()?;
+        let name = if recovery {
+            RECOVERY_COOKIE
+        } else {
+            SESSION_COOKIE
+        };
         let mut sessions = self.sessions.lock().map_err(|_| AdminError::Unavailable)?;
-        sessions.retain(|_, session| live(session, now));
+        sessions.retain(|_, session| {
+            self.live(session, now)
+                && !session
+                    .policy_revision
+                    .zip(policy_revision)
+                    .is_some_and(|(issued, active)| issued < active)
+        });
+        if let Ok(value) = read_cookie(headers, name) {
+            sessions.remove(&digest(&value));
+        }
         if sessions.len() >= 256 {
             return Err(AdminError::Busy);
         }
@@ -100,19 +153,16 @@ impl Sessions {
             digest(&token),
             Session {
                 identity,
-                csrf: random()?,
+                csrf,
                 created: now,
                 last_used: now,
+                policy_revision,
             },
         );
         Ok(cookie(
-            if recovery {
-                RECOVERY_COOKIE
-            } else {
-                SESSION_COOKIE
-            },
+            name,
             &token,
-            if recovery { RECOVERY } else { ABSOLUTE },
+            if recovery { RECOVERY } else { self.absolute },
             secure,
         ))
     }
@@ -122,6 +172,7 @@ impl Sessions {
         headers: &HeaderMap,
         recovery: bool,
         touch: bool,
+        policy_revision: Option<i64>,
     ) -> Result<(Identity, String), AdminError> {
         let key = digest(&read_cookie(
             headers,
@@ -135,12 +186,35 @@ impl Sessions {
         let now = Instant::now();
         let session = sessions
             .get_mut(&key)
-            .filter(|session| live(session, now) && session.identity.issuer.is_empty() == recovery)
+            .filter(|session| {
+                self.live(session, now)
+                    && session.policy_revision == policy_revision
+                    && session.identity.issuer.is_empty() == recovery
+            })
             .ok_or(AdminError::Unauthorized)?;
         if touch {
             session.last_used = now;
         }
         Ok((session.identity.clone(), session.csrf.clone()))
+    }
+
+    fn live(&self, session: &Session, now: Instant) -> bool {
+        if session.identity.issuer.is_empty() {
+            now.duration_since(session.created) < RECOVERY
+        } else {
+            now.duration_since(session.created) < self.absolute
+                && now.duration_since(session.last_used) < self.idle
+        }
+    }
+
+    pub(super) fn invalidate(&self, issuer: &str, subject: &str) -> Result<(), AdminError> {
+        self.sessions
+            .lock()
+            .map_err(|_| AdminError::Unavailable)?
+            .retain(|_, entry| {
+                entry.identity.issuer != issuer || entry.identity.subject != subject
+            });
+        Ok(())
     }
 
     pub(super) fn logout(
@@ -179,13 +253,16 @@ impl Sessions {
             attempts.push(now);
             return Err(AdminError::Unauthorized);
         }
-        self.new_session(
+        self.replace_session(
             Identity {
                 issuer: String::new(),
                 subject: "bootstrap".into(),
+                authenticated_at: None,
             },
             true,
             secure,
+            None,
+            &HeaderMap::new(),
         )
     }
 
@@ -193,6 +270,7 @@ impl Sessions {
         let metadata = oidc.metadata().await?;
         let flow = Flow {
             created: Instant::now(),
+            started_at: unix_now(),
             state: random()?,
             nonce: random()?,
             verifier: random()?,
@@ -209,6 +287,11 @@ impl Sessions {
             ("code_challenge", &challenge),
             ("code_challenge_method", "S256"),
         ]);
+        if let Some(assurance) = &oidc.assurance {
+            url.query_pairs_mut()
+                .append_pair("max_age", "0")
+                .append_pair("acr_values", &assurance.acr);
+        }
         let token = random()?;
         let mut flows = self.flows.lock().map_err(|_| AdminError::Unavailable)?;
         flows.retain(|_, flow| flow.created.elapsed() < FLOW);
@@ -244,15 +327,6 @@ impl Sessions {
             .filter(|code| !code.is_empty() && code.len() <= 4096)
             .ok_or(AdminError::Unauthorized)?;
         oidc.exchange(&code, &flow).await
-    }
-}
-
-fn live(session: &Session, now: Instant) -> bool {
-    if session.identity.issuer.is_empty() {
-        now.duration_since(session.created) < RECOVERY
-    } else {
-        now.duration_since(session.created) < ABSOLUTE
-            && now.duration_since(session.last_used) < IDLE
     }
 }
 
@@ -310,9 +384,38 @@ pub(in crate::broker) struct Settings {
     pub assets: PathBuf,
     pub(super) oidc: Option<Oidc>,
     pub(in crate::broker) outbound: Vec<String>,
+    pub(super) idle: Duration,
+    pub(super) absolute: Duration,
 }
 
 impl Settings {
+    pub(in crate::broker) fn for_target(
+        origin: &Url,
+        config: &OidcConfig,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let origin = public_origin(origin.as_str())?;
+        let oidc = Oidc::new(
+            &origin,
+            &config.issuer,
+            config.client_id.clone(),
+            &config.client_secret_file,
+            Some(Assurance {
+                max_age: config.privileged_max_auth_age,
+                acr: config.privileged_acr.clone(),
+            }),
+        )?;
+        let (assets, outbound) = assets_and_outbound()?;
+        Ok(Self {
+            origin,
+            recovery: None,
+            assets,
+            oidc: Some(oidc),
+            outbound,
+            idle: config.idle_timeout,
+            absolute: config.absolute_timeout,
+        })
+    }
+
     pub(in crate::broker) fn from_env()
     -> Result<Option<Self>, Box<dyn std::error::Error + Send + Sync>> {
         let setting = |key| std::env::var(key).ok().filter(|value| !value.is_empty());
@@ -350,47 +453,20 @@ impl Settings {
                 );
             }
         };
-        let assets = setting("SPOOL_ADMIN_ASSETS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("web/dist"));
-        let outbound = setting("SPOOL_ADMIN_OUTBOUND_ORIGINS")
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(|value| public_origin(value).map(|origin| origin.origin().ascii_serialization()))
-            .collect::<Result<Vec<_>, _>>()?;
+        let (assets, outbound) = assets_and_outbound()?;
         let oidc = match (
             setting("SPOOL_ADMIN_OIDC_ISSUER"),
             setting("SPOOL_ADMIN_OIDC_CLIENT_ID"),
             setting("SPOOL_ADMIN_OIDC_SECRET_FILE"),
         ) {
             (None, None, None) => None,
-            (Some(issuer), Some(client_id), Some(secret_file)) => {
-                if origin.scheme() != "https" {
-                    return Err("OIDC administration requires an HTTPS SPOOL_ADMIN_ORIGIN".into());
-                }
-                let issuer = Url::parse(&issuer)?;
-                if !safe_https(&issuer) || issuer.query().is_some() {
-                    return Err("Invalid administrative OIDC issuer".into());
-                }
-                let mut file = std::fs::File::open(secret_file)?;
-                let secret = super::read_bounded(&mut file, 4096)?;
-                let client_secret = secret.trim_end_matches(['\r', '\n']).to_owned();
-                if client_secret.is_empty() || client_id.len() > 256 {
-                    return Err("Missing OIDC client credentials".into());
-                }
-                Some(Oidc {
-                    callback: origin.join("/admin/api/v1/session/callback")?,
-                    issuer,
-                    client_id,
-                    client_secret,
-                    client: Client::builder()
-                        .no_proxy()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .timeout(Duration::from_secs(5))
-                        .build()?,
-                    metadata: OnceCell::new(),
-                })
-            }
+            (Some(issuer), Some(client_id), Some(secret_file)) => Some(Oidc::new(
+                &origin,
+                &issuer,
+                client_id,
+                Path::new(&secret_file),
+                None,
+            )?),
             _ => {
                 return Err(
                     "Specify issuer, client ID and secret file for administrative OIDC".into(),
@@ -406,8 +482,25 @@ impl Settings {
             assets,
             oidc,
             outbound,
+            idle: IDLE,
+            absolute: ABSOLUTE,
         }))
     }
+}
+
+fn assets_and_outbound() -> Result<(PathBuf, Vec<String>), Box<dyn std::error::Error + Send + Sync>>
+{
+    let assets = std::env::var("SPOOL_ADMIN_ASSETS")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("web/dist"));
+    let outbound = std::env::var("SPOOL_ADMIN_OUTBOUND_ORIGINS")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|value| public_origin(value).map(|origin| origin.origin().ascii_serialization()))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((assets, outbound))
 }
 
 pub(super) fn safe_https(url: &Url) -> bool {
@@ -446,11 +539,18 @@ fn public_origin(value: &str) -> Result<Url, Box<dyn std::error::Error + Send + 
 
 pub(super) struct Oidc {
     issuer: Url,
+    issuer_name: String,
     client_id: String,
     client_secret: String,
     callback: Url,
     client: Client,
     metadata: OnceCell<Metadata>,
+    assurance: Option<Assurance>,
+}
+
+struct Assurance {
+    max_age: Duration,
+    acr: String,
 }
 struct Metadata {
     authorize: Url,
@@ -481,11 +581,64 @@ struct Claims {
     aud: Audience,
     azp: Option<String>,
     iat: u64,
+    auth_time: Option<u64>,
+    acr: Option<String>,
 }
 
 impl Oidc {
+    fn new(
+        origin: &Url,
+        issuer_name: &str,
+        client_id: String,
+        secret_file: &Path,
+        assurance: Option<Assurance>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        if origin.scheme() != "https" {
+            return Err("OIDC administration requires an HTTPS origin".into());
+        }
+        let issuer = Url::parse(issuer_name)?;
+        if !safe_https(&issuer) || issuer.query().is_some() {
+            return Err("Invalid administrative OIDC issuer".into());
+        }
+        let issuer_name = if assurance.is_some() {
+            issuer_name.to_owned()
+        } else {
+            issuer.as_str().to_owned()
+        };
+        let mut file = std::fs::File::open(secret_file)?;
+        let secret = super::read_bounded(&mut file, 4096)?;
+        let client_secret = secret.trim_end_matches(['\r', '\n']).to_owned();
+        if client_secret.is_empty() || client_id.is_empty() || client_id.len() > 256 {
+            return Err("Missing OIDC client credentials".into());
+        }
+        Ok(Self {
+            issuer,
+            issuer_name,
+            client_id,
+            client_secret,
+            callback: origin.join("/admin/api/v1/session/callback")?,
+            client: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(5))
+                .build()?,
+            metadata: OnceCell::new(),
+            assurance,
+        })
+    }
+
     pub(super) fn issuer(&self) -> &str {
-        self.issuer.as_str()
+        &self.issuer_name
+    }
+
+    pub(super) fn has_recent_authentication(&self, identity: &Identity) -> bool {
+        self.assurance.as_ref().is_none_or(|assurance| {
+            identity.authenticated_at.is_some_and(|time| {
+                let now = unix_now();
+                time <= now.saturating_add(60)
+                    && now.saturating_sub(time) <= assurance.max_age.as_secs()
+            })
+        })
     }
 
     async fn metadata(&self) -> Result<&Metadata, AdminError> {
@@ -508,7 +661,7 @@ impl Oidc {
                         .filter(|url| safe_https(url) && url.origin() == self.issuer.origin())
                         .ok_or(AdminError::Unavailable)
                 };
-                if document.issuer != self.issuer.as_str() {
+                if document.issuer != self.issuer() {
                     return Err(AdminError::Unavailable);
                 }
                 let authorize = parse(&document.authorization_endpoint)?;
@@ -550,17 +703,26 @@ impl Oidc {
             .kid
             .filter(|kid| !kid.is_empty() && kid.len() <= 128)
             .ok_or(AdminError::Unauthorized)?;
-        if header.alg != Algorithm::RS256 {
+        if header.alg != Algorithm::RS256
+            || self.assurance.is_some()
+                && header
+                    .typ
+                    .as_deref()
+                    .is_some_and(|typ| !typ.eq_ignore_ascii_case("jwt"))
+        {
             return Err(AdminError::Unauthorized);
         }
         let key = metadata
             .keys
             .key_for(&kid)
             .await
-            .map_err(|_| AdminError::Unauthorized)?;
+            .map_err(|error| match error {
+                OAuth2Error::KeysUnavailable => AdminError::Unavailable,
+                _ => AdminError::Unauthorized,
+            })?;
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_audience(&[&self.client_id]);
-        validation.set_issuer(&[self.issuer.as_str()]);
+        validation.set_issuer(&[self.issuer()]);
         validation.set_required_spec_claims(&["exp", "sub", "aud", "iss"]);
         validation.validate_nbf = true;
         validation.leeway = 0;
@@ -571,8 +733,9 @@ impl Oidc {
             Audience::One(value) => vec![value],
             Audience::Many(values) => values,
         };
+        let now = unix_now();
         if claims.nonce != flow.nonce
-            || claims.iat > super::now_ms().max(0) as u64 / 1000 + 60
+            || claims.iat > now.saturating_add(60)
             || !super::valid_subject(&claims.sub)
             || !audience.contains(&self.client_id)
             || (audience.len() > 1 || claims.azp.is_some())
@@ -580,11 +743,27 @@ impl Oidc {
         {
             return Err(AdminError::Unauthorized);
         }
+        if let Some(assurance) = &self.assurance
+            && (audience.len() != 1
+                || claims.acr.as_deref() != Some(&assurance.acr)
+                || claims.auth_time.is_none_or(|time| {
+                    time > claims.iat
+                        || time.saturating_add(60) < flow.started_at
+                        || now.saturating_sub(time) > assurance.max_age.as_secs()
+                }))
+        {
+            return Err(AdminError::Unauthorized);
+        }
         Ok(Identity {
-            issuer: self.issuer.as_str().into(),
+            issuer: self.issuer().into(),
             subject: claims.sub,
+            authenticated_at: claims.auth_time,
         })
     }
+}
+
+fn unix_now() -> u64 {
+    super::now_ms().max(0) as u64 / 1000
 }
 
 async fn decode_response<T: serde::de::DeserializeOwned>(
@@ -619,7 +798,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        broker::security::oauth2::tests::{JWKS, sign, unix_now},
+        broker::security::oauth2::tests::{JWKS, unix_now},
         test_support::TestServer,
     };
 
@@ -650,20 +829,45 @@ mod tests {
                         &claims["nonce"]
                     };
                     let now = unix_now();
-                    Json(json!({"id_token":sign("key-a", &json!({
+                    let auth_time = if body["code"] == "expired-authentication" {
+                        now - 301
+                    } else {
+                        now
+                    };
+                    let acr = if body["code"] == "weak-acr" {
+                        "weak"
+                    } else {
+                        "strong"
+                    };
+                    let mut header = jsonwebtoken::Header::new(Algorithm::RS256);
+                    header.kid = Some("key-a".into());
+                    if body["code"] == "access-token" {
+                        header.typ = Some("at+jwt".into());
+                    }
+                    let claims = json!({
                         "iss":"https://issuer.example/","aud":"console","sub":"auth0|operator",
-                        "iat":now,"exp":now+300,"nonce":nonce
-                    }))}))
+                        "iat":now,"exp":now+300,"nonce":nonce,"auth_time":auth_time,"acr":acr
+                    });
+                    let key = jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!(
+                        "../security/oauth2/fixtures/key-a.pem",
+                    ))
+                    .unwrap();
+                    Json(json!({"id_token":jsonwebtoken::encode(&header, &claims, &key).unwrap()}))
                 }
             }),
         ))
         .await;
         let oidc = Oidc {
             issuer: Url::parse("https://issuer.example/").unwrap(),
+            issuer_name: "https://issuer.example/".into(),
             client_id: "console".into(),
             client_secret: "synthetic-secret".into(),
             callback: Url::parse("https://console.example/admin/api/v1/session/callback").unwrap(),
             client: Client::new(),
+            assurance: Some(Assurance {
+                max_age: Duration::from_secs(300),
+                acr: "strong".into(),
+            }),
             metadata: OnceCell::new_with(Some(Metadata {
                 authorize: server.endpoint.join("/authorize").unwrap(),
                 token: server.endpoint.join("/token").unwrap(),
@@ -673,13 +877,22 @@ mod tests {
             })),
         };
         let sessions = Sessions::default();
-        for code in ["wrong-state", "wrong-nonce", "valid"] {
+        for code in [
+            "wrong-state",
+            "wrong-nonce",
+            "weak-acr",
+            "expired-authentication",
+            "access-token",
+            "valid",
+        ] {
             let (location, cookie) = sessions.start_oidc(&oidc).await.unwrap();
             let query = location
                 .query_pairs()
                 .into_owned()
                 .collect::<HashMap<_, _>>();
             assert_eq!(query["scope"], "openid");
+            assert_eq!(query["max_age"], "0");
+            assert_eq!(query["acr_values"], "strong");
             assert_eq!(query["code_challenge_method"], "S256");
             assert!(cookie.contains("HttpOnly") && cookie.contains("Secure"));
             let state = if code == "wrong-state" {
@@ -702,6 +915,7 @@ mod tests {
                 let identity = result.unwrap();
                 assert_eq!(identity.issuer, "https://issuer.example/");
                 assert_eq!(identity.subject, "auth0|operator");
+                assert!(oidc.has_recent_authentication(&identity));
             } else {
                 assert!(matches!(result, Err(AdminError::Unauthorized)));
             }

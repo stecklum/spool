@@ -1,3 +1,4 @@
+use crate::broker::store::LATEST_SCHEMA_VERSION;
 use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -183,7 +184,7 @@ fn store_migrates_from_v3_preserving_available_deliveries() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 13);
+    assert_eq!(version, LATEST_SCHEMA_VERSION);
     let deduplicated_id: i64 = store
         .connection
         .query_row(
@@ -649,7 +650,7 @@ fn store_migrates_from_v4_preserving_delivery_states() {
         .connection
         .pragma_query_one(None, "user_version")
         .unwrap();
-    assert_eq!(version, 13);
+    assert_eq!(version, LATEST_SCHEMA_VERSION);
     for name in [
         "deliveries_expired_queue",
         "deliveries_expired_subscription",
@@ -1348,6 +1349,7 @@ fn complete_batch_rolls_back_on_storage_failure() {
         namespace: ns.clone(),
         application: "worker".parse().unwrap(),
         key_id: ApiKey::generate().unwrap().id(),
+        expires_at: None,
     });
     let access = policy.consumer_access(&principal, &ns).unwrap();
     let batch = store

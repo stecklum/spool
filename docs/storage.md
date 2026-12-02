@@ -63,11 +63,11 @@ The active TTL index covers only available and leased deliveries with an expiry.
 
 - `store::namespaces` owns registration, lookup and name pagination. It requests one row beyond the page limit to determine if a continuation cursor is needed.
 - `store::resources` stores queues and topics in their namespaces and persists subscription filters transactionally alongside their subscription. Target checks validate the exact queue or topic/subscription pair. Publish loads filters for the target topic to decide fan-out.
-- `store::api_keys` records issued key IDs, digests and logical identities after validating the namespace. Authentication checks revocation and compares digests in constant time. Listing retains both active and revoked metadata. Revocation preserves the original timestamp after the first successful revoke.
+- `store::api_keys` records issued key IDs, digests and logical identities after validating the namespace. Authentication checks expiration and revocation and compares digests in constant time. Listing retains active, expired and revoked metadata. Revocation preserves the original timestamp after the first successful revoke.
 
 ## Schema migrations
 
-The broker supports schema version **13**. All pending scripts, including the `PRAGMA user_version` update, run in one immediate transaction at startup. A version newer than the binary supports causes startup to fail.
+The broker supports schema version **15**. All pending scripts, including the `PRAGMA user_version` update, run in one immediate transaction at startup. A version newer than the binary supports causes startup to fail.
 
 | Migration | Schema change |
 | --- | --- |
@@ -84,6 +84,8 @@ The broker supports schema version **13**. All pending scripts, including the `P
 | 011 | Namespace/message and deduplication/message indexes for bounded retention scans |
 | 012 | Console roles, configuration revisions, audit, redrive markers and inspection indexes |
 | 013 | Removal timestamps for redriven dead letters |
+| 014 | API key expiration timestamps, with existing keys retained for migration |
+| 015 | Active authentication policy and revisions |
 
 Keep verified backups for upgrades. Restore from a compatible backup when reverting to a binary that cannot open the upgraded schema. [Upgrade procedure](operations.md#upgrade)
 

@@ -63,6 +63,99 @@ async fn join(handle: MessageStoreHandle, worker: MessageStoreWorker) {
 }
 
 #[tokio::test]
+async fn guarded_receive_waits_stop_on_key_revocation_policy_change_and_expiry() {
+    let (_directory, handle, worker, namespace, target, queue) = start().await;
+    let admitted = Arc::new(Snapshot::empty());
+    let (active, revisions) = watch::channel(Arc::clone(&admitted));
+    let start_poll = |guard| {
+        let (entered, waiting) = oneshot::channel();
+        let request = ReceiveBatchRequest {
+            access: ConsumerAccess::Trusted,
+            namespace: namespace.clone(),
+            target: queue.clone(),
+            limit: 1,
+            guard: Some(guard),
+        };
+        let receiver = handle.clone();
+        let poll = tokio::spawn(async move {
+            let mut entered = Some(entered);
+            receiver
+                .wait_for_deliveries(request, LONG_WAIT, || {
+                    if let Some(entered) = entered.take() {
+                        let _ = entered.send(());
+                    }
+                    ready(())
+                })
+                .await
+        });
+        (poll, waiting)
+    };
+
+    let key = handle
+        .issue_api_key(
+            namespace.clone(),
+            "worker".parse().unwrap(),
+            Duration::from_secs(60),
+            Audit {
+                actor: "unix:20001".into(),
+                action: "key.issue",
+                target: "veyra/worker".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let (poll, waiting) = start_poll(ReceiveGuard::new(
+        revisions.clone(),
+        Arc::clone(&admitted),
+        Some(key.info.id),
+        key.info.expires_at,
+    ));
+    timeout(TEST_TIMEOUT, waiting).await.unwrap().unwrap();
+    handle
+        .revoke_api_key_audited(
+            namespace.clone(),
+            key.info.id,
+            Audit {
+                actor: "unix:20001".into(),
+                action: "key.revoke",
+                target: key.info.id.to_wire_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        timeout(TEST_TIMEOUT, poll).await.unwrap().unwrap(),
+        Err(StoreError::CredentialInvalid)
+    ));
+
+    let (poll, waiting) = start_poll(ReceiveGuard::new(
+        revisions.clone(),
+        Arc::clone(&admitted),
+        None,
+        None,
+    ));
+    timeout(TEST_TIMEOUT, waiting).await.unwrap().unwrap();
+    let updated = Arc::new(Snapshot::parse(1, "version = 1").unwrap());
+    active.send_replace(Arc::clone(&updated));
+    assert!(matches!(
+        timeout(TEST_TIMEOUT, poll).await.unwrap().unwrap(),
+        Err(StoreError::AccessChanged)
+    ));
+
+    let expiry = SystemTime::now() + Duration::from_millis(100);
+    let (poll, _waiting) = start_poll(ReceiveGuard::new(revisions, updated, None, Some(expiry)));
+    assert!(matches!(
+        timeout(TEST_TIMEOUT, poll).await.unwrap().unwrap(),
+        Err(StoreError::CredentialInvalid)
+    ));
+
+    let message = publish(&handle, &namespace, &target).await;
+    let delivery = handle.receive(namespace, queue).await.unwrap().unwrap();
+    assert_eq!(delivery.message().id(), message);
+    join(handle, worker).await;
+}
+
+#[tokio::test]
 async fn concurrent_batch_receives_do_not_overlap() {
     let (_directory, handle, worker, namespace, target, queue) = start().await;
     let mut published = HashSet::new();

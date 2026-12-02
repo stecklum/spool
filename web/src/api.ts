@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from 'react'
 export const base = '/admin/api/v1'
 export type Role = 'viewer' | 'operator' | 'admin'
 export type Session = { signedIn: false; oidc: boolean; recovery: boolean } |
-  { signedIn: true; actor: string; role: Role; csrf: string }
+  { signedIn: true; actor: string; role: Role; csrf: string; brokerRole: Role | null; managedPolicy: boolean; canIssueKeys: boolean }
 export type Kind = 'namespace' | 'queue' | 'topic' | 'subscription'
 export type Resource = { kind: Kind; namespace: string; name: string; topic?: string; filters: string[] }
 export type Scope = { namespace?: string; kind?: string; name?: string; subscription?: string }
@@ -27,7 +27,7 @@ export type History = { scope: string; bucketMs: number; points: Point[] }
 export type Document = { authorizationToml: string; oauth2Toml: string; monitoringToml: string;
   webhook: { namespace: string; target: string; url: string } | null; historyTargets: { namespace: string; target: string }[] }
 export type Revision = { revision: number; document: Document }
-export type ApiKey = { keyId: string; application: string; createdAtMs: number; revokedAtMs?: number }
+export type ApiKey = { keyId: string; application: string; createdAtMs: number; revokedAtMs?: number; expiresAtMs?: number }
 export type Diagnostic = { id: string; timeMs: number; kind: string; traceId?: string; level?: string;
   data: { message?: string; target?: string; name?: string; parentSpanId?: string; spanId?: string;
     durationMs?: number; fields?: Record<string, string>; attributes?: Record<string, string> } }

@@ -12,8 +12,14 @@ public sealed class OAuth2Options
     public required string ClientId { get; init; }
 
     [JsonIgnore, DebuggerBrowsable(DebuggerBrowsableState.Never)]
-    public required string ClientSecret { get; init; }
+    public string? ClientSecret { get; init; }
 
+    /// <summary>Supplies a fresh signed client assertion for each token request.</summary>
+    [JsonIgnore, DebuggerBrowsable(DebuggerBrowsableState.Never)]
+    public Func<CancellationToken, ValueTask<string>>? ClientAssertionProvider { get; init; }
+
+    /// <summary>The absolute resource indicator sent to the token endpoint.</summary>
+    public Uri? Resource { get; init; }
     public string? Scope { get; init; }
 }
 
@@ -38,8 +44,13 @@ public sealed class OAuth2CredentialProvider : ICredentialProvider
         if (endpoint is not { IsAbsoluteUri: true, Scheme: "https" } || string.IsNullOrEmpty(endpoint.Host)
             || endpoint.UserInfo.Length != 0 || endpoint.Fragment.Length != 0)
             throw new ArgumentException("Use an absolute HTTPS token endpoint without user info or a fragment.", nameof(options));
-        if (string.IsNullOrEmpty(options.ClientId) || string.IsNullOrEmpty(options.ClientSecret))
-            throw new ArgumentException("OAuth2 client credentials must be configured.", nameof(options));
+        if (string.IsNullOrEmpty(options.ClientId))
+            throw new ArgumentException("Configure an OAuth2 client ID.", nameof(options));
+        if (options.ClientSecret is "" || (options.ClientSecret is null) == (options.ClientAssertionProvider is null))
+            throw new ArgumentException("Configure exactly one client secret or client assertion provider.", nameof(options));
+        if (options.Resource is { } resource && (!resource.IsAbsoluteUri || resource.UserInfo.Length != 0
+            || resource.Fragment.Length != 0 || resource.OriginalString.Any(c => char.IsControl(c) || char.IsWhiteSpace(c))))
+            throw new ArgumentException("Use an absolute resource URI without user info or a fragment.", nameof(options));
 
         _options = options;
         _clients = clients;
@@ -98,12 +109,24 @@ public sealed class OAuth2CredentialProvider : ICredentialProvider
         var form = new List<KeyValuePair<string, string>>
         {
             new("grant_type", "client_credentials"),
-            new("client_id", _options.ClientId),
-            new("client_secret", _options.ClientSecret)
+            new("client_id", _options.ClientId)
         };
+        if (_options.ClientSecret is { } secret)
+        {
+            form.Add(new("client_secret", secret));
+        }
+        else
+        {
+            var assertion = await GetClientAssertionAsync(_options.ClientAssertionProvider!, cancellationToken).ConfigureAwait(false);
+            form.Add(new("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"));
+            form.Add(new("client_assertion", assertion));
+        }
         if (_options.Scope is { } scope)
             form.Add(new("scope", scope));
+        if (_options.Resource is { } resource)
+            form.Add(new("resource", resource.OriginalString));
 
+        cancellationToken.ThrowIfCancellationRequested();
         using var client = _clients.CreateClient(HttpResources.TokenClient);
         using var request = new HttpRequestMessage(HttpMethod.Post, _options.TokenEndpoint)
         {
@@ -124,6 +147,32 @@ public sealed class OAuth2CredentialProvider : ICredentialProvider
         if (!cached.IsUsable(_time.GetElapsedTime(requestedAt)))
             throw new SpoolCredentialException("The token arrived outside its usable lifetime.");
         return cached;
+    }
+
+    private static async Task<string> GetClientAssertionAsync(Func<CancellationToken, ValueTask<string>> provider,
+        CancellationToken cancellationToken)
+    {
+        string assertion;
+        try
+        {
+            var pending = provider(cancellationToken);
+            assertion = pending.IsCompletedSuccessfully ? pending.Result
+                : await pending.AsTask().WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new SpoolCredentialException("OAuth2 client assertion acquisition failed.");
+        }
+
+        if (!BrokerValue.IsBearer(assertion) || assertion.Split('.') is not [{ Length: > 0 }, { Length: > 0 }, { Length: > 0 }]
+            || !assertion.All(character => char.IsAsciiLetterOrDigit(character) || character is '.' or '-' or '_'))
+            throw new SpoolCredentialException("The client assertion provider returned an invalid JWT.");
+        return assertion;
     }
 
     private sealed class CachedToken(string token, long requestedAt, TimeSpan lifetime)

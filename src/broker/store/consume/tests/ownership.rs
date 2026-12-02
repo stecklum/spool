@@ -44,6 +44,7 @@ fn delivery_ownership_is_preserved_and_cleared_across_transitions() {
                     namespace: ns.clone(),
                     application: name.parse().unwrap(),
                     key_id: ApiKey::generate().unwrap().id(),
+                    expires_at: None,
                 }),
                 &ns,
             )

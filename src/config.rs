@@ -1,5 +1,5 @@
 mod broker;
-pub(crate) use broker::BrokerConfig;
+pub(crate) use broker::{BrokerConfig, TargetNetwork};
 
 use std::{error::Error, fmt::Display, net::SocketAddr, str::FromStr};
 

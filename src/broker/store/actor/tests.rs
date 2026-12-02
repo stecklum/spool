@@ -109,13 +109,14 @@ fn abandoned_receive_response_is_recovered_after_restart() {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .unwrap();
             let (response, result) = oneshot::channel();
-            let command = MessageStoreCommand::ReceiveBatch {
+            let command = ReceiveBatchRequest {
                 access: ConsumerAccess::Trusted,
                 namespace: namespace.clone(),
                 target: delivery_target.clone(),
                 limit: 1,
-                response,
-            };
+                guard: None,
+            }
+            .command(response);
             assert!(handle.sender.try_send(QueuedCommand::new(command)).is_ok());
             drop(result);
             gate.rollback().unwrap();

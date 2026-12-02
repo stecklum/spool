@@ -1,6 +1,6 @@
 # Configuration and deployment
 
-The [quickstart](quickstart.md) shows a minimal container setup. The broker reads environment variables at process start. Apply changes by restarting the process or recreating the container with the same data volume. The [broker console](admin.md#apply-and-restore-configuration) can manage application authorization, broker OAuth2, webhook and monitoring settings as persisted revisions.
+The [quickstart](quickstart.md) shows the legacy container setup. The broker reads environment variables at process start. Apply changes by restarting the process or recreating the container with the same data volume. For separate workload and operator access, set `SPOOL_AUTH_CONFIG` and apply application permissions with `spoolctl`. [Authentication profiles](auth-profiles.md)
 
 ## Broker settings
 
@@ -11,20 +11,21 @@ The [quickstart](quickstart.md) shows a minimal container setup. The broker read
 | `SPOOL_BIND_ADDR` | `127.0.0.1:3000` | Numeric IPv4 or IPv6 socket address. Pass `0.0.0.0:3000` inside a container whose port needs to be reachable from outside the container. |
 | `SPOOL_ALLOW_REMOTE_BIND` | Unset | Set to `1` to allow a non-loopback listener. Other explicit values prevent startup. |
 | `SPOOL_BROKER_DB` | `spool.db` in the binary, `/var/lib/spool/spool.db` in the image | SQLite file path. Relative paths resolve from the process working directory. |
-| `SPOOL_API_TOKEN_FILE` | Unset | Bootstrap token file. The broker reads up to 1,024 bytes and removes one optional final LF or CRLF. |
-| `SPOOL_API_TOKEN` | Unset | Bootstrap token supplied directly as exactly 64 hexadecimal ASCII characters. |
-| `SPOOL_AUTHORIZATION_CONFIG` | Unset | [Application policy TOML](security.md#resource-authorization). The default policy gives application identities zero resource permissions. |
-| `SPOOL_OAUTH2_CONFIG` | Unset | [OAuth2 issuer, JWKS and bindings TOML](security.md#oauth2-verification). JWT authentication is enabled when this file is supplied. |
+| `SPOOL_AUTH_CONFIG` | Unset | Read-only TOML configuration for the [standalone and federated profiles](auth-profiles.md). |
+| `SPOOL_API_TOKEN_FILE` | Unset | Legacy bootstrap token file. The broker reads up to 1,024 bytes and removes one optional final LF or CRLF. |
+| `SPOOL_API_TOKEN` | Unset | Legacy bootstrap token supplied directly as exactly 64 hexadecimal ASCII characters. |
+| `SPOOL_AUTHORIZATION_CONFIG` | Unset | Legacy [application policy TOML](security.md#resource-authorization). The default policy gives application identities zero resource permissions. |
+| `SPOOL_OAUTH2_CONFIG` | Unset | Legacy [OAuth2 issuer, JWKS and bindings TOML](security.md#oauth2-verification). JWT authentication is enabled when this file is supplied. |
 | `SPOOL_MONITORING_CONFIG` | Unset | [Monitoring targets TOML](operations.md#target-statistics). |
 | `SPOOL_WEBHOOK_NAMESPACE` | Unset | Namespace containing the webhook's delivery target. |
 | `SPOOL_WEBHOOK_TARGET` | Unset | `queue:<name>` or `subscription:<topic>/<name>`. |
 | `SPOOL_WEBHOOK_URL` | Unset | Operator-defined HTTP(S) destination with a host. Set all three webhook variables together. |
-| `SPOOL_ADMIN_ENABLED` | Off | Set to `1` to expose the [broker console](admin.md), then configure OIDC or a private recovery listener. |
+| `SPOOL_ADMIN_ENABLED` | Off | Legacy setting. Set to `1` to expose the [broker console](admin.md), then configure OIDC or a private recovery listener. |
 | `SPOOL_TELEMETRY` | `otlp` | Use `off` for local logging or `otlp` to also export OpenTelemetry signals. Console telemetry stays local in both modes. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` | OTLP/gRPC endpoint for all signals. The signal-specific OTLP endpoint variables can override it. |
 | `RUST_LOG` | `spool=info,opentelemetry_sdk=warn,opentelemetry_otlp=warn` | Local log filter. Unset or invalid filters use the built-in value. |
 
-Set exactly one bootstrap token source. For deployed containers, mount a token file read-only. Keep credential values outside version control and outside the environment file used in the quickstart.
+For legacy authentication, set exactly one bootstrap token source. For deployed containers, mount a token file read-only. Keep credential values outside version control and outside the environment file used in the quickstart.
 
 ## Container files and permissions
 
@@ -36,7 +37,7 @@ Set exactly one bootstrap token source. For deployed containers, mount a token f
 
 Use one broker process per database and a persistent local filesystem. For bind-mounted data volumes and user namespaces, check the ownership visible inside the container before starting the broker. Keep the same data volume across container upgrades and configuration changes.
 
-Provision namespaces and delivery targets with the bootstrap credential before enabling configurations that reference them. Startup validates namespaces in authorization and OAuth2 bindings, and validates the specific delivery targets in the monitoring and webhook configurations. OAuth2 startup also requires a usable JWKS response. Check `docker logs spool` if startup exits before readiness.
+Provision namespaces and delivery targets before applying a policy that references them. Use the private socket with the new profiles or the bootstrap credential with legacy authentication. Legacy OAuth2 initialization requires a usable JWKS response at startup. The federated profile can initialize with the IdP unavailable. Only requests that require unavailable signing keys fail. Check `docker logs spool` if startup exits before readiness.
 
 ## Network and TLS
 

@@ -15,7 +15,9 @@ use crate::broker::resource::ResourceError;
 use crate::broker::retry::RetryError;
 use crate::broker::security::ApiKeyGenerationError;
 
+mod access;
 pub(crate) mod actor;
+pub(in crate::broker) use actor::ReceiveGuard;
 pub(in crate::broker) mod administration;
 mod api_keys;
 mod consume;
@@ -31,6 +33,9 @@ pub(super) mod retention;
 pub(super) mod statistics;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(in crate::broker) use migrations::LATEST_SCHEMA_VERSION;
 
 const INSERT_MESSAGE: &str = include_str!("store/scripts/insert_message.sql");
 const GET_MESSAGE: &str = include_str!("store/scripts/get_message.sql");
@@ -66,6 +71,9 @@ pub(crate) enum StoreError {
     ReadApiKey(Error),
     RevokeApiKey(Error),
     ApiKeyNotFound,
+    InvalidApiKeyLifetime,
+    CredentialInvalid,
+    AccessChanged,
     InvalidPageLimit,
     TopicNotFound,
     TargetNotFound,
@@ -147,6 +155,11 @@ impl Display for StoreError {
             Self::ReadApiKey(error) => write!(f, "failed to read API key: {error}"),
             Self::RevokeApiKey(error) => write!(f, "failed to revoke API key: {error}"),
             Self::ApiKeyNotFound => f.write_str("API key not found in namespace"),
+            Self::InvalidApiKeyLifetime => {
+                f.write_str("API key lifetime must be between one second and 90 days")
+            }
+            Self::CredentialInvalid => f.write_str("receive credential expired or was revoked"),
+            Self::AccessChanged => f.write_str("access policy changed while waiting to receive"),
             Self::InvalidPageLimit => f.write_str("page limit must be in 1..=100"),
             Self::TopicNotFound => f.write_str("topic not found in namespace"),
             Self::TargetNotFound => f.write_str("broker target not found in namespace"),
@@ -239,6 +252,9 @@ impl std::error::Error for StoreError {
             | Self::NamespaceAlreadyExists
             | Self::NamespaceNotFound
             | Self::ApiKeyNotFound
+            | Self::InvalidApiKeyLifetime
+            | Self::CredentialInvalid
+            | Self::AccessChanged
             | Self::InvalidPageLimit
             | Self::TopicNotFound
             | Self::TargetNotFound

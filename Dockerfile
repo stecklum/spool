@@ -46,7 +46,7 @@ RUN --mount=type=secret,id=build_ca \
             CARGO_HTTP_PROXY_CAINFO=/run/secrets/build_ca SSL_CERT_FILE=/run/secrets/build_ca; \
     fi; \
     cargo build --release --locked; \
-    install -m 0755 target/release/spool /usr/local/bin/spool
+    install -m 0755 target/release/spool target/release/spoolctl /usr/local/bin/
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 RUN apt-get update \
@@ -56,7 +56,7 @@ RUN apt-get update \
     && useradd --uid 10001 --gid 10001 --home-dir /var/lib/spool --no-create-home --shell /usr/sbin/nologin spool \
     && install -d -o 10001 -g 10001 -m 0750 /var/lib/spool
 
-COPY --from=builder /usr/local/bin/spool /usr/local/bin/spool
+COPY --from=builder /usr/local/bin/spool /usr/local/bin/spoolctl /usr/local/bin/
 COPY --from=console /web/dist /usr/local/share/spool/admin
 COPY LICENSE /usr/share/licenses/spool/LICENSE
 LABEL org.opencontainers.image.title="SPOOL" \

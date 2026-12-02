@@ -163,6 +163,7 @@ fn attempt_budget(
 pub(crate) struct WebhookAdapter {
     store: MessageStoreHandle,
     binding: WebhookBinding,
+    access: ConsumerAccess,
     transport: WebhookTransport,
     metrics: super::metrics::BrokerMetrics,
     settings: WebhookSettings,
@@ -176,10 +177,29 @@ impl WebhookAdapter {
         binding: WebhookBinding,
         settings: WebhookSettings,
     ) -> Result<Self, WebhookError> {
+        Self::with_access(store, binding, settings, ConsumerAccess::Trusted)
+    }
+
+    pub(crate) fn new_scoped(
+        store: MessageStoreHandle,
+        binding: WebhookBinding,
+        settings: WebhookSettings,
+    ) -> Result<Self, WebhookError> {
+        let access = ConsumerAccess::for_webhook(binding.namespace(), binding.target());
+        Self::with_access(store, binding, settings, access)
+    }
+
+    fn with_access(
+        store: MessageStoreHandle,
+        binding: WebhookBinding,
+        settings: WebhookSettings,
+        access: ConsumerAccess,
+    ) -> Result<Self, WebhookError> {
         let transport = WebhookTransport::new(binding.endpoint().clone())?;
         Ok(Self {
             store,
             binding,
+            access,
             transport,
             metrics: super::metrics::BrokerMetrics::new(&super::metrics::meter()),
             settings,
@@ -200,7 +220,7 @@ impl WebhookAdapter {
         let deliveries = self
             .store
             .receive_wait(
-                ConsumerAccess::Trusted,
+                self.access.clone(),
                 self.binding.namespace().clone(),
                 self.binding.target().clone(),
                 self.settings.batch_size(),
@@ -266,14 +286,10 @@ impl WebhookAdapter {
                 LeaseSettlement::new(delivery.namespace().clone(), delivery.id(), lease.token());
             let result = if success {
                 span.record("settlement", "complete");
-                self.store
-                    .complete(ConsumerAccess::Trusted, settlement)
-                    .await
+                self.store.complete(self.access.clone(), settlement).await
             } else {
                 span.record("settlement", "abandon");
-                self.store
-                    .abandon(ConsumerAccess::Trusted, settlement)
-                    .await
+                self.store.abandon(self.access.clone(), settlement).await
             };
             match result {
                 Err(StoreError::LeaseLost) => {

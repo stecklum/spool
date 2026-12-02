@@ -50,6 +50,12 @@ struct HistoryTarget {
 
 impl Document {
     pub(in crate::broker) fn from_env() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::from_deployment(false)
+    }
+
+    fn from_deployment(
+        target_access: bool,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         fn file(key: &str) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
             match std::env::var(key) {
                 Ok(path) => Ok(read_bounded(&mut std::fs::File::open(path)?, 128 * 1024)?),
@@ -58,8 +64,16 @@ impl Document {
             }
         }
         Ok(Self {
-            authorization_toml: file("SPOOL_AUTHORIZATION_CONFIG")?,
-            oauth2_toml: file("SPOOL_OAUTH2_CONFIG")?,
+            authorization_toml: if target_access {
+                String::new()
+            } else {
+                file("SPOOL_AUTHORIZATION_CONFIG")?
+            },
+            oauth2_toml: if target_access {
+                String::new()
+            } else {
+                file("SPOOL_OAUTH2_CONFIG")?
+            },
             monitoring_toml: file("SPOOL_MONITORING_CONFIG")?,
             webhook: std::env::var("SPOOL_WEBHOOK_URL").ok().map(|url| Webhook {
                 namespace: std::env::var("SPOOL_WEBHOOK_NAMESPACE").unwrap_or_default(),
@@ -187,6 +201,7 @@ pub(in crate::broker) struct Active {
     pub monitoring: Option<Vec<monitoring::Target>>,
     pub(super) history: Vec<Scope>,
     oauth2_source: String,
+    authorization_source: String,
     webhook_source: Option<Webhook>,
 }
 
@@ -196,6 +211,7 @@ pub(in crate::broker) struct Configuration {
     pub active: watch::Sender<Arc<Active>>,
     store: MessageStoreHandle,
     outbound: Vec<String>,
+    target_access: bool,
 }
 
 impl Configuration {
@@ -204,11 +220,30 @@ impl Configuration {
         store: MessageStoreHandle,
         outbound: Vec<String>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::start_with_access(initial, store, outbound, false).await
+    }
+
+    pub(in crate::broker) async fn start_target(
+        initial: Option<(i64, Document)>,
+        store: MessageStoreHandle,
+        outbound: Vec<String>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::start_with_access(initial, store, outbound, true).await
+    }
+
+    async fn start_with_access(
+        initial: Option<(i64, Document)>,
+        store: MessageStoreHandle,
+        outbound: Vec<String>,
+        target_access: bool,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let (mut revision, document) = match initial {
             Some(config) => config,
+            None if target_access => (0, Document::from_deployment(true)?),
             None => (0, Document::from_env()?),
         };
-        let active = prepare(&store, &document, None, None).await?;
+        let allowed = target_access.then_some(outbound.as_slice());
+        let active = prepare(&store, &document, None, allowed, target_access).await?;
         if revision == 0 {
             let encoded = serde_json::to_string(&document)?;
             let audit = Audit {
@@ -228,14 +263,29 @@ impl Configuration {
             active,
             store,
             outbound,
+            target_access,
         })
     }
 
     pub(super) async fn validate(&self, document: &Document) -> Result<Arc<Active>, AdminError> {
         let current = self.active.borrow().clone();
-        prepare(&self.store, document, Some(&current), Some(&self.outbound))
-            .await
-            .map(Arc::new)
+        if self.target_access
+            && (document.authorization_toml != current.authorization_source
+                || document.oauth2_toml != current.oauth2_source)
+        {
+            return Err(AdminError::Invalid(
+                "Manage authentication policy through the control socket.",
+            ));
+        }
+        prepare(
+            &self.store,
+            document,
+            Some(&current),
+            Some(&self.outbound),
+            self.target_access,
+        )
+        .await
+        .map(Arc::new)
     }
 
     pub(super) async fn apply(
@@ -275,14 +325,24 @@ impl Configuration {
         Ok(current.clone())
     }
 
-    pub(super) async fn delete(&self, resource: Resource, audit: Audit) -> Result<(), AdminError> {
+    pub(super) async fn delete(
+        &self,
+        resource: Resource,
+        audit: Audit,
+        target: Option<crate::broker::access::Access>,
+    ) -> Result<(), AdminError> {
         let controller = self.clone();
-        tokio::spawn(async move { controller.delete_inner(resource, audit).await })
+        tokio::spawn(async move { controller.delete_inner(resource, audit, target).await })
             .await
             .map_err(|_| AdminError::Unavailable)?
     }
 
-    async fn delete_inner(&self, resource: Resource, audit: Audit) -> Result<(), AdminError> {
+    async fn delete_inner(
+        &self,
+        resource: Resource,
+        audit: Audit,
+        target: Option<crate::broker::access::Access>,
+    ) -> Result<(), AdminError> {
         let current = self.revision.lock().await;
         if current.document.references(&resource) {
             return Err(AdminError::Conflict(
@@ -291,6 +351,9 @@ impl Configuration {
         }
         self.store
             .administer(move |store| {
+                if target.is_some_and(|access| access.snapshot().references_resource(&resource)) {
+                    return Err(StoreError::AdminConflict);
+                }
                 store
                     .resource(resource, Vec::new(), false, true, &audit)
                     .map(|()| ((), false))
@@ -305,10 +368,15 @@ async fn prepare(
     document: &Document,
     previous: Option<&Active>,
     outbound: Option<&[String]>,
+    target_access: bool,
 ) -> Result<Active, AdminError> {
-    let authorization = AuthorizationPolicy::parse(document.authorization_toml.as_bytes())
-        .map_err(AdminError::Invalid)?;
-    let oauth2 = if document.oauth2_toml.trim().is_empty() {
+    let authorization = if target_access {
+        AuthorizationPolicy::default()
+    } else {
+        AuthorizationPolicy::parse(document.authorization_toml.as_bytes())
+            .map_err(AdminError::Invalid)?
+    };
+    let oauth2 = if target_access || document.oauth2_toml.trim().is_empty() {
         None
     } else {
         Some(OAuth2Config::parse(document.oauth2_toml.as_bytes()).map_err(AdminError::Invalid)?)
@@ -460,6 +528,7 @@ async fn prepare(
         monitoring,
         history,
         oauth2_source: document.oauth2_toml.clone(),
+        authorization_source: document.authorization_toml.clone(),
         webhook_source: document.webhook.clone(),
     })
 }
