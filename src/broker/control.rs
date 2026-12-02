@@ -434,9 +434,16 @@ mod tests {
 
     use crate::broker::{access::AccessConfig, store::actor::start_message_store};
 
+    fn private_tempdir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn control_socket_requires_the_kernel_peer_uid_and_audits_changes() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let db_path = temp.path().join("spool.db");
         let socket = temp.path().join("control.sock");
         let config_path = temp.path().join("auth.toml");
@@ -577,7 +584,7 @@ consume = ["queue:jobs"]
 
     #[tokio::test]
     async fn control_socket_protects_path_and_preserves_existing_files() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let path = temp.path().join("control.sock");
         fs::write(&path, "existing file").unwrap();
         assert!(Listener::bind(&path, &[1000]).is_err());
