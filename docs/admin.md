@@ -2,61 +2,25 @@
 
 Open `/admin/` to see broker readiness, live throughput, latency, storage pressure and recent diagnostics. Browse published topic messages and their actual fan-out, or inspect a queue or subscription by delivery state. The console ships in the broker container.
 
-The [federated profile](auth-profiles.md#federated-setup) places the console on a separate HTTPS management origin. Assign roles in the policy manifest and apply it through the local control socket. The following console settings and recovery example apply to legacy authentication.
+## Set up operator access
 
-## Try it locally
+Configure the [federated profile](auth-profiles.md#federated-setup) to serve the console at a separate HTTPS management origin. Register the OIDC callback for that origin and mount the client secret read-only. Add the first administrator as a broker-scoped grant in the policy manifest and apply it with `spoolctl` over the private control socket.
 
-Build the image from the repository with `docker build -t spool:local .`. Reuse the token file and data volume from [the quickstart](quickstart.md). Add these flags when starting the container.
+Forward `/admin/` to the management listener through your HTTPS reverse proxy. Preserve the request origin and disable proxy buffering for `/admin/api/v1/telemetry/live` so samples can stream to the browser. Restrict the management origin to operator and automation networks.
 
-```sh
---publish 127.0.0.1:3100:3100 \
---env SPOOL_ADMIN_ENABLED=1 \
---env SPOOL_ADMIN_RECOVERY_BIND=0.0.0.0:3100 \
---env SPOOL_ADMIN_RECOVERY_ALLOW_REMOTE_BIND=1 \
---env SPOOL_ADMIN_RECOVERY_ORIGIN=http://127.0.0.1:3100
-```
+To exercise the console, sign in at the management origin, publish a job with the [HTTP example](http-api.md#example-queue-lifecycle), and select it from the queue. Opening a message leaves deliveries and their leases untouched.
 
-Open `http://127.0.0.1:3100/admin/` and enter the bootstrap token. To try the full path, create a namespace and a queue, publish a job with the [HTTP example](http-api.md#example-queue-lifecycle), then open the queue and select the message. Opening a message leaves deliveries and their leases untouched.
-
-For a native development build, run `npm --prefix web ci`, `npm --prefix web run build` and `cargo run --locked` from the repository root. Supply the regular broker settings plus the recovery settings above, use `127.0.0.1:3100` as the recovery bind, and omit the remote-bind setting.
-
-## Configure sign-in for operators
-
-In Auth0, create a **Regular Web Application**. Enable the Authorization Code grant, use RS256 ID tokens and configure the token endpoint authentication method as **POST** (`client_secret_post`). Register the full callback URL, for example `https://broker.example.com/admin/api/v1/session/callback`. The console uses OpenID Connect discovery, PKCE with S256, state and nonce. Use a user connection with appropriate access controls. The application is distinct from the M2M registrations used by broker clients. [Auth0 confidential clients and PKCE](https://support.auth0.com/center/s/article/combining-pkce-and-a-client-secret-for-auth0-applications)
-
-```dotenv
-SPOOL_ADMIN_ENABLED=1
-SPOOL_ADMIN_ORIGIN=https://broker.example.com
-SPOOL_ADMIN_OIDC_ISSUER=https://your-tenant.eu.auth0.com/
-SPOOL_ADMIN_OIDC_CLIENT_ID=your-console-client-id
-SPOOL_ADMIN_OIDC_SECRET_FILE=/run/secrets/spool_console_oidc
-```
-
-Mount the OIDC client secret as a file readable by the broker user. Use the exact issuer from the discovery document, including its trailing slash if present. SPOOL uses discovery, token and JWKS endpoints on the issuer's HTTPS origin.
-
-To create the first administrator, enable the private recovery listener, authenticate on it, then use **Access → Assign role** with the exact OIDC subject shown by your identity provider, such as `auth0|your-user-id`. Verify public sign-in and remove the recovery environment variables when you recreate the broker. For a remote machine, use an SSH local port forward to its loopback-published recovery port. Keep that listener separate from the public reverse proxy and use a private network for the container. A native recovery bind defaults to requiring a loopback address. The explicit remote-bind setting is for environments such as container port publishing, where host loopback exposure is configured outside the broker.
-
-The reverse proxy can be any HTTPS proxy or load balancer. Forward the `/admin/` paths to the regular broker listener, preserve the request origin, disable proxy buffering for `/admin/api/v1/telemetry/live`, and allow streaming responses. Recovery and public sessions are isolated. Sign-out ends the SPOOL session. The identity provider manages its own sign-in session.
-
-| Setting | Purpose |
-| --- | --- |
-| `SPOOL_ADMIN_ENABLED` | `1` enables the console. The default is off. |
-| `SPOOL_ADMIN_ORIGIN` | Browser-visible origin without a path. HTTPS is required for OIDC. |
-| `SPOOL_ADMIN_OIDC_ISSUER`, `SPOOL_ADMIN_OIDC_CLIENT_ID`, `SPOOL_ADMIN_OIDC_SECRET_FILE` | Set together for public sign-in. |
-| `SPOOL_ADMIN_RECOVERY_BIND`, `SPOOL_ADMIN_RECOVERY_ORIGIN` | Set together for private recovery. The browser origin must use a numeric loopback address. |
-| `SPOOL_ADMIN_RECOVERY_ALLOW_REMOTE_BIND` | Explicitly allows a non-loopback recovery bind inside the container. |
-| `SPOOL_ADMIN_OUTBOUND_ORIGINS` | Space-separated origins for new webhook destinations and broker OAuth2 JWKS endpoints configured in the UI. Use HTTPS or loopback HTTP. |
-| `SPOOL_ADMIN_ASSETS` | Built client directory. The image configures it automatically. A source build defaults to `web/dist`. |
+For a native development build, run `npm --prefix web ci` and `npm --prefix web run build` from the repository root, then start `cargo run --locked` with the federated deployment settings. The native broker looks for built assets in `web/dist`. The container bundles them.
 
 ## Roles and responsibilities
 
 | Role | Access |
 | --- | --- |
-| Viewer | Resource inventory, message metadata and fan-out, health, charts and redacted diagnostics. |
+| Viewer | Resource inventory, message metadata, fan-out and charts within the granted scope. |
 | Operator | Viewer access plus audited payload viewing and download, dead-letter redrive and retention previews. |
-| Admin | Operator access plus resource management, subscription filters, API keys, console roles, retention execution, configuration and audit history. |
+| Admin | Operator access plus resource management, subscription filters, application keys where enabled, and retention execution within the granted scope. |
 
-Console roles apply across broker namespaces and are keyed by the OIDC issuer and subject. Application publish and consume grants remain namespace- and target-scoped. The broker checks console roles per request and rechecks them while streaming. Public sessions use HttpOnly, SameSite and Secure cookies. Mutations require the expected browser origin and a session-bound CSRF token. Sessions are held in memory and end on restart. The recovery session lasts up to 15 minutes. Public sessions have a 30-minute idle limit and an eight-hour absolute limit.
+Assign a role to an exact OIDC issuer and subject at broker or namespace scope. Broker-wide readiness, telemetry and diagnostics require a broker-scoped role. Global configuration, console role visibility and audit history require a broker-scoped admin. Manage role assignments through the local policy. Browser sessions use HttpOnly, SameSite and Secure cookies. Mutations validate the browser origin and a session-bound CSRF token. Sessions use the configured idle and absolute timeouts and end on restart or after a policy change. Before changing keys or applying configuration, use **Sign in again for security changes** to provide fresh MFA evidence for the same account.
 
 ## Work with resources and deliveries
 
@@ -65,25 +29,15 @@ Console roles apply across broker namespaces and are keyed by the OIDC issuer an
 - Editing a subscription filter affects future publications. A resource must be empty and unreferenced before deletion. API-key secrets are returned once when issued. Revocation retains the key record and its audit history.
 - In **Dead letters**, select individual rows or all dead letters on a page. You can accumulate up to 100 selections across pages, then choose **Redrive selected**. Each new copy gets a fresh delivery and attempt budget at its original queue or exact subscription, with the original payload and TTL duration.
 - **Redrive and keep** leaves the originals in the delivery lists. **Redrive and remove** sends the copies and removes the originals from their queue or subscription, the dead-letter list, and current dead-letter counts in the same transaction. The audit log and message history record the removal. Repeating the operation returns the existing copy. Choosing **Redrive and remove** later can remove a previously kept original without sending another copy.
-- **Retention** supports a dry run and explicit application. The same [retention rules](operations.md#retention) apply to the console and broker operations API. The store checks eligibility again when the operator applies a preview.
+- **Retention** supports a dry run and explicit application. The [retention rules](operations.md#retention) protect open and deduplicated messages. The store checks eligibility again when the operator applies a preview.
 
 ## Apply and restore configuration
 
-On first enablement, SPOOL imports application authorization, broker OAuth2 validation, webhook binding and monitoring from the environment and referenced TOML files. The active revision is stored in the broker database. Subsequent startups load the active revision, even if the console is disabled. Manage further changes in the console after the first import.
+SPOOL imports its webhook binding and monitoring settings on first startup and stores the active revision in the broker database. Manage webhook settings, monitoring and telemetry history in the console. Manage authentication and authorization policy with `spoolctl`.
 
-Validate changes before applying if you want to check syntax, resource references and signing-key reachability. Apply rechecks the configuration and commits a new revision. Restoring one of the last 50 revisions creates another revision. Concurrent edits produce a revision conflict and can be reloaded. Application authorization and OAuth2 changes apply to new requests. A changed webhook or monitoring sampler switches after the previous instance has shut down.
+Validate changes before applying them to check syntax and resource references. Applying changes commits a new revision. Restoring one of the last 50 revisions creates another revision. Concurrent edits produce a revision conflict and can be reloaded. A changed webhook or monitoring sampler switches after the previous instance has shut down.
 
-For example, this authorization policy lets an application called `worker` publish and consume on `demo/jobs`. Create the namespace and queue first. Issue that application a key under **Access** after applying the policy.
-
-```toml
-[[applications]]
-namespace = "demo"
-application = "worker"
-publish = ["queue:jobs"]
-consume = ["queue:jobs"]
-```
-
-Binding, volume paths, bootstrap tokens, administrative OIDC credentials, the outbound allowlist and OTLP export are deployment settings. Change them in the deployment and restart. The console shows selected runtime settings and fixed broker limits. Backup the primary SQLite database to retain console roles, revisions, audit events and redrive markers.
+Configure listener addresses, volume paths, OIDC credentials, the outbound allowlist and OTLP export at deployment time. Restart the broker to apply deployment changes. Back up the primary SQLite database to retain grants, configuration revisions, audit events and redrive markers.
 
 ## Read the charts
 
@@ -97,8 +51,8 @@ Throughput shows counter rates. Percentiles shown in the console are estimates d
 
 | Module | Responsibility |
 | --- | --- |
-| [Admin router](../src/broker/admin/mod.rs) | Browser routes, static assets, access enforcement, audit and isolation of the recovery listener |
-| [Sessions](../src/broker/admin/session.rs) | Identity discovery, code exchange, token verification, session lifetime and recovery |
+| [Admin router](../src/broker/admin/mod.rs) | Browser routes, static assets, scoped access enforcement and audit |
+| [Sessions](../src/broker/admin/session.rs) | Identity discovery, code exchange, token verification, session lifetime and MFA reauthentication |
 | [Inspection](../src/broker/admin/inspect.rs) | Bounded read-only SQLite access, message pages, payloads and backlog counts |
 | [Configuration](../src/broker/admin/configuration.rs) | Validation, revisions, hot application and resource reference protection |
 | [Administrative storage](../src/broker/store/administration.rs) | Transactional resource changes, redrive, roles and revisions |

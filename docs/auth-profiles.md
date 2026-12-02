@@ -8,7 +8,7 @@ Set `SPOOL_AUTH_CONFIG=/etc/spool/auth.toml` to use separate application and adm
 | Management listener | Disabled | An OIDC console and a scoped REST provisioning API. The REST API uses a separate JWT audience. |
 | Control socket | Local provisioning, policy and key management | Same operations, including recovery when the identity provider is unavailable |
 
-The broker selects the permitted credentials and routes independently on each listener. Both profiles use namespace- and target-scoped workload permissions. A credential rotation that preserves the application identity also preserves lease ownership. Without `SPOOL_AUTH_CONFIG`, the broker uses the [bootstrap authentication settings](security.md).
+The broker selects the permitted credentials and routes independently on each listener. Both profiles use namespace- and target-scoped workload permissions. A credential rotation that preserves the application identity also preserves lease ownership.
 
 ## Standalone setup
 
@@ -186,7 +186,7 @@ Apply the policy on the control socket. Sign in at `https://spool-ops.example.ne
 
 A namespace-scoped console role sees the resources and delivery information in its assigned namespaces. Broker-wide telemetry and diagnostics require a broker-scoped role. Use the socket to change console grants. Publishing a new policy revision ends existing console sessions and live streams, so operators sign in again under the new grants.
 
-The data origin rejects a management token. The management origin rejects a data token. The queue provisioner receives 403 on a topic list request because its grant covers only queues. Routes outside the listener's surface return 404, including the legacy key issuance route on the management listener. Console requests use cookies on `/admin/`. Sign in normally to view the console. Before issuing or revoking a key, or applying or restoring configuration, use **Sign in again for security changes** to provide fresh MFA evidence for the same account. If the broker cannot refresh the public keys needed to authenticate a token, the affected JWT request returns 503. Readiness tracks the applied policy and database health. The local socket remains available to apply a policy that removes a binding.
+The data origin rejects a management token. The management origin rejects a data token. The queue provisioner receives 403 on a topic list request because its grant covers only queues. Use the local control socket to provision namespaces and issue application keys. Console requests use cookies on `/admin/`. Sign in normally to view the console. Before issuing or revoking a key, or applying or restoring configuration, use **Sign in again for security changes** to provide fresh MFA evidence for the same account. If the broker cannot refresh the public keys needed to authenticate a token, the affected JWT request returns 503. Readiness tracks the applied policy and database health. The local socket remains available to apply a policy that removes a binding.
 
 ## Local policy changes and recovery
 

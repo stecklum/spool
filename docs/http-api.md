@@ -48,27 +48,18 @@ The example assumes the queue and application exist. [Provision them in the quic
 
 ## Administration endpoints
 
-In the [federated profile](auth-profiles.md#federated-setup), send a token for the administration audience to the management origin. A management binding grants specific list and create actions on queues, topics and subscriptions in its namespace. The legacy bootstrap credential supports the full endpoint list below. Paths are relative to `/v1`.
+In the [federated profile](auth-profiles.md#federated-setup), send a token for the management audience to the management origin. A management binding grants specific list and create actions on queues, topics and subscriptions in its namespace. Use the private control socket for namespace provisioning, policy and application keys. Paths are relative to `/v1`.
 
 | Method and path | Request or query | Success |
 | --- | --- | --- |
-| `POST /namespaces` | `{"name":"demo"}` | 201 with `name`. |
-| `GET /namespaces` | Optional `limit` and `after`. | 200 name page. |
-| `GET /namespaces/{namespace}` | Path namespace. | 200 with `name`. |
 | `POST /namespaces/{namespace}/queues` | `{"name":"jobs"}` | 201 with `name`. |
 | `GET /namespaces/{namespace}/queues` | Optional `limit` and `after`. | 200 name page. |
 | `POST /namespaces/{namespace}/topics` | `{"name":"orders"}` | 201 with `name`. |
 | `GET /namespaces/{namespace}/topics` | Optional `limit` and `after`. | 200 name page. |
 | `POST /namespaces/{namespace}/topics/{topic}/subscriptions` | `{"name":"audit","filters":["orders.*"]}` | 201 with `name` and `filters`. |
 | `GET /namespaces/{namespace}/topics/{topic}/subscriptions` | Path namespace and topic. | 200 with `subscriptions`. |
-| `POST /namespaces/{namespace}/api-keys` | `{"application":"worker"}` | 201 with key metadata and one-time `apiKey`. |
-| `GET /namespaces/{namespace}/api-keys` | Optional `limit` and `after`. | 200 metadata page, including revoked keys. |
-| `POST /namespaces/{namespace}/api-keys/{keyId}/revoke` | Path namespace and key ID. | 204. Repeating revocation preserves the original revocation time. |
-| `POST /namespaces/{namespace}/dead-letters/query` | `target` and optional `limit` (1–16, default 10). | 200 with `deadLetters`, including `deliveryId`, `reason`, `attemptCount`, `deadLetteredAtUnixMs` and `message`. |
-| `GET /operations/statistics` | None. | 200 with the latest [statistics snapshot](operations.md#target-statistics). |
-| `POST /namespaces/{namespace}/maintenance/prune` | `completedBeforeUnixMs`, `afterMessageId`, `scanLimit`, `dryRun`. | 200 with [retention counters and cursor](operations.md#retention). |
 
-Pages return `items` and `nextAfter`. The page limit defaults to 50 and accepts 1–100. Feed the exact `nextAfter` value into the next request's `after` parameter until it is null. Key IDs are opaque and should be preserved as returned.
+Pages return `items` and `nextAfter`. The page limit defaults to 50 and accepts 1–100. Feed the exact `nextAfter` value into the next request's `after` parameter until it is null.
 
 ## Errors
 
