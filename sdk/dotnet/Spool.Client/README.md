@@ -51,7 +51,7 @@ The example shows one job moving through the broker. In production, persist and 
 | Settle multiple deliveries | `CompleteBatchAsync` with an individual result for each lease |
 | Run a background worker | `AddSpool(...).UseApiKey(...).AddConsumer<TMessage, THandler>(target)` |
 | Use OAuth2 | `OAuth2CredentialProvider` for standard client credentials, or your own `ICredentialProvider` |
-| Provision resources and rotate keys | `SpoolAdministrationClient` with a separate bootstrap credential |
+| Provision resources | `SpoolAdministrationClient` with the management origin and its own credential provider |
 
 The SDK exposes typed broker exceptions and a failure outcome. When a submitted write's result is `Unknown`, it may have committed. For a deduplicated publish, retry with the original key and contents. For settlement, allow lease recovery and handle possible redelivery.
 

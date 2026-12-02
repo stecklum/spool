@@ -182,6 +182,11 @@ jobs:
           '
           docker stop --timeout 60 "$container" >/dev/null
           test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" = 0
+          docker cp "$container:/var/lib/spool/spool.db" "$scratch/spool.db"
+          test -s "$scratch/spool.db"
+          schema=$(sqlite3 "$scratch/spool.db" 'PRAGMA user_version;')
+          [[ "$schema" =~ ^[1-9][0-9]*$ ]]
+          printf 'SPOOL_SCHEMA=%s\n' "$schema" >> "$GITHUB_ENV"
       - name: Record artifact identities
         run: |
           docker save "$SPOOL_IMAGE" | gzip -n > artifacts/spool-image.tar.gz
@@ -194,7 +199,7 @@ jobs:
             sha256sum spool-image.tar.gz "$package" > SHA256SUMS
             {
               printf 'commit=%s\nbroker_version=%s\nsdk_version=%s\n' "$(git rev-parse HEAD)" "$SPOOL_VERSION" "$SPOOL_VERSION"
-              printf 'platform=%s\nschema=13\n' "$TARGET_PLATFORM"
+              printf 'platform=%s\nschema=%s\n' "$TARGET_PLATFORM" "$SPOOL_SCHEMA"
               printf 'http_api=/v1\nimage=%s\nimage_id=%s\nnuget=%s\n' "$SPOOL_IMAGE" "$image_id" "$package"
               printf 'rust=%s\ndotnet_sdk=%s\n' "$rust" "$dotnet"
               printf 'workflow_run=%s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
@@ -226,6 +231,7 @@ jobs:
     outputs:
       image_digest: ${{ steps.image.outputs.digest }}
       package_sha256: ${{ steps.artifacts.outputs.package_sha256 }}
+      schema: ${{ steps.artifacts.outputs.schema }}
       version: ${{ steps.artifacts.outputs.version }}
       commit: ${{ steps.artifacts.outputs.commit }}
     steps:
@@ -254,10 +260,13 @@ jobs:
               grep -Fxq "platform=linux/$arch" release.txt
             )
           done
+          schema=$(sed -n 's/^schema=//p' candidates/candidate-amd64/release.txt)
+          [[ "$schema" =~ ^[1-9][0-9]*$ ]]
+          grep -Fxq "schema=$schema" candidates/candidate-arm64/release.txt
           package="candidates/candidate-amd64/nuget/Spool.Client.$version.nupkg"
           test -s "$package"
-          printf 'version=%s\ncommit=%s\npackage=%s\npackage_sha256=%s\n' \
-            "$version" "$commit" "$package" "$(sha256sum "$package" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\ncommit=%s\nschema=%s\npackage=%s\npackage_sha256=%s\n' \
+            "$version" "$commit" "$schema" "$package" "$(sha256sum "$package" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - name: Check for an existing NuGet version
         id: nuget-status
         env:
@@ -465,6 +474,7 @@ jobs:
       COMMIT: ${{ needs.publish.outputs.commit }}
       IMAGE_DIGEST: ${{ needs.publish.outputs.image_digest }}
       PACKAGE_SHA256: ${{ needs.publish.outputs.package_sha256 }}
+      SCHEMA: ${{ needs.publish.outputs.schema }}
     steps:
       - name: Publish release notes
         shell: bash
@@ -472,7 +482,7 @@ jobs:
           notes=$(mktemp)
           trap 'rm -f -- "$notes"' EXIT
           cat >"$notes" <<MARKDOWN
-          SPOOL $VERSION is available for Linux amd64 and arm64. The broker supports HTTP API v1 and SQLite schema 13.
+          SPOOL $VERSION is available for Linux amd64 and arm64. The broker supports HTTP API v1 and SQLite schema $SCHEMA.
 
           - Source commit: $COMMIT
           - Docker Hub image: $DOCKERHUB_REPOSITORY:$VERSION

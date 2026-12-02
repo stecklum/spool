@@ -1,3 +1,4 @@
+use crate::broker::store::LATEST_SCHEMA_VERSION;
 use std::{
     env,
     path::Path,
@@ -45,6 +46,7 @@ fn access(owner: &str) -> ConsumerAccess {
         namespace: namespace(),
         application: owner.parse().unwrap(),
         key_id: ApiKey::generate().unwrap().id(),
+        expires_at: None,
     });
     policy.consumer_access(&principal, &namespace()).unwrap()
 }
@@ -187,7 +189,7 @@ fn crash_parent_recovers_persisted_leases() {
             let before = rows(&Connection::open(&path).unwrap());
             child.kill();
             let mut store = SqliteMessageStore::open(&path).unwrap();
-            assert_database_integrity(&store.connection, 13);
+            assert_database_integrity(&store.connection, LATEST_SCHEMA_VERSION);
             assert_eq!(rows(&store.connection), before);
             let leased = &before[0];
             let expiry = if ttl {
@@ -257,7 +259,7 @@ fn crash_parent_recovers_persisted_leases() {
                     .unwrap();
                 assert!(receive(&mut store, &owner_b, expiry + 60_000, 1).is_empty());
             }
-            assert_database_integrity(&store.connection, 13);
+            assert_database_integrity(&store.connection, LATEST_SCHEMA_VERSION);
         }
         println!(
             "AfterReceiveCommit {}: {REPETITIONS}/{REPETITIONS} leases persisted and recovered",
@@ -295,7 +297,7 @@ fn crash_parent_preserves_batch_complete_atomicity() {
             child.kill();
 
             let db = Connection::open(&path).unwrap();
-            assert_database_integrity(&db, 13);
+            assert_database_integrity(&db, LATEST_SCHEMA_VERSION);
             let recovered = rows(&db);
             assert_eq!(recovered.len(), 3);
             for (index, (before, after)) in original.iter().zip(&recovered).enumerate() {

@@ -218,7 +218,11 @@ const EFFECTIVE: &str = "CASE
  WHEN d.state='available' AND d.attempt_count<5 THEN 'ready'
  ELSE d.state END";
 
-pub(super) fn messages(db: &mut Connection, query: MessageQuery) -> rusqlite::Result<Value> {
+pub(super) fn messages(
+    db: &mut Connection,
+    query: MessageQuery,
+    allowed_namespaces: Option<String>,
+) -> rusqlite::Result<Value> {
     let topics = query.scope.kind.as_deref() == Some("topic");
     let mut values = vec![now_ms().into()];
     let (select, source, table, row_id) = if topics {
@@ -247,6 +251,12 @@ pub(super) fn messages(db: &mut Connection, query: MessageQuery) -> rusqlite::Re
         sql.push_str(&format!(" AND ({VISIBLE_DELIVERY})"));
     }
     sql.push_str(&query.scope.conditions(table, &mut values));
+    if let Some(allowed) = allowed_namespaces {
+        let allowed = push(&mut values, allowed);
+        sql.push_str(&format!(
+            " AND {table}.namespace IN (SELECT value FROM json_each(?{allowed}))"
+        ));
+    }
     if let Some(id) = query.id {
         sql.push_str(&format!(" AND {row_id}=?{}", push(&mut values, id)));
     }
@@ -322,16 +332,19 @@ pub(super) fn message(
     id: i64,
     payload: bool,
     before: i64,
+    allowed_namespaces: Option<String>,
 ) -> rusqlite::Result<Option<Value>> {
     let tx = db.transaction()?;
     let sql = if payload {
         "SELECT namespace, subject, content_type, headers_json, accepted_at_unix_ms, expires_at_unix_ms,
-          ttl_ms, correlation_id, deduplication_key, payload FROM messages WHERE id=?1"
+          ttl_ms, correlation_id, deduplication_key, payload FROM messages WHERE id=?1
+          AND (?2 IS NULL OR namespace IN (SELECT value FROM json_each(?2)))"
     } else {
         "SELECT namespace, subject, content_type, headers_json, accepted_at_unix_ms, expires_at_unix_ms,
-          ttl_ms, correlation_id, deduplication_key, NULL FROM messages WHERE id=?1"
+          ttl_ms, correlation_id, deduplication_key, NULL FROM messages WHERE id=?1
+          AND (?2 IS NULL OR namespace IN (SELECT value FROM json_each(?2)))"
     };
-    let detail = tx.query_row(sql, [id], |row| {
+    let detail = tx.query_row(sql, params![id, allowed_namespaces], |row| {
         let encoded = row.get::<_, Option<Vec<u8>>>(9)?.map(|bytes| STANDARD.encode(bytes));
         let headers: Value = serde_json::from_str(&row.get::<_,String>(3)?)
             .map_err(|error| rusqlite::Error::FromSqlConversionFailure(3,rusqlite::types::Type::Text,Box::new(error)))?;

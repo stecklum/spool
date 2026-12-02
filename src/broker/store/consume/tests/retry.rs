@@ -1,3 +1,4 @@
+use crate::broker::store::LATEST_SCHEMA_VERSION;
 use crate::broker::{message::MessageTtl, retry::DeadLetterReason};
 
 use super::super::super::tests::LEASE_RECOVERY_SCHEMA;
@@ -158,7 +159,7 @@ fn store_migrates_from_v5_preserving_existing_deliveries() {
             .connection
             .pragma_query_one::<i64>(None, "user_version")
             .unwrap(),
-        13
+        LATEST_SCHEMA_VERSION
     );
     for (id, sql_id, previous) in &fixtures {
         assert!(delivery_state(&store.connection, *id).as_ref() == Some(previous));

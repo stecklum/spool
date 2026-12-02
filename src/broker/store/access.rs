@@ -1,0 +1,92 @@
+use std::{collections::HashSet, time::SystemTime};
+
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
+
+use crate::broker::{access::Snapshot, delivery::DeliveryTarget, message::PublishTarget};
+
+use super::{
+    SqliteMessageStore, StoreError,
+    administration::Audit,
+    namespaces::require_namespace,
+    resources::{require_delivery_target, require_topic},
+    system_time_to_unix_ms,
+};
+
+impl SqliteMessageStore {
+    pub(in crate::broker) fn load_access_policy(
+        &self,
+    ) -> Result<Option<(i64, String)>, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT revision, document FROM auth_policy ORDER BY revision DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(StoreError::Admin)
+    }
+
+    pub(in crate::broker) fn save_access_policy(
+        &mut self,
+        expected: i64,
+        document: &str,
+        policy: &Snapshot,
+        audit: &Audit,
+    ) -> Result<i64, StoreError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::Admin)?;
+        let current: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(revision), 0) FROM auth_policy",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::Admin)?;
+        if current != expected {
+            return Err(StoreError::AdminConflict);
+        }
+        let namespaces: HashSet<_> = policy.namespaces().collect();
+        for namespace in namespaces {
+            require_namespace(&tx, namespace)?;
+        }
+        for (identity, grants) in policy.authorization.grants() {
+            let namespace = identity.namespace();
+            for target in &grants.publish {
+                match target {
+                    PublishTarget::Queue(name) => {
+                        require_delivery_target(
+                            &tx,
+                            namespace,
+                            &DeliveryTarget::Queue(name.clone()),
+                        )?;
+                    }
+                    PublishTarget::Topic(name) => require_topic(&tx, namespace, name)?,
+                }
+            }
+            for target in &grants.consume {
+                require_delivery_target(&tx, namespace, target)?;
+            }
+        }
+
+        let revision = current.checked_add(1).ok_or(StoreError::AdminConflict)?;
+        tx.execute(
+            "INSERT INTO auth_policy(revision, document, applied_at_ms) VALUES (?1, ?2, ?3)",
+            params![
+                revision,
+                document,
+                system_time_to_unix_ms(SystemTime::now())?
+            ],
+        )
+        .map_err(StoreError::Admin)?;
+        tx.execute(
+            "DELETE FROM auth_policy WHERE revision <= ?1",
+            [revision - 50],
+        )
+        .map_err(StoreError::Admin)?;
+        audit.write(&tx)?;
+        tx.commit().map_err(StoreError::Admin)?;
+        Ok(revision)
+    }
+}

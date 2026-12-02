@@ -6,6 +6,7 @@
 | --- | --- |
 | Run a local broker and process a job | [Quickstart](quickstart.md) |
 | Set up a volume, credentials, or a reverse proxy | [Configuration](configuration.md) |
+| Configure separate workload, operator and local control access | [Authentication profiles](auth-profiles.md) |
 | Integrate a service over HTTP | [HTTP API v1](http-api.md) |
 | Integrate a .NET service or worker | [.NET SDK](dotnet-sdk.md) |
 | Administer a broker and inspect messages and live signals | [Broker console](admin.md) |

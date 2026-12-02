@@ -431,6 +431,109 @@ impl JwksServer {
 }
 
 #[tokio::test]
+async fn target_profiles_require_exact_audience_and_apply_independent_token_lifetimes() {
+    let server = JwksServer::start(Reply::Json(key_set(&["key-a"]))).await;
+    let data = AccessTokenVerifier::new(
+        ISSUER.into(),
+        AUDIENCE.into(),
+        server.server.endpoint.clone(),
+        Duration::from_secs(900),
+    )
+    .unwrap();
+    let admin = AccessTokenVerifier::new(
+        ISSUER.into(),
+        "spool-ops".into(),
+        server.server.endpoint.clone(),
+        Duration::from_secs(300),
+    )
+    .unwrap();
+    assert_eq!(server.calls(), 0);
+
+    let now = unix_now();
+    let mut valid = claims("service-account", "worker", now - 1, now + 899);
+    valid["aud"] = json!([AUDIENCE]);
+    let data_token = sign("key-a", &valid);
+    assert_eq!(
+        data.authenticate(&data_token).await.unwrap(),
+        VerifiedAccessToken {
+            issuer: ISSUER.into(),
+            subject: "service-account".into(),
+            client_id: "worker".into(),
+            key_id: "key-a".into(),
+            expires_at_unix_secs: now + 899,
+        }
+    );
+    assert_eq!(
+        admin.authenticate(&data_token).await,
+        Err(OAuth2Error::InvalidToken)
+    );
+
+    valid["aud"] = json!("spool-ops");
+    let admin_token = sign("key-a", &valid);
+    assert_eq!(
+        admin.authenticate(&admin_token).await,
+        Err(OAuth2Error::InvalidToken)
+    );
+    valid["exp"] = json!(now + 299);
+    let admin_token = sign("key-a", &valid);
+    assert!(admin.authenticate(&admin_token).await.is_ok());
+    assert_eq!(
+        data.authenticate(&admin_token).await,
+        Err(OAuth2Error::InvalidToken)
+    );
+
+    valid["aud"] = json!([AUDIENCE, "spool-ops"]);
+    let multiple_audiences = sign("key-a", &valid);
+    for verifier in [&data, &admin] {
+        assert_eq!(
+            verifier.authenticate(&multiple_audiences).await,
+            Err(OAuth2Error::InvalidToken)
+        );
+    }
+
+    valid["aud"] = json!(AUDIENCE);
+    valid["cnf"] = json!({ "jkt": "synthetic-thumbprint" });
+    assert_eq!(
+        data.authenticate(&sign("key-a", &valid)).await,
+        Err(OAuth2Error::InvalidToken)
+    );
+    server.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn target_verifier_starts_during_jwks_outage_then_recovers_on_demand() {
+    let server = JwksServer::start(Reply::Error).await;
+    let verifier = AccessTokenVerifier::new(
+        ISSUER.into(),
+        AUDIENCE.into(),
+        server.server.endpoint.clone(),
+        Duration::from_secs(900),
+    )
+    .unwrap();
+    assert_eq!(server.calls(), 0);
+    let now = unix_now();
+    let token = sign(
+        "key-a",
+        &claims("service-account", "worker", now - 1, now + 299),
+    );
+    assert_eq!(
+        verifier.authenticate(&token).await,
+        Err(OAuth2Error::KeysUnavailable)
+    );
+    server.reply(Reply::Json(key_set(&["key-a"])));
+    verifier.jwks.age_for_test(jwks::REFRESH_INTERVAL).await;
+    assert!(verifier.authenticate(&token).await.is_ok());
+    server.reply(Reply::Error);
+    verifier.jwks.age_for_test(jwks::CACHE_TTL).await;
+    assert_eq!(
+        verifier.authenticate(&token).await,
+        Err(OAuth2Error::KeysUnavailable)
+    );
+    assert_eq!(server.calls(), 3);
+    server.server.shutdown().await;
+}
+
+#[tokio::test]
 async fn jwks_cache_coalesces_concurrent_refresh_requests() {
     let server = JwksServer::start(Reply::Json(key_set(&["key-a"]))).await;
     let provider = server.provider().await;

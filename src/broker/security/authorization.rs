@@ -9,6 +9,7 @@ use std::{
 };
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::broker::{
     delivery::DeliveryTarget,
@@ -23,6 +24,7 @@ mod tests;
 const MAX_CONFIG_BYTES: usize = 128 * 1024;
 const MAX_APPLICATIONS: usize = 256;
 const MAX_PERMISSIONS: usize = 64;
+pub(in crate::broker) const INTERNAL_WEBHOOK_APPLICATION_PREFIX: &str = "spool-internal-webhook-";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ApplicationIdentity {
@@ -62,8 +64,8 @@ impl Principal {
 }
 
 pub(crate) struct ApplicationPermissions {
-    publish: HashSet<PublishTarget>,
-    consume: HashSet<DeliveryTarget>,
+    pub(in crate::broker) publish: HashSet<PublishTarget>,
+    pub(in crate::broker) consume: HashSet<DeliveryTarget>,
 }
 
 #[derive(Clone)]
@@ -76,6 +78,32 @@ pub(crate) enum ConsumerAccess {
 }
 
 impl ConsumerAccess {
+    pub(in crate::broker) fn for_webhook(namespace: &EntityName, target: &DeliveryTarget) -> Self {
+        let reference = match target {
+            DeliveryTarget::Queue(queue) => format!("queue:{}", queue.as_str()),
+            DeliveryTarget::Subscription {
+                topic,
+                subscription,
+            } => format!("subscription:{}/{}", topic.as_str(), subscription.as_str()),
+        };
+        let source = format!("{}:{reference}", namespace.as_str());
+        let digest = format!("{:x}", Sha256::digest(source.as_bytes()));
+        // The reserved prefix and 160-bit digest fit the 64-byte application name column.
+        let application = format!("{INTERNAL_WEBHOOK_APPLICATION_PREFIX}{}", &digest[..40])
+            .parse()
+            .expect("internal webhook owner matches the entity name format");
+        Self::Application {
+            identity: ApplicationIdentity {
+                namespace: namespace.clone(),
+                application,
+            },
+            permissions: Arc::new(ApplicationPermissions {
+                publish: HashSet::new(),
+                consume: HashSet::from([target.clone()]),
+            }),
+        }
+    }
+
     pub(crate) fn authorize(
         &self,
         namespace: &EntityName,
@@ -139,12 +167,18 @@ impl AuthorizationPolicy {
             .map_err(|_| "authorization configuration must be UTF-8")?;
         let config: RawConfig =
             toml::from_str(contents).map_err(|_| "invalid authorization TOML configuration")?;
-        if config.applications.len() > MAX_APPLICATIONS {
+        Self::from_applications(config.applications)
+    }
+
+    pub(in crate::broker) fn from_applications(
+        entries: Vec<RawApplication>,
+    ) -> Result<Self, &'static str> {
+        if entries.len() > MAX_APPLICATIONS {
             return Err("authorization configuration has more than 256 applications");
         }
 
         let mut applications = HashMap::new();
-        for entry in config.applications {
+        for entry in entries {
             let identity = ApplicationIdentity {
                 namespace: entry
                     .namespace
@@ -175,6 +209,14 @@ impl AuthorizationPolicy {
             }
         }
         Ok(Self { applications })
+    }
+
+    pub(in crate::broker) fn grants(
+        &self,
+    ) -> impl Iterator<Item = (&ApplicationIdentity, &ApplicationPermissions)> {
+        self.applications
+            .iter()
+            .map(|(identity, grants)| (identity, grants.as_ref()))
     }
 
     pub(crate) fn namespaces(&self) -> impl Iterator<Item = &EntityName> {
@@ -257,7 +299,7 @@ struct RawConfig {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawApplication {
+pub(in crate::broker) struct RawApplication {
     namespace: String,
     application: String,
     #[serde(default)]

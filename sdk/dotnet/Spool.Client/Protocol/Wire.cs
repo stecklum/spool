@@ -159,13 +159,18 @@ internal class ApiKeyInfoDto
     public required string Application { get; init; }
     public required long CreatedAtUnixMs { get; init; }
     public long? RevokedAtUnixMs { get; init; }
+    public long? ExpiresAtUnixMs { get; init; }
 
     internal ApiKeyInfo ToModel(string expectedNamespace)
     {
-        if (!BrokerValue.IsApiKeyId(KeyId) || Namespace != expectedNamespace || RevokedAtUnixMs < CreatedAtUnixMs)
+        if (!BrokerValue.IsApiKeyId(KeyId) || Namespace != expectedNamespace || RevokedAtUnixMs < CreatedAtUnixMs
+            || ExpiresAtUnixMs <= CreatedAtUnixMs)
             throw new JsonException();
         return new(KeyId, Namespace, BrokerValue.EntityName(Application, nameof(Application)),
-            WireValue.Time(CreatedAtUnixMs), RevokedAtUnixMs is { } revoked ? WireValue.Time(revoked) : null);
+            WireValue.Time(CreatedAtUnixMs), RevokedAtUnixMs is { } revoked ? WireValue.Time(revoked) : null)
+        {
+            ExpiresAt = ExpiresAtUnixMs is { } expires ? WireValue.Time(expires) : null
+        };
     }
 }
 

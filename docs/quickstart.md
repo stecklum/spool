@@ -2,6 +2,8 @@
 
 Run a broker, create `demo/jobs`, and process a message. The commands use rootful Docker on Linux, `openssl`, and `curl`. Use a new directory and an unused port. If you are working from source before the first published release, run `docker build -t spool:local .` at the repository root and use `spool:local` as the image name below.
 
+This example uses legacy bootstrap authentication. For expiring application keys and local setup with `spoolctl`, use the [standalone profile](auth-profiles.md#standalone-setup).
+
 ## 1. Run SPOOL
 
 Create a private bootstrap token. The image reads it as UID and GID `10001`.

@@ -1,3 +1,4 @@
+use crate::broker::store::LATEST_SCHEMA_VERSION;
 use std::{env, fs, net::SocketAddrV4, path::PathBuf};
 
 use axum::Router;
@@ -128,7 +129,7 @@ async fn crash_parent_preserves_committed_publish_without_response() {
         killed.unwrap();
 
         let db = Connection::open(&path).unwrap();
-        assert_database_integrity(&db, 13);
+        assert_database_integrity(&db, LATEST_SCHEMA_VERSION);
         let original = committed_receipts(&db);
         assert_eq!(original.len(), 1);
         assert_eq!(original[0].3, 1);
@@ -148,7 +149,7 @@ async fn crash_parent_preserves_committed_publish_without_response() {
         .await;
         restarted.stop().await;
         let db = Connection::open(&path).unwrap();
-        assert_database_integrity(&db, 13);
+        assert_database_integrity(&db, LATEST_SCHEMA_VERSION);
         assert_eq!(committed_receipts(&db), original);
         assert!(
             db.query_row(
@@ -379,7 +380,7 @@ async fn crash_parent_restarts_release_broker_without_losing_acknowledged_messag
         broker.kill();
 
         let db = Connection::open(&path).unwrap();
-        assert_database_integrity(&db, 13);
+        assert_database_integrity(&db, LATEST_SCHEMA_VERSION);
         assert_eq!(deliveries(&db), original);
         assert_eq!(committed_receipts(&db), acknowledged);
         drop(db);
@@ -445,7 +446,7 @@ async fn crash_parent_restarts_release_broker_without_losing_acknowledged_messag
         );
         broker.kill();
         let db = Connection::open(&path).unwrap();
-        assert_database_integrity(&db, 13);
+        assert_database_integrity(&db, LATEST_SCHEMA_VERSION);
         assert_eq!(committed_receipts(&db), acknowledged);
         assert_eq!(
             db.query_row(

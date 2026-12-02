@@ -61,6 +61,78 @@ public sealed class OAuth2Tests
     }
 
     [Fact]
+    public async Task OAuth2_provider_sends_a_fresh_client_assertion_and_exact_resource_on_refresh()
+    {
+        var time = new TestClock();
+        int assertions = 0;
+        int exchanges = 0;
+        var factory = new Factory(async (name, request, token) =>
+        {
+            Assert.Equal(HttpResources.TokenClient, name);
+            var form = (await request.Content!.ReadAsStringAsync(token)).Split('&')
+                .Select(pair => pair.Split('=', 2))
+                .ToDictionary(pair => pair[0], pair => WebUtility.UrlDecode(pair[1]));
+            int exchange = ++exchanges;
+            Assert.Equal("client_credentials", form["grant_type"]);
+            Assert.Equal("provisioner", form["client_id"]);
+            Assert.Equal("urn:ietf:params:oauth:client-assertion-type:jwt-bearer", form["client_assertion_type"]);
+            Assert.Equal($"header.payload.signature-{exchange}", form["client_assertion"]);
+            Assert.Equal("https://ops.example.test", form["resource"]);
+            Assert.DoesNotContain("client_secret", form.Keys);
+            return Token($"management-{exchange}");
+        });
+        var provider = new OAuth2CredentialProvider(new()
+        {
+            TokenEndpoint = new("https://issuer.example.test/token"),
+            ClientId = "provisioner",
+            Resource = new("https://ops.example.test"),
+            ClientAssertionProvider = _ => ValueTask.FromResult($"header.payload.signature-{++assertions}")
+        }, factory, time);
+
+        Assert.All(await Await(Requests(provider)), token => Assert.Equal("management-1", token));
+        Assert.Equal(1, assertions);
+        time.Advance(270);
+        Assert.All(await Await(Requests(provider)), token => Assert.Equal("management-2", token));
+        Assert.Equal(2, assertions);
+        Assert.Equal(2, exchanges);
+    }
+
+    [Fact]
+    public async Task OAuth2_provider_validates_client_authentication_before_sending_requests()
+    {
+        var time = new TestClock();
+        var factory = Factory.From(_ => throw new InvalidOperationException("The token endpoint must not be used."));
+        Func<CancellationToken, ValueTask<string>> assertion = _ => ValueTask.FromResult("header.payload.signature");
+        Assert.Throws<ArgumentException>(() => Make());
+        Assert.Throws<ArgumentException>(() => Make(Secret, assertion));
+        Assert.Throws<ArgumentException>(() => Make(clientAssertion: assertion, resource: new("relative", UriKind.Relative)));
+        Assert.Throws<ArgumentException>(() => Make(clientAssertion: assertion, resource: new("https://broker.example.test/#fragment")));
+
+        var invalid = Make(clientAssertion: _ => ValueTask.FromResult("header..signature"));
+        await Assert.ThrowsAsync<SpoolCredentialException>(() => invalid.GetTokenAsync().AsTask());
+        var failed = Make(clientAssertion: _ => throw new InvalidOperationException(Secret));
+        var error = await Assert.ThrowsAsync<SpoolCredentialException>(() => failed.GetTokenAsync().AsTask());
+        Assert.DoesNotContain(Secret, error.ToString());
+
+        var pending = new TaskCompletionSource<string>();
+        var waiting = Make(clientAssertion: _ => new(pending.Task));
+        var refresh = waiting.GetTokenAsync().AsTask();
+        time.Advance(5);
+        await Assert.ThrowsAsync<SpoolCredentialException>(() => Await(refresh));
+
+        OAuth2CredentialProvider Make(string? secret = null, Func<CancellationToken, ValueTask<string>>? clientAssertion = null,
+            Uri? resource = null) => new(new()
+        {
+            TokenEndpoint = new("https://issuer.example.test/token"),
+            ClientId = "worker",
+            ClientSecret = secret,
+            ClientAssertionProvider = clientAssertion,
+            Resource = resource
+        }, factory, time);
+
+    }
+
+    [Fact]
     public async Task OAuth2_provider_rejects_invalid_tokens_and_failed_refreshes()
     {
         var time = new TestClock();

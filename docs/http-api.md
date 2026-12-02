@@ -48,7 +48,7 @@ The example assumes the queue and application exist. [Provision them in the quic
 
 ## Administration endpoints
 
-Use the bootstrap credential. Paths below are relative to `/v1`.
+In the [federated profile](auth-profiles.md#federated-setup), send a token for the administration audience to the management origin. A management binding grants specific list and create actions on queues, topics and subscriptions in its namespace. The legacy bootstrap credential supports the full endpoint list below. Paths are relative to `/v1`.
 
 | Method and path | Request or query | Success |
 | --- | --- | --- |

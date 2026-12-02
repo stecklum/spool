@@ -269,14 +269,16 @@ impl From<StoreError> for ApiError {
             StoreError::ResourceAlreadyExists => Self::ResourceAlreadyExists,
             StoreError::DeduplicationConflict => Self::DeduplicationConflict,
             StoreError::NoMatchingSubscriptions => Self::NoMatchingSubscriptions,
-            StoreError::Forbidden => Self::Forbidden,
+            StoreError::Forbidden | StoreError::AccessChanged => Self::Forbidden,
+            StoreError::CredentialInvalid => Self::Unauthorized,
             StoreError::LeaseLost => Self::LeaseLost,
             StoreError::InvalidReceiveLimit
             | StoreError::InvalidPrune
             | StoreError::InvalidCompleteBatch
             | StoreError::InvalidReceiveWait
             | StoreError::InvalidDeadLetterLimit
-            | StoreError::InvalidPageLimit => Self::InvalidRequest,
+            | StoreError::InvalidPageLimit
+            | StoreError::InvalidApiKeyLifetime => Self::InvalidRequest,
             StoreError::WorkerStopped | StoreError::WorkerPanicked => {
                 tracing::error!(
                     category = "storage_worker_unavailable",

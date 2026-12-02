@@ -32,9 +32,13 @@ public sealed class SpoolAdministrationClient : ISpoolAdministrationClient
     private readonly SpoolHttpTransport _transport;
 
     public SpoolAdministrationClient(Uri address, BootstrapCredentialProvider credentials, TimeProvider? timeProvider = null)
+        : this(address, (ICredentialProvider)credentials, timeProvider) { }
+
+    /// <summary>Creates a client for the broker's management origin with its own bearer credential provider.</summary>
+    public SpoolAdministrationClient(Uri address, ICredentialProvider credentials, TimeProvider? timeProvider = null)
         : this(address, credentials, HttpResources.DefaultFactory, timeProvider ?? TimeProvider.System) { }
 
-    internal SpoolAdministrationClient(Uri address, BootstrapCredentialProvider credentials, IHttpClientFactory clients, TimeProvider time)
+    internal SpoolAdministrationClient(Uri address, ICredentialProvider credentials, IHttpClientFactory clients, TimeProvider time)
     {
         ArgumentNullException.ThrowIfNull(credentials);
         _transport = new(BrokerValue.Address(address), clients, credentials, time);

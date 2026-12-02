@@ -28,6 +28,11 @@ type ComponentError = Box<dyn Error + Send + Sync>;
 type ComponentResult = (&'static str, Result<(), ComponentError>);
 
 pub(crate) async fn run_broker() -> Result<(), ComponentError> {
+    match std::env::var("SPOOL_AUTH_CONFIG") {
+        Ok(path) => return run_target_deployment(PathBuf::from(path)).await,
+        Err(std::env::VarError::NotPresent) => {}
+        Err(error) => return Err(error.into()),
+    }
     let admin = AdminSettings::from_env()?;
     let database =
         PathBuf::from(std::env::var("SPOOL_BROKER_DB").unwrap_or_else(|_| "spool.db".into()));
@@ -48,6 +53,199 @@ pub(crate) async fn run_broker() -> Result<(), ComponentError> {
         },
         result = &mut runtime => result,
     }
+}
+
+#[cfg(not(unix))]
+async fn run_target_deployment(_path: PathBuf) -> Result<(), ComponentError> {
+    Err(io::Error::other("SPOOL_AUTH_CONFIG requires Unix control socket support").into())
+}
+
+#[cfg(unix)]
+async fn run_target_deployment(path: PathBuf) -> Result<(), ComponentError> {
+    use super::access::AccessConfig;
+    use crate::config::TargetNetwork;
+
+    let auth = Arc::new(AccessConfig::load(&path)?);
+    let network = TargetNetwork::from_env()?;
+    if let Some(management) = &auth.management {
+        network.validate_listener(management.bind_addr)?;
+    }
+    let signal = shutdown_signal()?;
+    let shutdown = CancellationToken::new();
+    let runtime = run_target(network, auth, shutdown.clone());
+    tokio::pin!(runtime);
+    tokio::select! {
+        biased;
+        signal = signal => {
+            shutdown.cancel();
+            let result = runtime.await;
+            signal?;
+            result
+        }
+        result = &mut runtime => result,
+    }
+}
+
+#[cfg(unix)]
+async fn run_target(
+    network: crate::config::TargetNetwork,
+    auth: Arc<super::access::AccessConfig>,
+    shutdown: CancellationToken,
+) -> Result<(), ComponentError> {
+    let persisted = configuration::stored(&network.database_path)?;
+    let (store, worker) = start_message_store(network.database_path.clone()).await?;
+    let result = serve_target(network, auth, store, shutdown, persisted).await;
+    let joined = worker.join().await.map_err(ComponentError::from);
+    result.and(joined)
+}
+
+#[cfg(unix)]
+async fn serve_target(
+    network: crate::config::TargetNetwork,
+    auth: Arc<super::access::AccessConfig>,
+    store: MessageStoreHandle,
+    shutdown: CancellationToken,
+    persisted: Option<(i64, Document)>,
+) -> Result<(), ComponentError> {
+    use super::{access::Access, control};
+
+    let access = Access::start(store.clone(), auth.clone()).await?;
+    let control = control::Listener::bind(&auth.control.socket, &auth.control.allowed_uids)?;
+    let settings = auth
+        .management
+        .as_ref()
+        .map(|management| AdminSettings::for_target(&management.origin, &management.oidc))
+        .transpose()?;
+    let outbound = settings
+        .as_ref()
+        .map(|settings| settings.outbound.clone())
+        .unwrap_or_else(|| {
+            std::env::var("SPOOL_ADMIN_OUTBOUND_ORIGINS")
+                .unwrap_or_default()
+                .split_ascii_whitespace()
+                .map(str::to_owned)
+                .collect()
+        });
+    let configuration = Configuration::start_target(persisted, store.clone(), outbound).await?;
+
+    let data_listener = TcpListener::bind(network.bind_addr).await?;
+    let health = Health::default();
+    let meter = super::metrics::meter();
+    let _channel_gauge = store.observe_channel(&meter);
+    let _ready_gauge = health.observe(&meter, shutdown.clone());
+    let statistics = Statistics::enabled();
+    statistics.set_enabled(configuration.active.borrow().monitoring.is_some());
+    let _statistics_gauges = statistics.observe(&meter);
+    let data_router = api::target::data(
+        store.clone(),
+        access.clone(),
+        &auth.data,
+        health.clone(),
+        shutdown.clone(),
+    )?;
+    let management = match (&auth.management, settings) {
+        (Some(management), Some(settings)) => {
+            let listener = TcpListener::bind(management.bind_addr).await?;
+            let console = Console::new_target(
+                settings,
+                store.clone(),
+                configuration.clone(),
+                access.clone(),
+                health.clone(),
+                shutdown.clone(),
+                Deployment {
+                    bind_address: listener.local_addr()?.to_string(),
+                    database: network.database_path.clone(),
+                    telemetry: std::env::var("SPOOL_TELEMETRY").unwrap_or_else(|_| "otlp".into()),
+                    version: env!("CARGO_PKG_VERSION"),
+                },
+            )
+            .await?;
+            let router = api::target::management(
+                store.clone(),
+                access.clone(),
+                &management.oauth2,
+                health.clone(),
+                shutdown.clone(),
+            )?
+            .merge(console.clone().router());
+            Some((listener, router, console))
+        }
+        _ => None,
+    };
+
+    let mut components = JoinSet::new();
+    let stop = shutdown.clone();
+    let poll = health.clone();
+    let health_store = store.clone();
+    components.spawn(async move {
+        poll.monitor(health_store, stop).await;
+        ("health monitor", Ok(()))
+    });
+
+    let stop = shutdown.clone();
+    let active = configuration.active.subscribe();
+    components.spawn(async move {
+        (
+            "statistics sampler",
+            run_managed_statistics(statistics, network.database_path, active, stop).await,
+        )
+    });
+
+    let stop = shutdown.clone();
+    let active = configuration.active.subscribe();
+    let worker = store.clone();
+    components.spawn(async move {
+        (
+            "webhook adapter",
+            run_managed_webhook(worker, active, stop, true).await,
+        )
+    });
+
+    let stop = shutdown.clone();
+    let max_key_ttl = auth
+        .data
+        .api_keys
+        .enabled
+        .then_some(auth.data.api_keys.max_ttl);
+    components.spawn(async move {
+        (
+            "local control",
+            control
+                .serve(store, access, max_key_ttl, stop)
+                .await
+                .map_err(ComponentError::from),
+        )
+    });
+
+    let stop = shutdown.clone();
+    components
+        .spawn(async move { serve_http("data listener", data_listener, data_router, stop).await });
+    if let Some((listener, router, console)) = management {
+        components.spawn(async move {
+            console.sample().await;
+            ("console telemetry", Ok(()))
+        });
+        let stop = shutdown.clone();
+        components
+            .spawn(async move { serve_http("management listener", listener, router, stop).await });
+    }
+    supervise(components, shutdown).await
+}
+
+#[cfg(unix)]
+async fn serve_http(
+    name: &'static str,
+    listener: TcpListener,
+    router: axum::Router,
+    stop: CancellationToken,
+) -> ComponentResult {
+    tracing::info!(component = name, bind_addr = ?listener.local_addr().ok(), "broker listening");
+    let result = axum::serve(listener, router)
+        .with_graceful_shutdown(stop.cancelled_owned())
+        .await
+        .map_err(ComponentError::from);
+    (name, result)
 }
 
 #[cfg(unix)]
@@ -232,7 +430,7 @@ async fn serve_broker(
         components.spawn(async move {
             (
                 "webhook adapter",
-                run_managed_webhook(worker, active, stop).await,
+                run_managed_webhook(worker, active, stop, false).await,
             )
         });
     }
@@ -330,11 +528,20 @@ async fn run_managed_webhook(
     store: MessageStoreHandle,
     mut active: tokio::sync::watch::Receiver<Arc<Active>>,
     shutdown: CancellationToken,
+    scoped: bool,
 ) -> Result<(), ComponentError> {
     while !shutdown.is_cancelled() {
         let binding = active.borrow_and_update().webhook.clone();
         if let Some(binding) = binding {
-            let adapter = prepare_webhook(&store, binding.clone()).await?;
+            let adapter = if scoped {
+                WebhookAdapter::new_scoped(
+                    store.clone(),
+                    binding.clone(),
+                    WebhookSettings::default(),
+                )?
+            } else {
+                prepare_webhook(&store, binding.clone()).await?
+            };
             let local = shutdown.child_token();
             let work = adapter.run(local.clone());
             tokio::pin!(work);

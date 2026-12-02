@@ -54,14 +54,19 @@ public sealed class SpoolBuilder
         return UseCredentials(_ => credentials);
     }
 
-    public SpoolBuilder UseAdministration(string bootstrapToken)
+    public SpoolBuilder UseAdministration(string bootstrapToken) =>
+        UseAdministration(_address, new BootstrapCredentialProvider(bootstrapToken));
+
+    /// <summary>Registers a client using a management origin and credentials independent of the messaging client.</summary>
+    public SpoolBuilder UseAdministration(Uri managementAddress, ICredentialProvider credentials)
     {
         if (_services.Any(service => service.ServiceType == typeof(ISpoolAdministrationClient)))
-            throw new InvalidOperationException("A bootstrap administration client is already registered.");
+            throw new InvalidOperationException("A Spool administration client is already registered.");
 
-        var credential = new BootstrapCredentialProvider(bootstrapToken);
+        ArgumentNullException.ThrowIfNull(credentials);
+        var address = BrokerValue.Address(managementAddress);
         _services.AddSingleton<ISpoolAdministrationClient>(provider =>
-            new SpoolAdministrationClient(_address, credential,
+            new SpoolAdministrationClient(address, credentials,
                 provider.GetRequiredService<IHttpClientFactory>(), provider.GetRequiredService<TimeProvider>()));
         return this;
     }

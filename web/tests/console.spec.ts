@@ -201,3 +201,81 @@ test('administer resources, inspect live deliveries and apply configuration', as
     await rm(data, { force: true, recursive: true })
   }
 })
+
+test('target console navigation and security controls follow the session scope', async ({ page }) => {
+  const console = 'https://spool-ops.example.net'
+  let brokerRole: 'admin' | null = null
+  let freshSignIn = false
+  let requestedRoles = false
+
+  await page.route(console + '/admin/**', async route => {
+    const { pathname } = new URL(route.request().url())
+    const api = '/admin/api/v1'
+    if (pathname === api + '/session') {
+      return route.fulfill({ json: {
+        signedIn: true, actor: 'operator', csrf: 'test-csrf', role: 'admin',
+        brokerRole, namespaceRoles: { demo: 'admin', readonly: 'viewer' },
+        managedPolicy: true, canIssueKeys: !brokerRole,
+      } })
+    }
+    if (pathname === api + '/session/reauthenticate') {
+      freshSignIn = true
+      return route.fulfill({ status: 200, body: 'Sign in again' })
+    }
+    if (pathname === api + '/configuration') {
+      return route.fulfill({ json: {
+        configuration: { revision: 1, document: {
+          authorizationToml: '', oauth2Toml: '', monitoringToml: '', webhook: null, historyTargets: [],
+        } },
+        deployment: {}, limits: {},
+      } })
+    }
+    if (pathname === api + '/roles') {
+      requestedRoles = true
+      const items = [{ issuer: 'https://id.example.net/', subject: 'operator', role: 'operator', namespace: 'demo' }]
+      return route.fulfill({ json: { items, issuer: items[0].issuer } })
+    }
+    if (pathname === api + '/resources') {
+      const kind = new URL(route.request().url()).searchParams.get('kind')
+      return route.fulfill({ json: { items: ['demo', 'readonly'].map(namespace => ({
+        kind, namespace, name: kind === 'namespace' ? namespace : namespace + '-jobs', filters: [],
+      })) } })
+    }
+    if (pathname.startsWith(api + '/')) {
+      return route.fulfill({ json: { items: [] } })
+    }
+    const asset = pathname === '/admin/' ? 'index.html' : pathname.slice('/admin/'.length)
+    await route.fulfill({ path: resolve('dist', asset) })
+  })
+
+  await page.goto(console + '/admin/')
+  await expect(page.getByRole('heading', { name: 'Namespaces', exact: true })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Overview', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('link', { name: 'Diagnostics', exact: true })).toHaveCount(0)
+
+  await expect(page.getByRole('button', { name: 'New namespace' })).toHaveCount(0)
+  await page.getByRole('link', { name: 'Queues', exact: true }).click()
+  await expect(page.getByRole('row').filter({ hasText: 'demo-jobs' }).getByRole('button', { name: 'Delete' })).toBeVisible()
+  await expect(page.getByRole('row').filter({ hasText: 'readonly-jobs' }).getByRole('button', { name: 'Delete' })).toHaveCount(0)
+  await page.getByRole('link', { name: 'Access', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Application API keys' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Console roles' })).toHaveCount(0)
+  const keyNamespace = page.getByRole('combobox', { name: 'Namespace' })
+  await keyNamespace.selectOption('demo')
+  await expect(keyNamespace.getByRole('option', { name: 'readonly' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Issue key' })).toBeEnabled()
+  expect(requestedRoles).toBe(false)
+
+  brokerRole = 'admin'
+  await page.goto(console + '/admin/#configuration')
+  await page.reload()
+  await expect(page.getByRole('heading', { name: 'Configuration', exact: true })).toBeVisible()
+  await expect(page.getByRole('textbox', { name: 'Statistics monitoring' })).toBeVisible()
+  await expect(page.getByRole('textbox', { name: 'Application authorization' })).toHaveCount(0)
+  await page.getByRole('link', { name: 'Access', exact: true }).click()
+  await expect(page.getByRole('cell', { name: 'demo' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Assign role' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Issue key' })).toHaveCount(0)
+  await page.getByRole('link', { name: 'Sign in again for security changes' }).click()
+  expect(freshSignIn).toBe(true)
+})

@@ -68,6 +68,7 @@ fn api_key_generation_and_wire_roundtrip_are_validated() {
             application: "export-worker".parse().unwrap(),
             created_at: SystemTime::UNIX_EPOCH,
             revoked_at: None,
+            expires_at: None,
         },
         credential: key,
     };

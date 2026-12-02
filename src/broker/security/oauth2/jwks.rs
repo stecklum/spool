@@ -159,7 +159,7 @@ pub(in crate::broker) struct JwksProvider {
 }
 
 impl JwksProvider {
-    pub(in crate::broker) async fn load(endpoint: Url) -> Result<Self, OAuth2Error> {
+    pub(super) fn new(endpoint: Url) -> Result<Self, OAuth2Error> {
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -167,11 +167,15 @@ impl JwksProvider {
             .timeout(FETCH_TIMEOUT)
             .build()
             .map_err(|_| OAuth2Error::KeysUnavailable)?;
-        let provider = Self {
+        Ok(Self {
             client,
             endpoint,
             cache: Mutex::new(Cache::default()),
-        };
+        })
+    }
+
+    pub(in crate::broker) async fn load(endpoint: Url) -> Result<Self, OAuth2Error> {
+        let provider = Self::new(endpoint)?;
         {
             let mut cache = provider.cache.lock().await;
             if provider.refresh(&mut cache).await?.keys.is_empty() {
@@ -218,7 +222,7 @@ impl JwksProvider {
             .ok_or(OAuth2Error::InvalidToken)
     }
 
-    #[tracing::instrument(name = "spool.broker.jwks.refresh", skip_all)]
+    #[tracing::instrument(name = "spool.broker.jwks.refresh", skip_all, err)]
     async fn refresh<'a>(&self, cache: &'a mut Cache) -> Result<&'a Snapshot, OAuth2Error> {
         // Record the attempt before awaiting the network so cancellation keeps the cooldown.
         cache.last_refresh_attempt = Some(Instant::now());

@@ -30,6 +30,8 @@ SPOOL_TELEMETRY=off
 
 The example binds the published port to loopback. For remote clients, put an HTTPS reverse proxy or load balancer of your choice in front of the broker. [Deployment and configuration](docs/configuration.md)
 
+For standalone deployments with expiring application keys or federated deployments with separate administrative access, see [Authentication profiles](docs/auth-profiles.md).
+
 ## Publish and receive from .NET
 
 Install the prerelease in a .NET 10 project.

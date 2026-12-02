@@ -1,4 +1,4 @@
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 
@@ -10,6 +10,7 @@ use crate::broker::{
 
 use super::{
     SqliteMessageStore, StoreError,
+    administration::Audit,
     namespaces::{page_fetch_limit, require_namespace},
     system_time_to_unix_ms, unix_ms_to_system_time,
 };
@@ -21,6 +22,7 @@ const INSERT_API_KEY: &str = include_str!("scripts/insert_api_key.sql");
 const FIND_API_KEY: &str = include_str!("scripts/find_api_key.sql");
 const LIST_API_KEYS: &str = include_str!("scripts/list_api_keys.sql");
 const REVOKE_API_KEY: &str = include_str!("scripts/revoke_api_key.sql");
+const MAX_API_KEY_TTL: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
 impl SqliteMessageStore {
     pub(crate) fn create_api_key(
@@ -35,7 +37,30 @@ impl SqliteMessageStore {
         &mut self,
         namespace: &EntityName,
         application: EntityName,
-        audit: Option<&super::administration::Audit>,
+        audit: Option<&Audit>,
+    ) -> Result<IssuedApiKey, StoreError> {
+        self.insert_api_key(namespace, application, None, audit)
+    }
+
+    pub(in crate::broker) fn issue_api_key(
+        &mut self,
+        namespace: &EntityName,
+        application: EntityName,
+        ttl: Duration,
+        audit: &Audit,
+    ) -> Result<IssuedApiKey, StoreError> {
+        if !(Duration::from_secs(1)..=MAX_API_KEY_TTL).contains(&ttl) {
+            return Err(StoreError::InvalidApiKeyLifetime);
+        }
+        self.insert_api_key(namespace, application, Some(ttl), Some(audit))
+    }
+
+    fn insert_api_key(
+        &mut self,
+        namespace: &EntityName,
+        application: EntityName,
+        ttl: Option<Duration>,
+        audit: Option<&Audit>,
     ) -> Result<IssuedApiKey, StoreError> {
         let credential = ApiKey::generate().map_err(StoreError::GenerateApiKey)?;
         let digest = credential.digest();
@@ -48,6 +73,15 @@ impl SqliteMessageStore {
         require_namespace(&tx, namespace)?;
         let created_at_ms = system_time_to_unix_ms(SystemTime::now())?;
         let created_at = unix_ms_to_system_time(created_at_ms)?;
+        let expires_at = ttl
+            .map(|ttl| {
+                created_at
+                    .checked_add(ttl)
+                    .ok_or(StoreError::TimestampOutOfRange)
+            })
+            .transpose()?;
+        let expires_at_ms = expires_at.map(system_time_to_unix_ms).transpose()?;
+        let expires_at = expires_at_ms.map(unix_ms_to_system_time).transpose()?;
         tx.execute(
             INSERT_API_KEY,
             params![
@@ -55,7 +89,8 @@ impl SqliteMessageStore {
                 namespace.as_str(),
                 application.as_str(),
                 digest.as_bytes().as_slice(),
-                created_at_ms
+                created_at_ms,
+                expires_at_ms,
             ],
         )
         .map_err(StoreError::InsertApiKey)?;
@@ -77,6 +112,7 @@ impl SqliteMessageStore {
                 application,
                 created_at,
                 revoked_at: None,
+                expires_at,
             },
             credential,
         })
@@ -111,13 +147,29 @@ impl SqliteMessageStore {
                 .map_err(|_| StoreError::invalid_stored_data("api_keys.secret_digest", None))?,
         );
         let matches = digest.matches(candidate_digest);
-        Ok(
-            (matches && info.revoked_at.is_none()).then_some(ApiKeyIdentity {
-                namespace: info.namespace,
-                application: info.application,
-                key_id: id,
-            }),
-        )
+        let live = info.revoked_at.is_none()
+            && info
+                .expires_at
+                .is_none_or(|expires_at| SystemTime::now() < expires_at);
+        Ok((matches && live).then_some(ApiKeyIdentity {
+            namespace: info.namespace,
+            application: info.application,
+            key_id: id,
+            expires_at: info.expires_at,
+        }))
+    }
+
+    pub(super) fn api_key_is_active(&self, id: ApiKeyId) -> Result<bool, StoreError> {
+        let now = system_time_to_unix_ms(SystemTime::now())?;
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM api_keys
+                 WHERE id = ?1 AND revoked_at_unix_ms IS NULL
+                   AND (expires_at_unix_ms IS NULL OR expires_at_unix_ms > ?2))",
+                params![id.to_wire_string(), now],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::ReadApiKey)
     }
 
     pub(crate) fn revoke_api_key(
@@ -132,7 +184,7 @@ impl SqliteMessageStore {
         &mut self,
         namespace: &EntityName,
         id: ApiKeyId,
-        audit: Option<&super::administration::Audit>,
+        audit: Option<&Audit>,
     ) -> Result<(), StoreError> {
         let tx = self
             .connection
@@ -212,6 +264,7 @@ struct RawApiKeyMetadata {
     application: String,
     created_at_ms: i64,
     revoked_at_ms: Option<i64>,
+    expires_at_ms: Option<i64>,
 }
 
 impl RawApiKeyMetadata {
@@ -220,6 +273,7 @@ impl RawApiKeyMetadata {
             application: row.get("application")?,
             created_at_ms: row.get("created_at_unix_ms")?,
             revoked_at_ms: row.get("revoked_at_unix_ms")?,
+            expires_at_ms: row.get("expires_at_unix_ms")?,
         })
     }
 
@@ -240,12 +294,24 @@ impl RawApiKeyMetadata {
                 unix_ms_to_system_time(revoked).map_err(|_| invalid())
             })
             .transpose()?;
+        let expires_at = self
+            .expires_at_ms
+            .map(|expires_at| {
+                let invalid =
+                    || StoreError::invalid_stored_data("api_keys.expires_at_unix_ms", None);
+                if expires_at <= self.created_at_ms {
+                    return Err(invalid());
+                }
+                unix_ms_to_system_time(expires_at).map_err(|_| invalid())
+            })
+            .transpose()?;
         Ok(ApiKeyInfo {
             id,
             namespace,
             application,
             created_at,
             revoked_at,
+            expires_at,
         })
     }
 }

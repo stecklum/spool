@@ -19,6 +19,7 @@ use crate::{
         publish::PublishOutcome,
         resource::{EntityKey, SubscriptionDefinition, SubscriptionKey},
         retry::DeadLetterReason,
+        security::{OAuth2Identity, Principal, authorization::AuthorizationPolicy},
         store::actor::{MessageStoreHandle, MessageStoreWorker, start_message_store},
     },
     test_support::TestServer,
@@ -331,6 +332,78 @@ fn unix_ms(time: SystemTime) -> i64 {
             .as_millis(),
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn scoped_webhook_owns_only_its_bound_target_and_settles_its_leases() {
+    let fixture = Fixture::start().await;
+    let server = TestServer::start(
+        Router::new().route("/deliver", post(|| async { StatusCode::NO_CONTENT })),
+    )
+    .await;
+    let adapter = WebhookAdapter::new_scoped(
+        fixture.store.clone(),
+        fixture.binding(&server.endpoint),
+        WebhookSettings::default(),
+    )
+    .unwrap();
+    assert!(
+        adapter
+            .access
+            .authorize(
+                &fixture.namespace,
+                &DeliveryTarget::Queue("other".parse().unwrap())
+            )
+            .is_err()
+    );
+    let message_id = fixture.publish("delivery.ok", b"payload", None).await;
+    let delivery = fixture
+        .store
+        .receive_wait(
+            adapter.access.clone(),
+            fixture.namespace.clone(),
+            fixture.target.clone(),
+            1,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    let policy = AuthorizationPolicy::parse(
+        br#"
+[[applications]]
+namespace = "veyra"
+application = "worker"
+consume = ["queue:integrations"]
+"#,
+    )
+    .unwrap();
+    let external = Principal::OAuth2(OAuth2Identity {
+        issuer: "https://issuer.example.test".into(),
+        subject: "worker".into(),
+        client_id: "worker".into(),
+        namespace: fixture.namespace.clone(),
+        application: "worker".parse().unwrap(),
+    });
+    let access = policy
+        .consumer_access(&external, &fixture.namespace)
+        .unwrap();
+    let settlement = LeaseSettlement::new(
+        fixture.namespace.clone(),
+        delivery.id(),
+        delivery.lease().token(),
+    );
+    assert!(matches!(
+        fixture.store.complete(access, settlement).await,
+        Err(StoreError::LeaseLost)
+    ));
+    adapter.process_delivery(delivery).await.unwrap();
+    fixture.assert_delivery(message_id, "completed", 1);
+    drop(adapter);
+    fixture.shutdown().await;
+    server.shutdown().await;
 }
 
 #[tokio::test]

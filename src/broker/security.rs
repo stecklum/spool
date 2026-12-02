@@ -169,6 +169,7 @@ pub(crate) struct ApiKeyIdentity {
     pub(crate) namespace: EntityName,
     pub(crate) application: EntityName,
     pub(crate) key_id: ApiKeyId,
+    pub(crate) expires_at: Option<SystemTime>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +195,7 @@ pub(crate) struct ApiKeyInfo {
     pub(crate) application: EntityName,
     pub(crate) created_at: SystemTime,
     pub(crate) revoked_at: Option<SystemTime>,
+    pub(crate) expires_at: Option<SystemTime>,
 }
 
 #[derive(Debug)]

@@ -64,7 +64,7 @@ pub(super) async fn authenticate(
     Err(ApiError::Unauthorized)
 }
 
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+pub(super) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(AUTHORIZATION).iter();
     let (scheme, token) = values
         .next()

@@ -1,7 +1,12 @@
-use std::{collections::HashMap, fmt, time::SystemTime};
+use std::{
+    collections::HashMap,
+    fmt,
+    time::{Duration, SystemTime},
+};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
+use reqwest::Url;
 use serde::{Deserialize, Deserializer};
 
 mod config;
@@ -36,6 +41,61 @@ impl fmt::Display for OAuth2Error {
 }
 
 impl std::error::Error for OAuth2Error {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedAccessToken {
+    pub(crate) issuer: String,
+    pub(crate) subject: String,
+    pub(crate) client_id: String,
+    pub(crate) key_id: String,
+    pub(crate) expires_at_unix_secs: u64,
+}
+
+pub(crate) struct AccessTokenVerifier {
+    issuer: String,
+    audience: String,
+    max_token_lifetime: u64,
+    jwks: JwksProvider,
+}
+
+impl AccessTokenVerifier {
+    pub(crate) fn new(
+        issuer: String,
+        audience: String,
+        jwks_url: Url,
+        max_token_ttl: Duration,
+    ) -> Result<Self, OAuth2Error> {
+        Ok(Self {
+            issuer,
+            audience,
+            max_token_lifetime: max_token_ttl.as_secs(),
+            jwks: JwksProvider::new(jwks_url)?,
+        })
+    }
+
+    pub(crate) async fn authenticate(
+        &self,
+        wire: &str,
+    ) -> Result<VerifiedAccessToken, OAuth2Error> {
+        let token = AccessToken::parse(wire)?;
+        let key = self.jwks.key_for(&token.kid).await?;
+        let claims = token.verify(&key, &self.issuer, &self.audience)?;
+        // The shared validation has already checked that exp is greater than iat.
+        if !claims.aud.is_exact(&self.audience)
+            || claims.exp - claims.iat > self.max_token_lifetime
+            || claims.has_confirmation
+        {
+            return Err(OAuth2Error::InvalidToken);
+        }
+        Ok(VerifiedAccessToken {
+            issuer: claims.iss,
+            subject: claims.sub,
+            client_id: claims.client_id,
+            key_id: token.kid,
+            expires_at_unix_secs: claims.exp,
+        })
+    }
+}
 
 pub(crate) struct OAuth2Verifier {
     issuer: String,
@@ -183,6 +243,13 @@ impl AudienceClaim {
             Self::Multiple(values) => values.iter().any(|value| value == expected),
         }
     }
+
+    fn is_exact(&self, expected: &str) -> bool {
+        match self {
+            Self::Single(value) => value == expected,
+            Self::Multiple(values) => matches!(values.as_slice(), [value] if value == expected),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -196,10 +263,16 @@ struct AccessTokenClaims {
     jti: String,
     #[serde(default, deserialize_with = "present_timestamp")]
     nbf: Option<u64>,
+    #[serde(rename = "cnf", default, deserialize_with = "present_confirmation")]
+    has_confirmation: bool,
 }
 
 fn present_timestamp<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
     u64::deserialize(deserializer).map(Some)
+}
+
+fn present_confirmation<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
 fn validate_claims(claims: &AccessTokenClaims, now: u64) -> Result<(), OAuth2Error> {

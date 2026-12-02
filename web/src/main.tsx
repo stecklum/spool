@@ -9,7 +9,7 @@ import './styles.css'
 
 const sections = [
   { title: 'Broker', links: [
-    { id: 'overview', name: 'Overview', icon: ChartNoAxesCombined },
+    { id: 'overview', name: 'Overview', icon: ChartNoAxesCombined, brokerRole: 'viewer' },
     { id: 'namespaces', name: 'Namespaces', icon: Box },
     { id: 'queues', name: 'Queues', icon: ListTodo },
     { id: 'topics', name: 'Topics', icon: GitBranch },
@@ -17,11 +17,11 @@ const sections = [
     { id: 'dead-letters', name: 'Dead letters', icon: CircleAlert },
   ] },
   { title: 'Operations', links: [
-    { id: 'diagnostics', name: 'Diagnostics', icon: Activity },
+    { id: 'diagnostics', name: 'Diagnostics', icon: Activity, brokerRole: 'viewer' },
     { id: 'retention', name: 'Retention', icon: Trash2, role: 'operator' },
-    { id: 'configuration', name: 'Configuration', icon: Settings2, role: 'admin' },
+    { id: 'configuration', name: 'Configuration', icon: Settings2, brokerRole: 'admin' },
     { id: 'access', name: 'Access', icon: ShieldCheck, role: 'admin' },
-    { id: 'audit', name: 'Audit log', icon: ScrollText, role: 'admin' },
+    { id: 'audit', name: 'Audit log', icon: ScrollText, brokerRole: 'admin' },
   ] },
 ] as const
 const ranks: Record<Role, number> = { viewer: 0, operator: 1, admin: 2 }
@@ -91,15 +91,21 @@ function Console({ session, refresh, sessionError }: {
     return () => window.clearInterval(timer)
   }, [refresh])
   const visible = sections.map(section => ({
-    ...section, links: section.links.filter(link => !('role' in link) || ranks[session.role] >= ranks[link.role]),
+    ...section,
+    links: section.links.filter(link => {
+      if ('brokerRole' in link) {
+        return session.brokerRole !== null && ranks[session.brokerRole ?? session.role] >= ranks[link.brokerRole]
+      }
+      return !('role' in link) || ranks[session.role] >= ranks[link.role]
+    }),
   }))
   const [route, search] = location.split('?', 2)
   const params = new URLSearchParams(search)
-  const active = visible.flatMap(section => section.links).find(link => link.id === route) ?? sections[0].links[0]
+  const active = visible.flatMap(section => section.links).find(link => link.id === route) ?? visible[0].links[0]
   const page = active.id
   const live = useLive({}, page === 'overview')
   useEffect(() => { if (live.status === 'stale') refresh() }, [live.status, refresh])
-  const auth = { role: session.role, csrf: session.csrf }
+  const auth = session
   async function signOut() {
     setSigningOut(true)
     try { await request('/session/logout', 'POST', undefined, session.csrf); refresh() }
@@ -122,8 +128,8 @@ function Console({ session, refresh, sessionError }: {
       <button ref={menuToggle} type="button" className="icon-button menu-toggle"
         aria-label={menuOpen ? 'Close navigation' : 'Open navigation'} aria-expanded={menuOpen}
         aria-controls="console-nav" onClick={() => setMenuOpen(!menuOpen)}>{menuOpen ? <X size={21} /> : <Menu size={21} />}</button>
-      <nav id="console-nav" aria-label="Console navigation">
-        {visible.map(section => <div className="nav-section" key={section.title}><h2>{section.title}</h2>
+        <nav id="console-nav" aria-label="Console navigation">
+        {visible.filter(section => section.links.length > 0).map(section => <div className="nav-section" key={section.title}><h2>{section.title}</h2>
           {section.links.map(({ id, name, icon: Icon }) => <a href={`#${id}`} key={id} onClick={() => setMenuOpen(false)}
             className={id === page ? 'active' : ''} aria-current={id === page ? 'page' : undefined}>
             <Icon size={17} strokeWidth={1.75} aria-hidden />{name}
@@ -137,6 +143,8 @@ function Console({ session, refresh, sessionError }: {
       <header className="topbar"><active.icon size={16} aria-hidden /><strong>{active.name}</strong></header>
       <main ref={main} id="main-content" className="content" tabIndex={-1}>
         <Notice message={error || (sessionError && 'Could not verify the session. The console will retry.')} />
+        {session.managedPolicy && session.role === 'admin' &&
+          <a className="button ghost" href={base + '/session/reauthenticate'}>Sign in again for security changes</a>}
         {page === 'overview' && <Dashboard live={live} />}
         {page === 'namespaces' && <Resources key={page} kind="namespace" auth={auth} params={params} />}
         {page === 'queues' && <Resources key={page} kind="queue" auth={auth} params={params} />}
@@ -145,8 +153,8 @@ function Console({ session, refresh, sessionError }: {
         {page === 'dead-letters' && <DeadLetters key={params.toString()} auth={auth} params={params} />}
         {page === 'diagnostics' && <TelemetryView />}
         {page === 'retention' && <RetentionView auth={auth} />}
-        {page === 'configuration' && <ConfigurationView auth={auth} />}
-        {page === 'access' && <AccessView auth={auth} />}
+        {page === 'configuration' && <ConfigurationView auth={auth} managedPolicy={session.managedPolicy} />}
+        {page === 'access' && <AccessView auth={auth} managedPolicy={session.managedPolicy} canIssueKeys={session.canIssueKeys} />}
         {page === 'audit' && <AuditView />}
       </main>
     </div>

@@ -20,7 +20,12 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/011_retention_indexes.sql"),
     include_str!("migrations/012_administration.sql"),
     include_str!("migrations/013_removed_dead_letters.sql"),
+    include_str!("migrations/014_api_key_expiry.sql"),
+    include_str!("migrations/015_auth_policy.sql"),
 ];
+
+#[cfg(test)]
+pub(in crate::broker) const LATEST_SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 pub(super) fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
     let tx = connection

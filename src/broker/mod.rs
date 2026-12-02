@@ -1,5 +1,8 @@
+pub(crate) mod access;
 pub(crate) mod admin;
 mod api;
+#[cfg(unix)]
+mod control;
 #[cfg(test)]
 mod crash_support;
 pub mod delivery;

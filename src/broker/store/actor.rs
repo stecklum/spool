@@ -1,14 +1,15 @@
 use std::{
-    future::{Future, ready},
+    future::{Future, pending, ready},
     path::PathBuf,
     sync::Arc,
     thread,
     time::{Duration, SystemTime},
 };
 
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
+use crate::broker::access::Snapshot;
 use crate::broker::delivery::{
     CompleteResult, DeadLetter, DeliveryTarget, Lease, LeaseSettlement, LeasedDelivery,
 };
@@ -21,8 +22,8 @@ use crate::broker::security::authorization::ConsumerAccess;
 use crate::broker::security::{ApiKeyId, ApiKeyIdentity, ApiKeyInfo, IssuedApiKey, SecretDigest};
 
 use super::{
-    ReceiveBatchResult, SqliteMessageStore, StoreError, consume::validate_receive_limit,
-    system_time_to_unix_ms,
+    ReceiveBatchResult, SqliteMessageStore, StoreError, administration::Audit,
+    consume::validate_receive_limit, system_time_to_unix_ms,
 };
 
 #[cfg(test)]
@@ -41,7 +42,115 @@ struct PublishCommand {
     response: oneshot::Sender<Result<PublishOutcome, StoreError>>,
 }
 
-type AdminCommand = Box<dyn FnOnce(&mut SqliteMessageStore, &Notify) + Send>;
+type AdminCommand = Box<dyn FnOnce(&mut SqliteMessageStore, &Notify, Option<&AccessGuard>) + Send>;
+
+#[derive(Clone)]
+pub(in crate::broker) struct AccessGuard {
+    revisions: watch::Receiver<Arc<Snapshot>>,
+    admitted: Arc<Snapshot>,
+    api_key_id: Option<ApiKeyId>,
+    expires_at: Option<SystemTime>,
+}
+
+impl AccessGuard {
+    pub(in crate::broker) fn new(
+        revisions: watch::Receiver<Arc<Snapshot>>,
+        admitted: Arc<Snapshot>,
+        api_key_id: Option<ApiKeyId>,
+        expires_at: Option<SystemTime>,
+    ) -> Self {
+        Self {
+            revisions,
+            admitted,
+            api_key_id,
+            expires_at,
+        }
+    }
+
+    fn check(&self, current: &Arc<Snapshot>) -> Result<(), StoreError> {
+        if self
+            .expires_at
+            .is_some_and(|expiry| SystemTime::now() >= expiry)
+        {
+            return Err(StoreError::CredentialInvalid);
+        }
+        if !Arc::ptr_eq(current, &self.admitted) {
+            return Err(StoreError::AccessChanged);
+        }
+        Ok(())
+    }
+
+    fn check_store(&self, store: &SqliteMessageStore) -> Result<(), StoreError> {
+        // Policy publication and key revocation also run on this worker.
+        self.check(&self.revisions.borrow())?;
+        if let Some(id) = self.api_key_id
+            && !store.api_key_is_active(id)?
+        {
+            return Err(StoreError::CredentialInvalid);
+        }
+        Ok(())
+    }
+
+    fn deadline(&self, receive_deadline: Instant) -> Instant {
+        let Some(expiry) = self.expires_at else {
+            return receive_deadline;
+        };
+        let now = Instant::now();
+        let remaining = expiry.duration_since(SystemTime::now()).unwrap_or_default();
+        now + remaining.min(receive_deadline.saturating_duration_since(now))
+    }
+}
+
+#[derive(Clone)]
+struct ReceiveBatchRequest {
+    access: ConsumerAccess,
+    namespace: EntityName,
+    target: DeliveryTarget,
+    limit: usize,
+    guard: Option<AccessGuard>,
+}
+
+impl ReceiveBatchRequest {
+    fn check(&self) -> Result<(), StoreError> {
+        if let Some(guard) = &self.guard {
+            guard.check(&guard.revisions.borrow())?;
+        }
+        Ok(())
+    }
+
+    fn deadline(&self, deadline: Instant) -> Instant {
+        self.guard
+            .as_ref()
+            .map_or(deadline, |guard| guard.deadline(deadline))
+    }
+
+    async fn policy_changed(&self) {
+        let Some(guard) = &self.guard else {
+            return pending().await;
+        };
+        let mut revisions = guard.revisions.clone();
+        let _ = revisions
+            .wait_for(|current| !Arc::ptr_eq(current, &guard.admitted))
+            .await;
+    }
+
+    fn command(
+        self,
+        response: oneshot::Sender<Result<ReceiveBatchResult, StoreError>>,
+    ) -> MessageStoreCommand {
+        MessageStoreCommand::ReceiveBatch {
+            request: Box::new(self),
+            response,
+        }
+    }
+
+    fn reserve(&self, store: &mut SqliteMessageStore) -> Result<ReceiveBatchResult, StoreError> {
+        if let Some(guard) = &self.guard {
+            guard.check_store(store)?;
+        }
+        store.receive_batch_with_wakeup(&self.access, &self.namespace, &self.target, self.limit)
+    }
+}
 
 enum MessageStoreCommand {
     Admin(AdminCommand),
@@ -61,10 +170,7 @@ enum MessageStoreCommand {
     },
     Publish(PublishCommand),
     ReceiveBatch {
-        access: ConsumerAccess,
-        namespace: EntityName,
-        target: DeliveryTarget,
-        limit: usize,
+        request: Box<ReceiveBatchRequest>,
         response: oneshot::Sender<Result<ReceiveBatchResult, StoreError>>,
     },
     Complete {
@@ -211,6 +317,7 @@ struct QueuedCommand {
     command: MessageStoreCommand,
     queued_at: std::time::Instant,
     parent_span: tracing::Span,
+    access_guard: Option<AccessGuard>,
 }
 
 impl QueuedCommand {
@@ -219,6 +326,7 @@ impl QueuedCommand {
             command,
             queued_at: std::time::Instant::now(),
             parent_span: tracing::Span::current(),
+            access_guard: None,
         }
     }
 }
@@ -227,9 +335,17 @@ impl QueuedCommand {
 pub(crate) struct MessageStoreHandle {
     sender: mpsc::Sender<QueuedCommand>,
     availability: Arc<Notify>,
+    access_guard: Option<AccessGuard>,
 }
 
 impl MessageStoreHandle {
+    pub(in crate::broker) fn with_access_guard(&self, access_guard: Option<AccessGuard>) -> Self {
+        Self {
+            access_guard,
+            ..self.clone()
+        }
+    }
+
     pub(in crate::broker) async fn require_topic_for_admin(
         &self,
         namespace: EntityName,
@@ -247,13 +363,16 @@ impl MessageStoreHandle {
         work: impl FnOnce(&mut SqliteMessageStore) -> Result<(T, bool), StoreError> + Send + 'static,
     ) -> Result<T, StoreError> {
         self.request(|response| {
-            MessageStoreCommand::Admin(Box::new(move |store, availability| {
-                let result = work(store).map(|(value, wake)| {
-                    if wake {
-                        availability.notify_waiters();
-                    }
-                    value
-                });
+            MessageStoreCommand::Admin(Box::new(move |store, availability, guard| {
+                let result = guard
+                    .map_or(Ok(()), |guard| guard.check_store(store))
+                    .and_then(|()| work(store))
+                    .map(|(value, wake)| {
+                        if wake {
+                            availability.notify_waiters();
+                        }
+                        value
+                    });
                 let _ = response.send(result);
             }))
         })
@@ -267,6 +386,7 @@ impl MessageStoreHandle {
         Self {
             sender,
             availability: Arc::new(Notify::new()),
+            access_guard: None,
         }
     }
 
@@ -282,6 +402,7 @@ impl MessageStoreHandle {
             .pop())
     }
 
+    #[cfg(test)]
     pub(crate) async fn receive_batch(
         &self,
         access: ConsumerAccess,
@@ -289,21 +410,16 @@ impl MessageStoreHandle {
         target: DeliveryTarget,
         limit: usize,
     ) -> Result<Vec<LeasedDelivery>, StoreError> {
-        Ok(self
-            .receive_batch_once(access, namespace, target, limit)
-            .await?
-            .deliveries)
-    }
-
-    async fn receive_batch_once(
-        &self,
-        access: ConsumerAccess,
-        namespace: EntityName,
-        target: DeliveryTarget,
-        limit: usize,
-    ) -> Result<ReceiveBatchResult, StoreError> {
-        self.request(receive_batch_command(access, namespace, target, limit))
+        let request = ReceiveBatchRequest {
+            access,
+            namespace,
+            target,
+            limit,
+            guard: None,
+        };
+        self.request(|response| request.command(response))
             .await
+            .map(|batch| batch.deliveries)
     }
 
     pub(crate) async fn receive_wait(
@@ -325,31 +441,87 @@ impl MessageStoreHandle {
         target: DeliveryTarget,
         limit: usize,
         max_wait: Duration,
+        after_empty: impl FnMut() -> F,
+    ) -> Result<Vec<LeasedDelivery>, StoreError> {
+        self.wait_for_deliveries(
+            ReceiveBatchRequest {
+                access,
+                namespace,
+                target,
+                limit,
+                guard: None,
+            },
+            max_wait,
+            after_empty,
+        )
+        .await
+    }
+
+    pub(in crate::broker) async fn receive_wait_guarded(
+        &self,
+        access: ConsumerAccess,
+        namespace: EntityName,
+        target: DeliveryTarget,
+        limit: usize,
+        max_wait: Duration,
+        guard: AccessGuard,
+    ) -> Result<Vec<LeasedDelivery>, StoreError> {
+        self.wait_for_deliveries(
+            ReceiveBatchRequest {
+                access,
+                namespace,
+                target,
+                limit,
+                guard: Some(guard),
+            },
+            max_wait,
+            || ready(()),
+        )
+        .await
+    }
+
+    async fn wait_for_deliveries<F: Future<Output = ()>>(
+        &self,
+        request: ReceiveBatchRequest,
+        max_wait: Duration,
         mut after_empty: impl FnMut() -> F,
     ) -> Result<Vec<LeasedDelivery>, StoreError> {
-        validate_receive_limit(limit)?;
+        validate_receive_limit(request.limit)?;
         if max_wait > MAX_RECEIVE_WAIT {
             return Err(StoreError::InvalidReceiveWait);
         }
         if max_wait.is_zero() {
-            return self.receive_batch(access, namespace, target, limit).await;
+            return self
+                .request(|response| request.command(response))
+                .await
+                .map(|batch| batch.deliveries);
         }
 
         let deadline = Instant::now() + max_wait;
         loop {
+            request.check()?;
+            let reservation_deadline = request.deadline(deadline);
             // Observe publishes that commit between the storage check and the wait.
             let notified = self.availability.notified();
-            let permit = match timeout_at(deadline, self.sender.reserve()).await {
-                Ok(Ok(permit)) if Instant::now() < deadline => permit,
-                Ok(Err(_)) => return Err(StoreError::WorkerStopped),
-                _ => return Ok(Vec::new()),
+            let permit = tokio::select! {
+                biased;
+                _ = request.policy_changed() => return Err(StoreError::AccessChanged),
+                result = timeout_at(reservation_deadline, self.sender.reserve()) => match result {
+                    Ok(Ok(permit)) if Instant::now() < reservation_deadline => permit,
+                    Ok(Err(_)) => return Err(StoreError::WorkerStopped),
+                    _ => {
+                        request.check()?;
+                        if Instant::now() >= deadline {
+                            return Ok(Vec::new());
+                        }
+                        continue;
+                    }
+                },
             };
             // Once sent, an attempt can finish its SQLite transaction past the deadline.
-            let batch = Self::request_on(
-                permit,
-                receive_batch_command(access.clone(), namespace.clone(), target.clone(), limit),
-            )
-            .await?;
+            let batch =
+                Self::request_on(permit, None, |response| request.clone().command(response))
+                    .await?;
             if !batch.deliveries.is_empty() {
                 return Ok(batch.deliveries);
             }
@@ -357,6 +529,7 @@ impl MessageStoreHandle {
             after_empty().await;
             let now = Instant::now();
             if now >= deadline {
+                request.check()?;
                 return Ok(Vec::new());
             }
             let wake_at = match batch.next_wakeup_at_unix_ms {
@@ -369,7 +542,8 @@ impl MessageStoreHandle {
             };
             tokio::select! {
                 biased;
-                _ = sleep_until(wake_at) => {}
+                _ = request.policy_changed() => return Err(StoreError::AccessChanged),
+                _ = sleep_until(request.deadline(wake_at)) => {}
                 _ = notified => {}
                 _ = self.sender.closed() => return Err(StoreError::WorkerStopped),
             }
@@ -626,6 +800,22 @@ impl MessageStoreHandle {
         .await
     }
 
+    #[cfg(test)]
+    pub(in crate::broker) async fn issue_api_key(
+        &self,
+        namespace: EntityName,
+        application: EntityName,
+        ttl: Duration,
+        audit: Audit,
+    ) -> Result<IssuedApiKey, StoreError> {
+        self.administer(move |store| {
+            store
+                .issue_api_key(&namespace, application, ttl, &audit)
+                .map(|issued| (issued, false))
+        })
+        .await
+    }
+
     pub(crate) async fn revoke_api_key(
         &self,
         namespace: EntityName,
@@ -648,6 +838,20 @@ impl MessageStoreHandle {
             id,
             digest,
             response,
+        })
+        .await
+    }
+
+    pub(in crate::broker) async fn revoke_api_key_audited(
+        &self,
+        namespace: EntityName,
+        id: ApiKeyId,
+        audit: Audit,
+    ) -> Result<(), StoreError> {
+        self.administer(move |store| {
+            store
+                .revoke_api_key_audited(&namespace, id, Some(&audit))
+                .map(|()| ((), true))
         })
         .await
     }
@@ -690,7 +894,7 @@ impl MessageStoreHandle {
             }
         };
         Some(
-            Self::request_on(permit, |response| MessageStoreCommand::HealthCheck {
+            Self::request_on(permit, None, |response| MessageStoreCommand::HealthCheck {
                 response,
             })
             .await,
@@ -706,31 +910,19 @@ impl MessageStoreHandle {
             .reserve()
             .await
             .map_err(|_| StoreError::WorkerStopped)?;
-        Self::request_on(permit, command).await
+        Self::request_on(permit, self.access_guard.clone(), command).await
     }
 
     async fn request_on<T>(
         permit: mpsc::Permit<'_, QueuedCommand>,
+        access_guard: Option<AccessGuard>,
         command: impl FnOnce(oneshot::Sender<Result<T, StoreError>>) -> MessageStoreCommand,
     ) -> Result<T, StoreError> {
         let (response, result) = oneshot::channel();
-        permit.send(QueuedCommand::new(command(response)));
+        let mut queued = QueuedCommand::new(command(response));
+        queued.access_guard = access_guard;
+        permit.send(queued);
         result.await.map_err(|_| StoreError::WorkerStopped)?
-    }
-}
-
-fn receive_batch_command(
-    access: ConsumerAccess,
-    namespace: EntityName,
-    target: DeliveryTarget,
-    limit: usize,
-) -> impl FnOnce(oneshot::Sender<Result<ReceiveBatchResult, StoreError>>) -> MessageStoreCommand {
-    move |response| MessageStoreCommand::ReceiveBatch {
-        access,
-        namespace,
-        target,
-        limit,
-        response,
     }
 }
 
@@ -791,6 +983,7 @@ async fn start_message_store_with(
             MessageStoreHandle {
                 sender,
                 availability,
+                access_guard: None,
             },
             worker,
         )),
@@ -826,7 +1019,7 @@ fn run_queued(store: &mut SqliteMessageStore, availability: &Notify, queued: Que
     let run = || {
         let span = tracing::info_span!(parent: &queued.parent_span, "spool.broker.storage.command", operation);
         let _guard = span.enter();
-        run_command(store, availability, queued.command);
+        run_command(store, availability, queued.command, queued.access_guard);
     };
     if let Some(dispatch) = dispatch {
         tracing::dispatcher::with_default(&dispatch, run);
@@ -843,9 +1036,15 @@ fn run_command(
     store: &mut SqliteMessageStore,
     availability: &Notify,
     command: MessageStoreCommand,
+    access_guard: Option<AccessGuard>,
 ) {
+    let check_access = |store: &SqliteMessageStore| {
+        access_guard
+            .as_ref()
+            .map_or(Ok(()), |guard| guard.check_store(store))
+    };
     match command {
-        MessageStoreCommand::Admin(command) => command(store, availability),
+        MessageStoreCommand::Admin(command) => command(store, availability, access_guard.as_ref()),
         MessageStoreCommand::Prune {
             namespace,
             options,
@@ -878,28 +1077,22 @@ fn run_command(
             message,
             response,
         }) => {
-            let result = store.publish(&namespace, *message);
+            let result = check_access(store).and_then(|()| store.publish(&namespace, *message));
             if matches!(&result, Ok(PublishOutcome::Created(_))) {
                 availability.notify_waiters();
             }
             let _ = response.send(result);
         }
-        MessageStoreCommand::ReceiveBatch {
-            access,
-            namespace,
-            target,
-            limit,
-            response,
-        } => {
-            let _ =
-                response.send(store.receive_batch_with_wakeup(&access, &namespace, &target, limit));
+        MessageStoreCommand::ReceiveBatch { request, response } => {
+            let _ = response.send(request.reserve(store));
         }
         MessageStoreCommand::Complete {
             access,
             settlement,
             response,
         } => {
-            let _ = response.send(store.complete(&access, &settlement));
+            let _ = response
+                .send(check_access(store).and_then(|()| store.complete(&access, &settlement)));
         }
         MessageStoreCommand::CompleteBatch {
             access,
@@ -907,14 +1100,17 @@ fn run_command(
             settlements,
             response,
         } => {
-            let _ = response.send(store.complete_batch(&access, &namespace, &settlements));
+            let _ = response.send(
+                check_access(store)
+                    .and_then(|()| store.complete_batch(&access, &namespace, &settlements)),
+            );
         }
         MessageStoreCommand::Renew {
             access,
             settlement,
             response,
         } => {
-            let result = store.renew(&access, &settlement);
+            let result = check_access(store).and_then(|()| store.renew(&access, &settlement));
             if result.is_ok() {
                 availability.notify_waiters();
             }
@@ -925,7 +1121,7 @@ fn run_command(
             settlement,
             response,
         } => {
-            let result = store.abandon(&access, &settlement);
+            let result = check_access(store).and_then(|()| store.abandon(&access, &settlement));
             if result.is_ok() {
                 availability.notify_waiters();
             }
@@ -972,7 +1168,10 @@ fn run_command(
             limit,
             response,
         } => {
-            let _ = response.send(store.list_queues(&namespace, after.as_ref(), limit));
+            let _ = response.send(
+                check_access(store)
+                    .and_then(|()| store.list_queues(&namespace, after.as_ref(), limit)),
+            );
         }
         MessageStoreCommand::ListTopics {
             namespace,
@@ -980,7 +1179,10 @@ fn run_command(
             limit,
             response,
         } => {
-            let _ = response.send(store.list_topics(&namespace, after.as_ref(), limit));
+            let _ = response.send(
+                check_access(store)
+                    .and_then(|()| store.list_topics(&namespace, after.as_ref(), limit)),
+            );
         }
         MessageStoreCommand::CreateEntity { key, response } => {
             let _ = response.send(store.create_entity(&key));
@@ -1007,7 +1209,9 @@ fn run_command(
             topic,
             response,
         } => {
-            let _ = response.send(store.list_subscriptions(&namespace, &topic));
+            let _ = response.send(
+                check_access(store).and_then(|()| store.list_subscriptions(&namespace, &topic)),
+            );
         }
         MessageStoreCommand::CreateApiKey {
             namespace,
@@ -1029,7 +1233,11 @@ fn run_command(
             id,
             response,
         } => {
-            let _ = response.send(store.revoke_api_key(&namespace, id));
+            let result = store.revoke_api_key(&namespace, id);
+            if result.is_ok() {
+                availability.notify_waiters();
+            }
+            let _ = response.send(result);
         }
         MessageStoreCommand::AuthenticateApiKey {
             id,

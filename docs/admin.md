@@ -1,6 +1,8 @@
 # Broker console
 
-Open `/admin/` to see broker readiness, live throughput, latency, storage pressure and recent diagnostics. Browse published topic messages and their actual fan-out, or inspect a queue or subscription by delivery state. The console ships in the broker container and uses the same server as the messaging API.
+Open `/admin/` to see broker readiness, live throughput, latency, storage pressure and recent diagnostics. Browse published topic messages and their actual fan-out, or inspect a queue or subscription by delivery state. The console ships in the broker container.
+
+The [federated profile](auth-profiles.md#federated-setup) places the console on a separate HTTPS management origin. Assign roles in the policy manifest and apply it through the local control socket. The following console settings and recovery example apply to legacy authentication.
 
 ## Try it locally
 
