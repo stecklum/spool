@@ -1,9 +1,8 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Check, Download, Plus, RotateCcw, Shield, Trash2 } from 'lucide-react'
 import { Button, Empty, Field, Modal, Next, Notice, Refresh, Status } from './components'
-import { ApiError, path, request, timestamp, useLoad, type ApiKey, type Diagnostic, type Document, type Page, type Revision, type Role } from './api'
+import { ApiError, canAccess, namespacesWithRole, path, request, timestamp, useLoad, type Auth, type ApiKey, type Diagnostic, type Document, type Page, type Revision, type Role } from './api'
 
-type Auth = { role: Role; csrf: string }
 type Configuration = { configuration: Revision; deployment: Record<string, string>; limits: Record<string, number> }
 type RevisionInfo = { revision: number; savedAtMs: number; actor: string }
 const configSources = [
@@ -187,9 +186,12 @@ export function AccessView({ auth, managedPolicy, canIssueKeys }: { auth: Auth; 
   const [issued, setIssued] = useState<Issued>()
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const roles = useLoad<Roles>('/roles')
-  const keys = useLoad<Page<ApiKey>>(namespace ? path('/keys', { namespace, after }) : null)
-  const namespaces = useLoad<Page<{ name: string }>>('/resources?kind=namespace')
+  const brokerAdmin = canAccess(auth, 'admin')
+  const adminNamespaces = namespacesWithRole(auth, 'admin')
+  const canManageKeys = Boolean(namespace) && canAccess(auth, 'admin', namespace)
+  const roles = useLoad<Roles>(brokerAdmin ? '/roles' : null)
+  const keys = useLoad<Page<ApiKey>>(canManageKeys ? path('/keys', { namespace, after }) : null)
+  const namespaces = useLoad<Page<{ name: string }>>(brokerAdmin ? '/resources?kind=namespace' : null)
   function open(next: NonNullable<typeof action>) { setError(''); setAction(next) }
   function close() { setError(''); setAction(undefined); setIssued(undefined) }
   async function submit(event: FormEvent) {
@@ -211,10 +213,15 @@ export function AccessView({ auth, managedPolicy, canIssueKeys }: { auth: Auth; 
   return <>
     <div className="page-heading"><div><h1>Access</h1><p>Manage application credentials and console permissions.</p></div></div>
     <section className="panel data-panel"><div className="table-toolbar"><h2>Application API keys</h2>
-      <div className="heading-actions"><Field label="Namespace"><input list="access-namespaces" value={namespace} placeholder="Choose a namespace"
-        onChange={event => { setNamespace(event.target.value); setAfter(undefined) }} /></Field>
-      <datalist id="access-namespaces">{namespaces.data?.items.map(item => <option key={item.name} value={item.name} />)}</datalist>
-      {canIssueKeys && <Button onClick={() => open('issue')} disabled={!namespace} variant="primary"><Plus size={16} /> Issue key</Button>}</div></div>
+      <div className="heading-actions"><Field label="Namespace">{brokerAdmin ?
+        <input list="access-namespaces" value={namespace} placeholder="Choose a namespace"
+          onChange={event => { setNamespace(event.target.value); setAfter(undefined) }} /> :
+        <select value={namespace} onChange={event => { setNamespace(event.target.value); setAfter(undefined) }}>
+          <option value="">Choose a namespace</option>
+          {adminNamespaces.map(name => <option key={name}>{name}</option>)}
+        </select>}</Field>
+      {brokerAdmin && <datalist id="access-namespaces">{namespaces.data?.items.map(item => <option key={item.name} value={item.name} />)}</datalist>}
+      {canIssueKeys && <Button onClick={() => open('issue')} disabled={!canManageKeys} variant="primary"><Plus size={16} /> Issue key</Button>}</div></div>
       <Notice message={keys.error} />
       {keys.data?.items.length ? <div className="table-wrap"><table><thead><tr><th>Key ID</th><th>Application</th><th>Issued</th><th>Expires</th><th>Status</th><th>Actions</th></tr></thead>
         <tbody>{keys.data.items.map(item => <tr key={item.keyId}><td className="mono">{item.keyId}</td><td>{item.application}</td>
@@ -224,7 +231,7 @@ export function AccessView({ auth, managedPolicy, canIssueKeys }: { auth: Auth; 
       </table></div> : <Empty text={namespace ? 'No API keys to display.' : 'Enter a namespace to find its keys.'} />}
       <div className="pager"><Next cursor={keys.data?.nextAfter} move={setAfter} /></div>
     </section>
-    <section className="panel data-panel"><div className="table-toolbar"><div><h2>Console roles</h2>
+    {brokerAdmin && <section className="panel data-panel"><div className="table-toolbar"><div><h2>Console roles</h2>
       <p>{managedPolicy ? 'Apply role changes through the local policy command.' : roles.data?.issuer ?? 'Configure an OIDC issuer to grant access to users.'}</p></div>
       {!managedPolicy && roles.data?.issuer && <Button variant="primary" onClick={() => { setSubject(''); setRole('viewer'); open('role') }}>
         <Plus size={16} /> Assign role</Button>}</div>
@@ -235,7 +242,7 @@ export function AccessView({ auth, managedPolicy, canIssueKeys }: { auth: Auth; 
           {!managedPolicy && <td><div className="row-actions"><Button variant="ghost" onClick={() => { setSubject(item.subject); setRole(item.role); open('role') }}>Edit role</Button>
             <Button variant="ghost" onClick={() => { setSubject(item.subject); open('remove') }}>Remove</Button></div></td>}</tr>)}</tbody>
       </table></div> : <Empty text="No console roles assigned." />}
-    </section>
+    </section>}
     {action && <Modal title={action === 'issue' ? 'Issue API key' : action === 'revoke' ? 'Revoke API key' : action === 'remove' ? 'Remove console role' : 'Assign console role'} close={close}>
       <Notice message={error} />
       {issued ? <div className="stack"><p>Save this credential now. It is shown once.</p>
@@ -285,7 +292,7 @@ export function RetentionView({ auth }: { auth: Auth }) {
   }
   const parameters = { namespace: namespace.trim(), completedBeforeUnixMs: new Date(date).valueOf(), afterMessageId: after, scanLimit: limit }
   const currentResult = !!resultInput && JSON.stringify(resultInput) === JSON.stringify(parameters)
-  const canApply = currentResult && result?.dryRun && result.eligibleMessages > 0 && auth.role === 'admin'
+  const canApply = currentResult && result?.dryRun && result.eligibleMessages > 0 && canAccess(auth, 'admin', parameters.namespace)
   return <>
     <div className="page-heading"><div><h1>Retention</h1><p>Preview and prune fully completed messages outside the retention window.</p></div></div>
     <section className="panel settings-panel">
@@ -298,7 +305,7 @@ export function RetentionView({ auth }: { auth: Auth }) {
           onChange={event => setAfter(event.target.value)} required disabled={busy} /></Field>
         <Field label="Scan limit"><input type="number" min={1} max={100} value={limit}
           onChange={event => setLimit(Number(event.target.value))} required disabled={busy} /></Field>
-        <Button variant="primary" type="submit" disabled={busy}>{busy && !confirm ? 'Previewing…' : 'Preview'}</Button>
+        <Button variant="primary" type="submit" disabled={busy || !parameters.namespace || !canAccess(auth, 'operator', parameters.namespace)}>{busy && !confirm ? 'Previewing…' : 'Preview'}</Button>
       </form>
       <Notice message={error} />
     </section>

@@ -15,6 +15,10 @@ fn run_grouped_commands(
 ) {
     let mut pending = None;
     while let Some(command) = pending.take().or_else(|| receiver.blocking_recv()) {
+        if command.access_guard.is_some() {
+            run_queued(&mut store, availability, command);
+            continue;
+        }
         let MessageStoreCommand::Publish(first) = command.command else {
             run_queued(&mut store, availability, command);
             continue;
@@ -29,6 +33,7 @@ fn run_grouped_commands(
                 Ok(QueuedCommand {
                     command: MessageStoreCommand::Publish(publish),
                     queued_at,
+                    access_guard: None,
                     ..
                 }) if payload + publish.message.payload().len() <= MAX_GROUP_PAYLOAD => {
                     enqueue_times.push(queued_at);

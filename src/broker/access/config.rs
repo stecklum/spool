@@ -4,7 +4,7 @@ use std::{
     io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 use reqwest::Url;
@@ -71,20 +71,6 @@ impl AccessConfig {
                 "configure at least one data authentication method",
             ));
         }
-        if self
-            .data
-            .api_keys
-            .legacy_keys_until_unix_secs
-            .is_some_and(|deadline| {
-                deadline == 0
-                    || !self.data.api_keys.enabled
-                    || UNIX_EPOCH
-                        .checked_add(Duration::from_secs(deadline))
-                        .is_none()
-            })
-        {
-            return Err(AccessError::Invalid("invalid API key migration deadline"));
-        }
         if let Some(oauth2) = &self.data.oauth2 {
             oauth2.validate(MAX_DATA_TOKEN_TTL)?;
         }
@@ -116,7 +102,6 @@ pub(crate) struct ApiKeyConfig {
     pub enabled: bool,
     #[serde(deserialize_with = "duration")]
     pub max_ttl: Duration,
-    pub legacy_keys_until_unix_secs: Option<u64>,
 }
 
 #[derive(Deserialize)]

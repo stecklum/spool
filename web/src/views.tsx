@@ -4,12 +4,11 @@ import { activity, backlog, httpTraffic, latency, settlements, throughput } from
 import { Button, Empty, Field, LiveStatus, Metric, Modal, Notice, Pager, Refresh, Status } from './components'
 import {
   type History, type Item, type Kind, type Message,
-  type Page, type Point, type Resource, type Role, type Scope,
-  useLoad, useLive, path, request, scopeFor, timestamp,
+  type Page, type Point, type Resource, type Scope,
+  canAccess, namespacesWithRole, useLoad, useLive, path, request, scopeFor, timestamp, type Auth,
 } from './api'
 
 const Chart = lazy(() => import('./charts'))
-type Auth = { role: Role; csrf: string }
 type Live = ReturnType<typeof useLive>
 const rangeChoices = [[15, '15 minutes'], [60, '1 hour'], [360, '6 hours'], [1440, '24 hours']] as const
 const chartGroups = {
@@ -128,10 +127,13 @@ function ResourceCatalog({ kind, auth, namespace }: { kind: Kind; auth: Auth; na
   const namespaces = useLoad<Page<Resource>>(kind === 'namespace' ? null : '/resources?kind=namespace')
   const [title, description] = groups[kind]
   const ResourceIcon = resourceIcons[kind]
+  const adminNamespaces = namespacesWithRole(auth, 'admin')
+  const canCreate = kind === 'namespace' ? canAccess(auth, 'admin')
+    : namespace ? canAccess(auth, 'admin', namespace) : canAccess(auth, 'admin') || adminNamespaces.length > 0
   return <>
     <div className="page-heading"><div><h1>{title}</h1><p>{description}</p></div><div className="heading-actions">
       <Refresh run={list.refresh} busy={list.loading || list.refreshing} />
-      {auth.role === 'admin' && <Button variant="primary" onClick={() => setEditor({ resource: initial(kind, namespace), mode: 'create' })}>
+      {canCreate && <Button variant="primary" onClick={() => setEditor({ resource: initial(kind, namespace || (adminNamespaces.length === 1 ? adminNamespaces[0] : '')), mode: 'create' })}>
         <Plus size={17} /> New {kind}
       </Button>}
     </div></div>
@@ -154,14 +156,15 @@ function ResourceCatalog({ kind, auth, namespace }: { kind: Kind; auth: Auth; na
           <tbody>{list.data.items.map(resource => {
             const url = resource.kind === 'namespace' ? resourceLink('queue', resource.name)
               : resourceLink(kind, resource.namespace, resource.name, resource.topic, namespace)
+            const canManage = canAccess(auth, 'admin', kind === 'namespace' ? undefined : resource.namespace)
             return <tr key={`${resource.namespace}/${resource.topic}/${resource.name}`}>
               <td><a className="table-link" href={url}><ResourceIcon size={16} aria-hidden />{resource.name}</a></td>
               {kind !== 'namespace' && <td className="mono">{resource.namespace}</td>}
               {kind === 'subscription' && <><td>{resource.topic}</td><td>{resource.filters.join(', ')}</td></>}
               <td><div className="row-actions">
                 <a className="button ghost" href={url}>{kind === 'namespace' ? 'Browse queues' : 'Inspect'} <ArrowUpRight size={14} aria-hidden /></a>
-                {auth.role === 'admin' && kind === 'subscription' && <Button variant="ghost" onClick={() => setEditor({ resource, mode: 'update' })}>Edit filters</Button>}
-                {auth.role === 'admin' && <Button variant="ghost" onClick={() => setEditor({ resource, mode: 'delete' })}><Trash2 size={15} aria-hidden /> Delete</Button>}
+                {canManage && kind === 'subscription' && <Button variant="ghost" onClick={() => setEditor({ resource, mode: 'update' })}>Edit filters</Button>}
+                {canManage && <Button variant="ghost" onClick={() => setEditor({ resource, mode: 'delete' })}><Trash2 size={15} aria-hidden /> Delete</Button>}
               </div></td>
             </tr>
           })}</tbody></table>
@@ -193,8 +196,15 @@ function ResourceEditor({ resource, mode, auth, close, saved }: { resource: Reso
     <form className="stack" onSubmit={submit}>
       {mode === 'delete' ? <p>Delete <strong>{resource.name}</strong>? The resource must be empty and unreferenced.</p> :
         <>
-          {resource.kind !== 'namespace' && <Field label="Namespace"><input required disabled={mode !== 'create'}
-            value={form.namespace} onChange={event => setForm({ ...form, namespace: event.target.value })} /></Field>}
+          {resource.kind !== 'namespace' && <Field label="Namespace">
+            {mode === 'create' && !canAccess(auth, 'admin') ?
+              <select required value={form.namespace} onChange={event => setForm({ ...form, namespace: event.target.value })}>
+                <option value="">Choose a namespace</option>
+                {namespacesWithRole(auth, 'admin').map(namespace => <option key={namespace}>{namespace}</option>)}
+              </select> :
+              <input required disabled={mode !== 'create'} value={form.namespace}
+                onChange={event => setForm({ ...form, namespace: event.target.value })} />}
+          </Field>}
           {resource.kind === 'subscription' && <Field label="Topic"><input required disabled={mode !== 'create'}
             value={form.topic ?? ''} onChange={event => setForm({ ...form, topic: event.target.value })} /></Field>}
           <Field label="Name"><input required disabled={mode !== 'create'} value={form.name}
@@ -309,8 +319,9 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
   const list = useLoad<Page<Item>>(path('/messages', { ...scope, before: cursors.at(-1), subject: applied.subject,
     id: applied.id, state: dead ? 'dead_lettered' : applied.state, fromMs: dateResult(applied.from), toMs: dateResult(applied.to) }))
   const items = list.data?.items ?? []
-  const eligible = items.flatMap(item => item.state === 'dead_lettered' && item.deliveryId ? [item.deliveryId] : [])
-  const canSelect = auth.role !== 'viewer' && !topic && (dead || eligible.length > 0 || marked.size > 0)
+  const canRedrive = (item: Item) => item.state === 'dead_lettered' && canAccess(auth, 'operator', item.namespace)
+  const eligible = items.flatMap(item => item.deliveryId && canRedrive(item) ? [item.deliveryId] : [])
+  const canSelect = !topic && (eligible.length > 0 || marked.size > 0)
   const markedOnPage = eligible.filter(id => marked.has(id)).length
   const allOnPage = eligible.length > 0 && markedOnPage === eligible.length
 
@@ -433,7 +444,7 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
         onChange={event => toggleIds(eligible, event.target.checked)} /></th>}
         <th>ID</th><th>Subject</th>{dead && <th>Target</th>}<th>State</th><th>{topic ? 'Deliveries' : 'Attempt'}</th><th>Accepted</th>{dead && <th>Reason</th>}<th>Actions</th></tr></thead>
       <tbody>{items.map(item => <tr key={item.deliveryId ?? item.messageId}>
-        {canSelect && <td className="selection-cell">{item.deliveryId && item.state === 'dead_lettered' && <input type="checkbox"
+        {canSelect && <td className="selection-cell">{item.deliveryId && canRedrive(item) && <input type="checkbox"
           checked={marked.has(item.deliveryId)} aria-label={`Select delivery ${item.deliveryId}`}
           onChange={event => toggleIds([item.deliveryId!], event.target.checked)} />}</td>}
         <td className="mono">#{item.deliveryId ?? item.messageId}</td>
@@ -443,7 +454,7 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
         <td>{timestamp(item.acceptedAtMs)}</td>{dead && <td>{item.reason?.replaceAll('_', ' ')}</td>}
         <td><div className="row-actions">
           <Button variant="ghost" onClick={() => setSelected(item)}>View</Button>
-          {item.deliveryId && item.state === 'dead_lettered' && auth.role !== 'viewer' &&
+          {item.deliveryId && canRedrive(item) &&
             <Button variant="ghost" onClick={() => setReplay([item.deliveryId!])}><RotateCcw size={14} aria-hidden /> Redrive</Button>}
         </div></td>
       </tr>)}</tbody></table></div> : list.loading ? <Empty text="Loading messages…" />
@@ -451,7 +462,7 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
     {(list.data || cursors.length > 0) && <Pager cursors={cursors} next={list.data?.nextBefore} update={setCursors}
       loading={list.loading || list.refreshing} count={list.data?.items.length} />}
     {selected && <MessageDialog key={selected.messageId} item={selected} auth={auth} close={() => setSelected(undefined)} />}
-    {replay && auth.role !== 'viewer' && <Redrive ids={replay} auth={auth} close={() => setReplay(undefined)} saved={redriven} />}
+    {replay && <Redrive ids={replay} auth={auth} close={() => setReplay(undefined)} saved={redriven} />}
   </section>
 }
 
@@ -476,7 +487,8 @@ function MessageDialog({ item, auth, close }: { item: Item; auth: Auth; close: (
   const route = `/messages/${item.messageId}`
   const metadata = useLoad<Message>(route)
   const page = useLoad<Message>(cursors.length ? path(route, { before: cursors.at(-1) }) : null)
-  const payload = useLoad<Message>(reveal && auth.role !== 'viewer' ? path(route, { payload: 'true' }) : null)
+  const canReadPayload = canAccess(auth, 'operator', item.namespace)
+  const payload = useLoad<Message>(reveal && canReadPayload ? path(route, { payload: 'true' }) : null)
   const message = metadata.data
   const deliveries = cursors.length ? page.data : message
   const body = useMemo(() => payload.data ? decodePayload(payload.data) : null, [payload.data])
@@ -515,14 +527,14 @@ function MessageDialog({ item, auth, close }: { item: Item; auth: Auth; close: (
             {body ? <>
               {body.text != null && navigator.clipboard && <Button onClick={() => void copyPayload()}><Copy size={15} aria-hidden /> {copied ? 'Copied' : 'Copy text'}</Button>}
               <Button onClick={download}><ArrowDownToLine size={15} aria-hidden /> Download bytes</Button>
-            </> : auth.role !== 'viewer' && <Button disabled={payload.loading} onClick={() => reveal ? payload.refresh() : setReveal(true)}>
+            </> : canReadPayload && <Button disabled={payload.loading} onClick={() => reveal ? payload.refresh() : setReveal(true)}>
               {payload.loading ? 'Loading payload…' : 'Show payload'}
             </Button>}
           </div>
         </div>
         <Notice message={payload.error || copyError} />
         {body?.text != null && <pre className="payload" tabIndex={0} aria-label="Payload text">{body.text}</pre>}
-        {auth.role === 'viewer' && <p>Payload access requires the Operator role.</p>}
+        {!canReadPayload && <p>Payload access requires the Operator role in this namespace.</p>}
       </section>
       <section className="drawer-section" aria-label="Delivery history">
         <h3>Delivery history</h3>

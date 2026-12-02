@@ -727,6 +727,25 @@ namespace = "demo"
     .await;
     assert_eq!(items["items"].as_array().unwrap().len(), 1);
     assert_eq!(items["items"][0]["namespace"], "demo");
+    let session_info = json_body(
+        call(
+            &client,
+            &server,
+            Method::GET,
+            "/admin/api/v1/session",
+            Some(&session),
+            None,
+            None,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        session_info["namespaceRoles"],
+        json!({ "demo": "operator" })
+    );
+    assert!(session_info["brokerRole"].is_null());
     for route in [
         "/admin/api/v1/messages?namespace=private",
         "/admin/api/v1/telemetry/live?namespace=private",

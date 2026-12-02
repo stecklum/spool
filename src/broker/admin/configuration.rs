@@ -84,7 +84,7 @@ impl Document {
         })
     }
 
-    fn references(&self, resource: &Resource) -> bool {
+    fn references(&self, resource: &Resource, target_access: bool) -> bool {
         let ns = resource.namespace.as_str();
         let kind = resource.kind;
         let name = resource.name.as_str();
@@ -111,11 +111,11 @@ impl Document {
             }
         };
         let sections = [
-            (&self.authorization_toml, "applications"),
-            (&self.oauth2_toml, "bindings"),
-            (&self.monitoring_toml, "targets"),
+            (!target_access).then_some((&self.authorization_toml, "applications")),
+            (!target_access).then_some((&self.oauth2_toml, "bindings")),
+            Some((&self.monitoring_toml, "targets")),
         ];
-        for (text, section) in sections {
+        for (text, section) in sections.into_iter().flatten() {
             let Ok(value) = toml::from_str::<toml::Value>(text) else {
                 continue;
             };
@@ -293,11 +293,16 @@ impl Configuration {
         expected: i64,
         document: Document,
         audit: Audit,
+        access_guard: Option<crate::broker::store::AccessGuard>,
     ) -> Result<Revision, AdminError> {
         let controller = self.clone();
-        tokio::spawn(async move { controller.apply_inner(expected, document, audit).await })
-            .await
-            .map_err(|_| AdminError::Unavailable)?
+        tokio::spawn(async move {
+            controller
+                .apply_inner(expected, document, audit, access_guard)
+                .await
+        })
+        .await
+        .map_err(|_| AdminError::Unavailable)?
     }
 
     async fn apply_inner(
@@ -305,6 +310,7 @@ impl Configuration {
         expected: i64,
         document: Document,
         audit: Audit,
+        access_guard: Option<crate::broker::store::AccessGuard>,
     ) -> Result<Revision, AdminError> {
         let mut current = self.revision.lock().await;
         if current.revision != expected {
@@ -314,6 +320,7 @@ impl Configuration {
         let encoded = serde_json::to_string(&document).map_err(|_| AdminError::Unavailable)?;
         let revision = self
             .store
+            .with_access_guard(access_guard)
             .administer(move |store| {
                 store
                     .save_config(expected, &encoded, &audit)
@@ -330,11 +337,16 @@ impl Configuration {
         resource: Resource,
         audit: Audit,
         target: Option<crate::broker::access::Access>,
+        access_guard: Option<crate::broker::store::AccessGuard>,
     ) -> Result<(), AdminError> {
         let controller = self.clone();
-        tokio::spawn(async move { controller.delete_inner(resource, audit, target).await })
-            .await
-            .map_err(|_| AdminError::Unavailable)?
+        tokio::spawn(async move {
+            controller
+                .delete_inner(resource, audit, target, access_guard)
+                .await
+        })
+        .await
+        .map_err(|_| AdminError::Unavailable)?
     }
 
     async fn delete_inner(
@@ -342,14 +354,16 @@ impl Configuration {
         resource: Resource,
         audit: Audit,
         target: Option<crate::broker::access::Access>,
+        access_guard: Option<crate::broker::store::AccessGuard>,
     ) -> Result<(), AdminError> {
         let current = self.revision.lock().await;
-        if current.document.references(&resource) {
+        if current.document.references(&resource, self.target_access) {
             return Err(AdminError::Conflict(
                 "Remove the configuration reference before deleting this resource.",
             ));
         }
         self.store
+            .with_access_guard(access_guard)
             .administer(move |store| {
                 if target.is_some_and(|access| access.snapshot().references_resource(&resource)) {
                     return Err(StoreError::AdminConflict);
@@ -552,5 +566,39 @@ fn require_origin(url: &Url, allowed: &[String]) -> Result<(), AdminError> {
         Err(AdminError::Invalid(
             "Add this destination to SPOOL_ADMIN_OUTBOUND_ORIGINS before applying it.",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_configuration_ignores_inactive_authentication_references() {
+        let queue = Resource {
+            kind: ResourceKind::Queue,
+            namespace: "demo".parse().unwrap(),
+            name: "jobs".parse().unwrap(),
+            topic: None,
+        };
+        let mut document = Document {
+            authorization_toml: r#"
+[[applications]]
+namespace = "demo"
+publish = ["queue:jobs"]
+"#
+            .into(),
+            ..Document::default()
+        };
+        assert!(document.references(&queue, false));
+        assert!(!document.references(&queue, true));
+
+        document.monitoring_toml = r#"
+[[targets]]
+namespace = "demo"
+target = "queue:jobs"
+"#
+        .into();
+        assert!(document.references(&queue, true));
     }
 }

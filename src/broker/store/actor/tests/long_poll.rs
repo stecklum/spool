@@ -104,7 +104,7 @@ async fn guarded_receive_waits_stop_on_key_revocation_policy_change_and_expiry()
         )
         .await
         .unwrap();
-    let (poll, waiting) = start_poll(ReceiveGuard::new(
+    let (poll, waiting) = start_poll(AccessGuard::new(
         revisions.clone(),
         Arc::clone(&admitted),
         Some(key.info.id),
@@ -128,7 +128,7 @@ async fn guarded_receive_waits_stop_on_key_revocation_policy_change_and_expiry()
         Err(StoreError::CredentialInvalid)
     ));
 
-    let (poll, waiting) = start_poll(ReceiveGuard::new(
+    let (poll, waiting) = start_poll(AccessGuard::new(
         revisions.clone(),
         Arc::clone(&admitted),
         None,
@@ -143,7 +143,7 @@ async fn guarded_receive_waits_stop_on_key_revocation_policy_change_and_expiry()
     ));
 
     let expiry = SystemTime::now() + Duration::from_millis(100);
-    let (poll, _waiting) = start_poll(ReceiveGuard::new(revisions, updated, None, Some(expiry)));
+    let (poll, _waiting) = start_poll(AccessGuard::new(revisions, updated, None, Some(expiry)));
     assert!(matches!(
         timeout(TEST_TIMEOUT, poll).await.unwrap().unwrap(),
         Err(StoreError::CredentialInvalid)
@@ -152,6 +152,103 @@ async fn guarded_receive_waits_stop_on_key_revocation_policy_change_and_expiry()
     let message = publish(&handle, &namespace, &target).await;
     let delivery = handle.receive(namespace, queue).await.unwrap().unwrap();
     assert_eq!(delivery.message().id(), message);
+    join(handle, worker).await;
+}
+
+#[tokio::test]
+async fn authenticated_commands_recheck_policy_and_credentials_on_the_worker() {
+    let (_directory, handle, worker, namespace, target, queue) = start().await;
+    let admitted = Arc::new(Snapshot::empty());
+    let (active, revisions) = watch::channel(Arc::clone(&admitted));
+    let guard = AccessGuard::new(revisions.clone(), admitted, None, None);
+    let stale = handle.with_access_guard(Some(guard));
+    let updated = Arc::new(Snapshot::parse(1, "version = 1").unwrap());
+    active.send_replace(updated.clone());
+
+    let new_message = || message_with_key(target.clone(), Bytes::from_static(b"job"), None);
+    assert!(matches!(
+        stale.publish(namespace.clone(), new_message()).await,
+        Err(StoreError::AccessChanged)
+    ));
+    assert!(matches!(
+        stale
+            .administer::<()>(|_| panic!("revoked management write reached the store"))
+            .await,
+        Err(StoreError::AccessChanged)
+    ));
+
+    publish(&handle, &namespace, &target).await;
+    let delivery = handle
+        .receive(namespace.clone(), queue.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let settlement =
+        || LeaseSettlement::new(namespace.clone(), delivery.id(), delivery.lease().token());
+    assert!(matches!(
+        stale.complete(ConsumerAccess::Trusted, settlement()).await,
+        Err(StoreError::AccessChanged)
+    ));
+
+    let expiry = SystemTime::now() - Duration::from_secs(1);
+    let expired = handle.with_access_guard(Some(AccessGuard::new(
+        revisions.clone(),
+        updated.clone(),
+        None,
+        Some(expiry),
+    )));
+    assert!(matches!(
+        expired
+            .complete_batch(
+                ConsumerAccess::Trusted,
+                namespace.clone(),
+                vec![settlement()]
+            )
+            .await,
+        Err(StoreError::CredentialInvalid)
+    ));
+
+    let key = handle
+        .issue_api_key(
+            namespace.clone(),
+            "worker".parse().unwrap(),
+            Duration::from_secs(60),
+            Audit {
+                actor: "test".into(),
+                action: "key.issue",
+                target: "veyra/worker".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let revoked = handle.with_access_guard(Some(AccessGuard::new(
+        revisions,
+        updated,
+        Some(key.info.id),
+        key.info.expires_at,
+    )));
+    handle
+        .revoke_api_key_audited(
+            namespace.clone(),
+            key.info.id,
+            Audit {
+                actor: "test".into(),
+                action: "key.revoke",
+                target: "veyra/worker".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        revoked.publish(namespace.clone(), new_message()).await,
+        Err(StoreError::CredentialInvalid)
+    ));
+    handle
+        .complete(ConsumerAccess::Trusted, settlement())
+        .await
+        .unwrap();
+    assert!(handle.receive(namespace, queue).await.unwrap().is_none());
+    drop((stale, expired, revoked));
     join(handle, worker).await;
 }
 

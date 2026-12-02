@@ -7,7 +7,7 @@ use crate::broker::{
         oauth2::{AccessTokenVerifier, OAuth2Error, VerifiedAccessToken},
     },
     store::{
-        ReceiveGuard,
+        AccessGuard,
         administration::{Audit, Resource, ResourceKind},
     },
 };
@@ -19,7 +19,6 @@ struct DataAccess {
     access: Access,
     verifier: Option<Arc<AccessTokenVerifier>>,
     keys_enabled: bool,
-    legacy_keys_until: Option<SystemTime>,
 }
 
 #[derive(Clone)]
@@ -33,6 +32,7 @@ struct ManagementAccess {
 struct ManagementCaller {
     snapshot: Arc<Snapshot>,
     token: VerifiedAccessToken,
+    guard: AccessGuard,
 }
 
 impl ManagementCaller {
@@ -93,10 +93,6 @@ pub(in crate::broker) fn data(
                     access: access.clone(),
                     verifier: config.oauth2.as_ref().map(verifier).transpose()?,
                     keys_enabled: config.api_keys.enabled,
-                    legacy_keys_until: config
-                        .api_keys
-                        .legacy_keys_until_unix_secs
-                        .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds))),
                 },
             ),
             protect_data,
@@ -252,7 +248,6 @@ async fn data_request(
             .ok_or(ApiError::Unauthorized)?;
         let expiry = identity
             .expires_at
-            .or(data.legacy_keys_until)
             .filter(|expires| *expires > SystemTime::now())
             .ok_or(ApiError::Unauthorized)?;
         let key_id = identity.key_id;
@@ -303,7 +298,7 @@ async fn data_request(
     request.extensions_mut().insert(RequestAccess {
         authorization: snapshot.authorization.clone(),
         limits: snapshot.limits.clone(),
-        receive_guard: Some(ReceiveGuard::new(
+        access_guard: Some(AccessGuard::new(
             data.access.subscribe(),
             snapshot,
             key_id,
@@ -353,14 +348,23 @@ async fn management_request(
     tracing::Span::current().record("auth_method", "oauth2_management");
     request.headers_mut().remove(AUTHORIZATION);
     request.extensions_mut().insert(state.body_timeout);
-    request
-        .extensions_mut()
-        .insert(ManagementCaller { snapshot, token });
+    let expiry = token_expiry(token.expires_at_unix_secs)?;
+    let guard = AccessGuard::new(
+        management.access.subscribe(),
+        snapshot.clone(),
+        None,
+        Some(expiry),
+    );
+    request.extensions_mut().insert(ManagementCaller {
+        snapshot,
+        token,
+        guard,
+    });
     Ok(next.run(request).await)
 }
 
 async fn management_list_queues(
-    State(state): State<BrokerApiState>,
+    State(mut state): State<BrokerApiState>,
     Extension(caller): Extension<ManagementCaller>,
     ApiPath(namespace): ApiPath<String>,
     query: ApiQuery<PageQuery>,
@@ -369,11 +373,12 @@ async fn management_list_queues(
         &parse_namespace(&namespace)?,
         ManagementPermission::QueueList,
     )?;
+    state.store = state.store.with_access_guard(Some(caller.guard));
     list_queues(State(state), ApiPath(namespace), query).await
 }
 
 async fn management_list_topics(
-    State(state): State<BrokerApiState>,
+    State(mut state): State<BrokerApiState>,
     Extension(caller): Extension<ManagementCaller>,
     ApiPath(namespace): ApiPath<String>,
     query: ApiQuery<PageQuery>,
@@ -382,11 +387,12 @@ async fn management_list_topics(
         &parse_namespace(&namespace)?,
         ManagementPermission::TopicList,
     )?;
+    state.store = state.store.with_access_guard(Some(caller.guard));
     list_topics(State(state), ApiPath(namespace), query).await
 }
 
 async fn management_list_subscriptions(
-    State(state): State<BrokerApiState>,
+    State(mut state): State<BrokerApiState>,
     Extension(caller): Extension<ManagementCaller>,
     ApiPath((namespace, topic)): ApiPath<(String, String)>,
 ) -> Result<Json<SubscriptionsResponse>, ApiError> {
@@ -394,6 +400,7 @@ async fn management_list_subscriptions(
         &parse_namespace(&namespace)?,
         ManagementPermission::SubscriptionList,
     )?;
+    state.store = state.store.with_access_guard(Some(caller.guard));
     list_subscriptions(State(state), ApiPath((namespace, topic))).await
 }
 
@@ -408,7 +415,7 @@ async fn management_create_queue(
     let name = input.name.parse()?;
     let target = format!("{}/queue:{}", namespace.as_str(), input.name);
     write_resource(
-        &state.store,
+        &state.store.with_access_guard(Some(caller.guard.clone())),
         Resource {
             kind: ResourceKind::Queue,
             namespace,
@@ -433,7 +440,7 @@ async fn management_create_topic(
     let name = input.name.parse()?;
     let target = format!("{}/topic:{}", namespace.as_str(), input.name);
     write_resource(
-        &state.store,
+        &state.store.with_access_guard(Some(caller.guard.clone())),
         Resource {
             kind: ResourceKind::Topic,
             namespace,
@@ -469,7 +476,7 @@ async fn management_create_subscription(
         name.as_str()
     );
     write_resource(
-        &state.store,
+        &state.store.with_access_guard(Some(caller.guard.clone())),
         Resource {
             kind: ResourceKind::Subscription,
             namespace,

@@ -2,8 +2,22 @@ import { useCallback, useEffect, useState } from 'react'
 
 export const base = '/admin/api/v1'
 export type Role = 'viewer' | 'operator' | 'admin'
+export type Auth = { csrf: string; brokerRole: Role | null; namespaceRoles: Record<string, Role> }
 export type Session = { signedIn: false; oidc: boolean; recovery: boolean } |
-  { signedIn: true; actor: string; role: Role; csrf: string; brokerRole: Role | null; managedPolicy: boolean; canIssueKeys: boolean }
+  (Auth & { signedIn: true; actor: string; role: Role; managedPolicy: boolean; canIssueKeys: boolean })
+
+const roleRank: Record<Role, number> = { viewer: 0, operator: 1, admin: 2 }
+
+export function canAccess(auth: Auth, minimum: Role, namespace?: string): boolean {
+  const local = namespace && Object.hasOwn(auth.namespaceRoles, namespace) ? auth.namespaceRoles[namespace] : undefined
+  return (auth.brokerRole != null && roleRank[auth.brokerRole] >= roleRank[minimum]) ||
+    (local != null && roleRank[local] >= roleRank[minimum])
+}
+
+export function namespacesWithRole(auth: Auth, minimum: Role): string[] {
+  return Object.keys(auth.namespaceRoles).filter(namespace => canAccess(auth, minimum, namespace)).sort()
+}
+
 export type Kind = 'namespace' | 'queue' | 'topic' | 'subscription'
 export type Resource = { kind: Kind; namespace: string; name: string; topic?: string; filters: string[] }
 export type Scope = { namespace?: string; kind?: string; name?: string; subscription?: string }

@@ -20,7 +20,7 @@ const sections = [
     { id: 'diagnostics', name: 'Diagnostics', icon: Activity, brokerRole: 'viewer' },
     { id: 'retention', name: 'Retention', icon: Trash2, role: 'operator' },
     { id: 'configuration', name: 'Configuration', icon: Settings2, brokerRole: 'admin' },
-    { id: 'access', name: 'Access', icon: ShieldCheck, brokerRole: 'admin' },
+    { id: 'access', name: 'Access', icon: ShieldCheck, role: 'admin' },
     { id: 'audit', name: 'Audit log', icon: ScrollText, brokerRole: 'admin' },
   ] },
 ] as const
@@ -105,7 +105,7 @@ function Console({ session, refresh, sessionError }: {
   const page = active.id
   const live = useLive({}, page === 'overview')
   useEffect(() => { if (live.status === 'stale') refresh() }, [live.status, refresh])
-  const auth = { role: session.role, csrf: session.csrf }
+  const auth = session
   async function signOut() {
     setSigningOut(true)
     try { await request('/session/logout', 'POST', undefined, session.csrf); refresh() }
@@ -144,7 +144,7 @@ function Console({ session, refresh, sessionError }: {
       <main ref={main} id="main-content" className="content" tabIndex={-1}>
         <Notice message={error || (sessionError && 'Could not verify the session. The console will retry.')} />
         {session.managedPolicy && session.role === 'admin' &&
-          <a className="button ghost" href={base + '/session/login'}>Sign in again for security changes</a>}
+          <a className="button ghost" href={base + '/session/reauthenticate'}>Sign in again for security changes</a>}
         {page === 'overview' && <Dashboard live={live} />}
         {page === 'namespaces' && <Resources key={page} kind="namespace" auth={auth} params={params} />}
         {page === 'queues' && <Resources key={page} kind="queue" auth={auth} params={params} />}

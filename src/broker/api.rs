@@ -151,7 +151,7 @@ pub(super) fn with_managed_access(
 struct RequestAccess {
     authorization: Arc<AuthorizationPolicy>,
     limits: Arc<RateLimits>,
-    receive_guard: Option<super::store::ReceiveGuard>,
+    access_guard: Option<super::store::AccessGuard>,
 }
 
 fn router_with_state(
@@ -336,12 +336,12 @@ async fn process_request(
         Some(active) => RequestAccess {
             authorization: active.authorization.clone(),
             limits: active.limits.clone(),
-            receive_guard: None,
+            access_guard: None,
         },
         None => RequestAccess {
             authorization: policy.authorization.clone(),
             limits: policy.limits.clone(),
-            receive_guard: None,
+            access_guard: None,
         },
     };
     access.limits.global()?;
@@ -589,7 +589,11 @@ async fn publish(
     request_access
         .authorization
         .authorize_publish(&principal, &namespace, message.target())?;
-    let outcome = state.store.publish(namespace, message).await?;
+    let outcome = state
+        .store
+        .with_access_guard(request_access.access_guard)
+        .publish(namespace, message)
+        .await?;
     let (status, response) = PublishResponse::from_outcome(outcome)?;
     Ok((status, Json(response)))
 }
@@ -620,7 +624,7 @@ async fn receive(
         ),
     };
     let _permit = state.consumer_permit()?;
-    let deliveries = match request_access.receive_guard {
+    let deliveries = match request_access.access_guard {
         Some(guard) => {
             state
                 .store
@@ -661,7 +665,11 @@ async fn complete(
 ) -> Result<StatusCode, ApiError> {
     let (access, settlement) =
         authorize_settlement(&request_access.authorization, &principal, path, request)?;
-    state.store.complete(access, settlement).await?;
+    state
+        .store
+        .with_access_guard(request_access.access_guard)
+        .complete(access, settlement)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -679,6 +687,7 @@ async fn complete_batch(
     let settlements = request.into_settlements(&namespace)?;
     let results = state
         .store
+        .with_access_guard(request_access.access_guard)
         .complete_batch(access, namespace, settlements)
         .await?;
     Ok(Json(CompleteBatchResponse {
@@ -696,7 +705,12 @@ async fn renew(
     let (access, settlement) =
         authorize_settlement(&request_access.authorization, &principal, path, request)?;
     Ok(Json(
-        state.store.renew(access, settlement).await?.try_into()?,
+        state
+            .store
+            .with_access_guard(request_access.access_guard)
+            .renew(access, settlement)
+            .await?
+            .try_into()?,
     ))
 }
 
@@ -709,7 +723,11 @@ async fn abandon(
 ) -> Result<StatusCode, ApiError> {
     let (access, settlement) =
         authorize_settlement(&request_access.authorization, &principal, path, request)?;
-    state.store.abandon(access, settlement).await?;
+    state
+        .store
+        .with_access_guard(request_access.access_guard)
+        .abandon(access, settlement)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

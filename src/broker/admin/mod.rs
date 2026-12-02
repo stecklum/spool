@@ -36,7 +36,7 @@ use super::{
     health::Health,
     security::ApiKeyId,
     store::{
-        StoreError,
+        AccessGuard, StoreError,
         actor::MessageStoreHandle,
         administration::{Audit, RedriveOutcome, Redriven, Resource, ResourceKind},
         retention::PruneOptions,
@@ -140,6 +140,7 @@ impl From<StoreError> for AdminError {
             StoreError::NamespaceAlreadyExists | StoreError::ResourceAlreadyExists => {
                 Self::Conflict("The resource already exists.")
             }
+            StoreError::AccessChanged | StoreError::CredentialInvalid => Self::Unauthorized,
             StoreError::AdminConflict => {
                 Self::Conflict("The resource is in use, or its state changed.")
             }
@@ -159,6 +160,7 @@ type Roles = RwLock<HashMap<(String, String), Role>>;
 struct Grants {
     broker: Option<Role>,
     namespaces: Vec<(String, Role)>,
+    access_guard: Option<AccessGuard>,
 }
 
 impl Grants {
@@ -166,6 +168,7 @@ impl Grants {
         Self {
             broker: Some(role),
             namespaces: Vec::new(),
+            access_guard: None,
         }
     }
 
@@ -426,7 +429,11 @@ impl Console {
                     broker = Some(role);
                 }
             }
-            return Ok(Grants { broker, namespaces });
+            return Ok(Grants {
+                broker,
+                namespaces,
+                access_guard: None,
+            });
         }
         self.shared
             .roles
@@ -444,7 +451,7 @@ impl Console {
         minimum: Role,
         write: bool,
         touch: bool,
-    ) -> Result<(Identity, String, Role), AdminError> {
+    ) -> Result<(Identity, Option<AccessGuard>), AdminError> {
         self.authorize_namespace(headers, minimum, None, write, touch)
     }
 
@@ -455,10 +462,10 @@ impl Console {
         namespace: Option<&str>,
         write: bool,
         touch: bool,
-    ) -> Result<(Identity, String, Role), AdminError> {
-        let (identity, csrf, grants) = self.identify(headers, write, touch)?;
-        let role = grants.require(minimum, namespace)?;
-        Ok((identity, csrf, role))
+    ) -> Result<(Identity, Option<AccessGuard>), AdminError> {
+        let (identity, _, grants) = self.identify(headers, write, touch)?;
+        grants.require(minimum, namespace)?;
+        Ok((identity, grants.access_guard))
     }
 
     fn identify(
@@ -477,7 +484,7 @@ impl Console {
             touch,
             policy.as_ref().map(|policy| policy.revision),
         )?;
-        let grants = self.grants(&identity, policy.as_deref())?;
+        let mut grants = self.grants(&identity, policy.as_deref())?;
         if write {
             self.validate_origin(headers)?;
             let supplied = headers
@@ -486,6 +493,10 @@ impl Console {
                 .unwrap_or("");
             if !bool::from(supplied.as_bytes().ct_eq(csrf.as_bytes())) {
                 return Err(AdminError::InvalidCsrf);
+            }
+            if let Some((access, snapshot)) = self.shared.target.as_ref().zip(policy) {
+                grants.access_guard =
+                    Some(AccessGuard::new(access.subscribe(), snapshot, None, None));
             }
         }
         Ok((identity, csrf, grants))
@@ -548,6 +559,7 @@ impl Console {
             api.route("/session/bootstrap", post(bootstrap))
         } else {
             api.route("/session/login", get(login))
+                .route("/session/reauthenticate", get(reauthenticate))
                 .route("/session/callback", get(callback))
         };
         let requests = self.shared.requests.clone();
@@ -675,7 +687,9 @@ async fn me(State(state): State<Console>, headers: HeaderMap) -> Response {
                 .as_ref()
                 .is_none_or(|access| access.api_key_config().enabled);
             json!({"signedIn":true,"actor":identity.label(),"role":grants.highest(),"csrf":csrf,
-                "brokerRole": grants.broker, "managedPolicy": state.shared.target.is_some(),
+                "brokerRole": grants.broker,
+                "namespaceRoles": grants.namespaces.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
+                "managedPolicy": state.shared.target.is_some(),
                 "canIssueKeys": can_issue_keys})
         }
         _ => {
@@ -691,7 +705,28 @@ async fn login(State(state): State<Console>) -> Result<Response, AdminError> {
         .oidc
         .as_ref()
         .ok_or(AdminError::Missing)?;
-    let (url, cookie) = state.shared.sessions.start_oidc(oidc).await?;
+    let (url, cookie) = state.shared.sessions.start_oidc(oidc, None).await?;
+    with_cookie(Redirect::temporary(url.as_str()), &cookie)
+}
+async fn reauthenticate(
+    State(state): State<Console>,
+    headers: HeaderMap,
+) -> Result<Response, AdminError> {
+    let (identity, _, grants) = state.identify(&headers, false, false)?;
+    if grants.highest() != Some(Role::Admin) {
+        return Err(AdminError::Forbidden);
+    }
+    let oidc = state
+        .shared
+        .settings
+        .oidc
+        .as_ref()
+        .ok_or(AdminError::Missing)?;
+    let (url, cookie) = state
+        .shared
+        .sessions
+        .start_oidc(oidc, Some(identity))
+        .await?;
     with_cookie(Redirect::temporary(url.as_str()), &cookie)
 }
 async fn callback(
@@ -931,7 +966,8 @@ async fn write_resource(
     let (resource, filters, label) = parse_resource(input)?;
     let namespace =
         (resource.kind != ResourceKind::Namespace).then_some(resource.namespace.as_str());
-    let (actor, _, _) = state.authorize_namespace(&headers, Role::Admin, namespace, true, true)?;
+    let (actor, access_guard) =
+        state.authorize_namespace(&headers, Role::Admin, namespace, true, true)?;
     let audit = make_audit(
         &actor,
         if replace {
@@ -944,6 +980,7 @@ async fn write_resource(
     state
         .shared
         .store
+        .with_access_guard(access_guard)
         .administer(move |store| {
             store
                 .resource(resource, filters, replace, false, &audit)
@@ -960,7 +997,8 @@ async fn remove_resource(
     let (resource, _, label) = parse_resource(input)?;
     let namespace =
         (resource.kind != ResourceKind::Namespace).then_some(resource.namespace.as_str());
-    let (actor, _, _) = state.authorize_namespace(&headers, Role::Admin, namespace, true, true)?;
+    let (actor, access_guard) =
+        state.authorize_namespace(&headers, Role::Admin, namespace, true, true)?;
     state
         .shared
         .config
@@ -968,6 +1006,7 @@ async fn remove_resource(
             resource,
             make_audit(&actor, "resource.delete", label),
             state.shared.target.clone(),
+            access_guard,
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -1048,6 +1087,7 @@ async fn redrive(
     let mut outcomes = state
         .shared
         .store
+        .with_access_guard(grants.access_guard)
         .administer(move |store| store.redrive(&[id], false, &actor, allowed.as_deref()))
         .await?;
     match outcomes.pop().ok_or(AdminError::Unavailable)? {
@@ -1106,6 +1146,7 @@ async fn redrive_dead_letters(
     let outcomes = state
         .shared
         .store
+        .with_access_guard(grants.access_guard)
         .administer(move |store| {
             store.redrive(&sources, input.remove_source, &actor, allowed.as_deref())
         })
@@ -1164,7 +1205,7 @@ async fn issue_key(
     headers: HeaderMap,
     Json(input): Json<KeyIssue>,
 ) -> Result<Json<Value>, AdminError> {
-    let (actor, _, _) =
+    let (actor, access_guard) =
         state.authorize_namespace(&headers, Role::Admin, Some(&input.namespace), true, true)?;
     state.require_recent(&actor)?;
     let namespace = input
@@ -1190,6 +1231,7 @@ async fn issue_key(
         state
             .shared
             .store
+            .with_access_guard(access_guard)
             .administer(move |store| {
                 if !target
                     .snapshot()
@@ -1211,6 +1253,7 @@ async fn issue_key(
         state
             .shared
             .store
+            .with_access_guard(access_guard)
             .administer(move |store| {
                 store
                     .create_api_key_audited(&namespace, application, Some(&audit))
@@ -1228,8 +1271,9 @@ async fn revoke_key(
     Path(id): Path<String>,
     Query(query): Query<KeyList>,
 ) -> Result<StatusCode, AdminError> {
-    let (actor, _, _) =
+    let (actor, access_guard) =
         state.authorize_namespace(&headers, Role::Admin, Some(&query.namespace), true, true)?;
+    state.require_recent(&actor)?;
     let namespace = query
         .namespace
         .parse()
@@ -1239,6 +1283,7 @@ async fn revoke_key(
     state
         .shared
         .store
+        .with_access_guard(access_guard)
         .revoke_api_key_audited(namespace, key, audit)
         .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -1263,7 +1308,7 @@ async fn prune(
     } else {
         Role::Admin
     };
-    let (actor, _, _) =
+    let (actor, access_guard) =
         state.authorize_namespace(&headers, role, Some(&input.namespace), true, true)?;
     let namespace = input
         .namespace
@@ -1290,6 +1335,7 @@ async fn prune(
     let result = state
         .shared
         .store
+        .with_access_guard(access_guard)
         .administer(move |store| {
             store
                 .prune_audited(&namespace, options, Some(&audit))
@@ -1332,14 +1378,14 @@ async fn config_apply(
     headers: HeaderMap,
     Json(input): Json<RevisionInput>,
 ) -> Result<Json<configuration::Revision>, AdminError> {
-    let (actor, _, _) = state.authorize(&headers, Role::Admin, true, true)?;
+    let (actor, access_guard) = state.authorize(&headers, Role::Admin, true, true)?;
     state.require_recent(&actor)?;
     let audit = make_audit(&actor, "configuration.apply", input.revision.to_string());
     Ok(Json(
         state
             .shared
             .config
-            .apply(input.revision, input.document, audit)
+            .apply(input.revision, input.document, audit, access_guard)
             .await?,
     ))
 }
@@ -1365,7 +1411,7 @@ async fn config_restore(
     Path(id): Path<i64>,
     Json(input): Json<RestoreInput>,
 ) -> Result<Json<configuration::Revision>, AdminError> {
-    let (actor, _, _) = state.authorize(&headers, Role::Admin, true, true)?;
+    let (actor, access_guard) = state.authorize(&headers, Role::Admin, true, true)?;
     state.require_recent(&actor)?;
     let document = state
         .shared
@@ -1386,7 +1432,7 @@ async fn config_restore(
         state
             .shared
             .config
-            .apply(input.revision, document, audit)
+            .apply(input.revision, document, audit, access_guard)
             .await?,
     ))
 }
@@ -1440,7 +1486,7 @@ async fn update_role(
     input: RoleInput,
 ) -> Result<StatusCode, AdminError> {
     let _updates = state.shared.role_updates.lock().await;
-    let (actor, _, _) = state.authorize(&headers, Role::Admin, true, true)?;
+    let (actor, access_guard) = state.authorize(&headers, Role::Admin, true, true)?;
     if state.shared.target.is_some() {
         return Err(AdminError::Forbidden);
     }
@@ -1485,6 +1531,7 @@ async fn update_role(
     state
         .shared
         .store
+        .with_access_guard(access_guard)
         .administer(move |store| {
             store
                 .set_role(&target.0, &target.1, role.map(Role::wire), &audit)

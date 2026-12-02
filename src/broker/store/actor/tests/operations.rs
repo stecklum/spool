@@ -44,6 +44,7 @@ async fn broker_readiness_tracks_storage_and_shutdown() {
     let store = MessageStoreHandle {
         sender,
         availability: Arc::new(Notify::new()),
+        access_guard: None,
     };
     let health = Health::default();
     let shutdown = CancellationToken::new();

@@ -79,6 +79,7 @@ pub(super) struct Session {
 struct Flow {
     created: Instant,
     started_at: u64,
+    step_up: Option<Identity>,
     state: String,
     nonce: String,
     verifier: String,
@@ -266,11 +267,16 @@ impl Sessions {
         )
     }
 
-    pub(super) async fn start_oidc(&self, oidc: &Oidc) -> Result<(Url, String), AdminError> {
+    pub(super) async fn start_oidc(
+        &self,
+        oidc: &Oidc,
+        step_up: Option<Identity>,
+    ) -> Result<(Url, String), AdminError> {
         let metadata = oidc.metadata().await?;
         let flow = Flow {
             created: Instant::now(),
             started_at: unix_now(),
+            step_up,
             state: random()?,
             nonce: random()?,
             verifier: random()?,
@@ -287,7 +293,8 @@ impl Sessions {
             ("code_challenge", &challenge),
             ("code_challenge_method", "S256"),
         ]);
-        if let Some(assurance) = &oidc.assurance {
+        if flow.step_up.is_some() {
+            let assurance = oidc.assurance.as_ref().ok_or(AdminError::Missing)?;
             url.query_pairs_mut()
                 .append_pair("max_age", "0")
                 .append_pair("acr_values", &assurance.acr);
@@ -743,21 +750,29 @@ impl Oidc {
         {
             return Err(AdminError::Unauthorized);
         }
-        if let Some(assurance) = &self.assurance
-            && (audience.len() != 1
-                || claims.acr.as_deref() != Some(&assurance.acr)
-                || claims.auth_time.is_none_or(|time| {
-                    time > claims.iat
-                        || time.saturating_add(60) < flow.started_at
-                        || now.saturating_sub(time) > assurance.max_age.as_secs()
-                }))
-        {
+        if self.assurance.is_some() && audience.len() != 1 {
             return Err(AdminError::Unauthorized);
         }
+        let authenticated_at = if let Some(expected) = &flow.step_up {
+            let assurance = self.assurance.as_ref().ok_or(AdminError::Unauthorized)?;
+            let time = claims.auth_time.ok_or(AdminError::Unauthorized)?;
+            if expected.issuer != self.issuer()
+                || expected.subject != claims.sub
+                || claims.acr.as_deref() != Some(&assurance.acr)
+                || time > claims.iat
+                || time.saturating_add(60) < flow.started_at
+                || now.saturating_sub(time) > assurance.max_age.as_secs()
+            {
+                return Err(AdminError::Unauthorized);
+            }
+            Some(time)
+        } else {
+            None
+        };
         Ok(Identity {
             issuer: self.issuer().into(),
             subject: claims.sub,
-            authenticated_at: claims.auth_time,
+            authenticated_at,
         })
     }
 }
@@ -834,7 +849,7 @@ mod tests {
                     } else {
                         now
                     };
-                    let acr = if body["code"] == "weak-acr" {
+                    let acr = if ["weak-acr", "ordinary-login"].contains(&body["code"].as_str()) {
                         "weak"
                     } else {
                         "strong"
@@ -884,15 +899,33 @@ mod tests {
             "expired-authentication",
             "access-token",
             "valid",
+            "ordinary-login",
+            "different-account",
         ] {
-            let (location, cookie) = sessions.start_oidc(&oidc).await.unwrap();
+            let privileged = code != "ordinary-login";
+            let step_up = privileged.then(|| Identity {
+                issuer: oidc.issuer().to_owned(),
+                subject: if code == "different-account" {
+                    "auth0|other"
+                } else {
+                    "auth0|operator"
+                }
+                .into(),
+                authenticated_at: None,
+            });
+            let (location, cookie) = sessions.start_oidc(&oidc, step_up).await.unwrap();
             let query = location
                 .query_pairs()
                 .into_owned()
                 .collect::<HashMap<_, _>>();
             assert_eq!(query["scope"], "openid");
-            assert_eq!(query["max_age"], "0");
-            assert_eq!(query["acr_values"], "strong");
+            if privileged {
+                assert_eq!(query["max_age"], "0");
+                assert_eq!(query["acr_values"], "strong");
+            } else {
+                assert!(!query.contains_key("max_age"));
+                assert!(!query.contains_key("acr_values"));
+            }
             assert_eq!(query["code_challenge_method"], "S256");
             assert!(cookie.contains("HttpOnly") && cookie.contains("Secure"));
             let state = if code == "wrong-state" {
@@ -911,11 +944,11 @@ mod tests {
                 state: Some(state.clone()),
             };
             let result = sessions.finish_oidc(&oidc, &headers, callback()).await;
-            if code == "valid" {
+            if matches!(code, "valid" | "ordinary-login") {
                 let identity = result.unwrap();
                 assert_eq!(identity.issuer, "https://issuer.example/");
                 assert_eq!(identity.subject, "auth0|operator");
-                assert!(oidc.has_recent_authentication(&identity));
+                assert_eq!(oidc.has_recent_authentication(&identity), privileged);
             } else {
                 assert!(matches!(result, Err(AdminError::Unauthorized)));
             }

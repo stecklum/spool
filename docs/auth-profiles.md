@@ -4,11 +4,11 @@ Set `SPOOL_AUTH_CONFIG=/etc/spool/auth.toml` to use separate application and adm
 
 | Access | Standalone | Federated |
 | --- | --- | --- |
-| Data listener | Expiring application API keys | RFC 9068 JWT access tokens for the data audience. API keys can be enabled explicitly during migration. |
+| Data listener | Expiring application API keys | RFC 9068 JWT access tokens for the data audience. Expiring API keys can be enabled explicitly. |
 | Management listener | Disabled | An OIDC console and a scoped REST provisioning API. The REST API uses a separate JWT audience. |
 | Control socket | Local provisioning, policy and key management | Same operations, including recovery when the identity provider is unavailable |
 
-The broker selects the permitted credentials and routes independently on each listener. Both profiles use namespace- and target-scoped workload permissions. A credential rotation that preserves the application identity also preserves lease ownership. Existing deployments select the [legacy authentication settings](security.md) by leaving `SPOOL_AUTH_CONFIG` unset.
+The broker selects the permitted credentials and routes independently on each listener. Both profiles use namespace- and target-scoped workload permissions. A credential rotation that preserves the application identity also preserves lease ownership. Without `SPOOL_AUTH_CONFIG`, the broker uses the [bootstrap authentication settings](security.md).
 
 ## Standalone setup
 
@@ -62,7 +62,7 @@ application = "report-worker"
 consume = ["queue:jobs"]
 ```
 
-On an empty volume, the socket accepts local provisioning before the broker reports ready. Build the matching host CLI with `cargo build --locked --bin spoolctl` and put `target/debug/spoolctl` on the operator's PATH. Run these commands as the configured operator. On an existing volume, reuse its already provisioned resources.
+On an empty volume, the socket accepts local provisioning before the broker reports ready. Build the matching host CLI with `cargo build --locked --bin spoolctl` and put `target/debug/spoolctl` on the operator's PATH. Run these commands as the configured operator.
 
 ```sh
 spoolctl --socket /run/spool-control/admin.sock namespace create demo
@@ -103,7 +103,7 @@ The list command returns key metadata and a `next_after` cursor. Supply `--after
 
 Use a separate HTTPS origin for management, restricted to operator and automation networks. The identity provider needs a distinct client for the console, each workload, and each management automation. Register an OIDC confidential web client with RS256 ID tokens, `client_secret_post`, Code Flow and PKCE. The example callback is `https://spool-ops.example.net/admin/api/v1/session/callback`. Configure phishing-resistant MFA for privileged operators and verify the provider's `acr` value. Keep the console client secret in a read-only file.
 
-Replace `auth.toml` with the following. Preserve the existing broker data listener settings. The example proxy sends `spool.example.net` to port 3000 and `spool-ops.example.net` to port 3001. Keep both upstream ports private and retain the original path, `Authorization` and `Origin` headers. Disable proxy buffering for live-console SSE and automatic proxy retry for writes. [Proxy and TLS requirements](configuration.md#network-and-tls)
+Replace `auth.toml` with the following. Configure the broker data listener for the chosen port. The example proxy sends `spool.example.net` to port 3000 and `spool-ops.example.net` to port 3001. Keep both upstream ports private and retain the original path, `Authorization` and `Origin` headers. Disable proxy buffering for live-console SSE and automatic proxy retry for writes. [Proxy and TLS requirements](configuration.md#network-and-tls)
 
 ```toml
 version = 1
@@ -186,7 +186,7 @@ Apply the policy on the control socket. Sign in at `https://spool-ops.example.ne
 
 A namespace-scoped console role sees the resources and delivery information in its assigned namespaces. Broker-wide telemetry and diagnostics require a broker-scoped role. Use the socket to change console grants. Publishing a new policy revision ends existing console sessions and live streams, so operators sign in again under the new grants.
 
-The data origin rejects a management token. The management origin rejects a data token. The queue provisioner receives 403 on a topic list request because its grant covers only queues. Routes outside the listener's surface return 404, including the legacy key issuance route on the management listener. Console requests use cookies on `/admin/` and require fresh MFA evidence for sensitive changes. If the broker cannot refresh the public keys needed to authenticate a token, the affected JWT request returns 503. Readiness tracks the applied policy and database health. The local socket remains available to apply a policy that removes a binding.
+The data origin rejects a management token. The management origin rejects a data token. The queue provisioner receives 403 on a topic list request because its grant covers only queues. Routes outside the listener's surface return 404, including the legacy key issuance route on the management listener. Console requests use cookies on `/admin/`. Sign in normally to view the console. Before issuing or revoking a key, or applying or restoring configuration, use **Sign in again for security changes** to provide fresh MFA evidence for the same account. If the broker cannot refresh the public keys needed to authenticate a token, the affected JWT request returns 503. Readiness tracks the applied policy and database health. The local socket remains available to apply a policy that removes a binding.
 
 ## Local policy changes and recovery
 
@@ -208,12 +208,8 @@ key_id = "compromised-token-kid"
 
 Prepare an issuer change by removing its policy bindings, console grants and blocked key entries through the current control socket. Change the deployment configuration, restart, and apply the entries for the replacement issuer. Verify access before reopening the affected routes.
 
-## Migration and restore
+## Backup and restore
 
-1. Back up the database, record current application identities and review the active grants. Preserve each `(namespace, application)` pair for workers with existing leases. Drain leases acquired through the legacy bootstrap credential before cutover. The `spool-internal-webhook-` prefix is reserved for internal lease ownership. Rename any application with that prefix after draining its existing leases.
-2. Start the new profile with the existing volume and an explicitly applied policy. Transfer workload bindings and console grants into the manifest. The active policy is stored in SQLite and is used on restart. The deployment TOML continues to own listener and identity-provider settings.
-3. For an API-key cutover, enable `data.api_keys` and set `legacy_keys_until_unix_secs` to the future Unix timestamp of the migration deadline. Rotate keys issued without expiry or move clients to OAuth2 before the deadline. Remove the deadline afterward. In a fully federated deployment, disable data API keys once all clients have moved.
-4. Verify HTTPS routing, the console and provisioning API when configured, credential rejection across audiences, and recovery through the socket during a JWKS outage. The selected authentication profile controls HTTP access. Remove the legacy bootstrap secret from the new deployment.
-5. Restore into an isolated location and reconcile the active policy, role changes and key revocations against the state before failure. Reopen traffic after authenticated operations succeed. [Backup and restore](operations.md#backup-and-restore)
+Restore into an isolated location and reconcile the active policy, role changes and key revocations against the state before failure. Reopen traffic after authenticated operations succeed. [Backup and restore](operations.md#backup-and-restore)
 
 Webhook and monitoring settings can still use their operational configuration. Configure `SPOOL_ADMIN_OUTBOUND_ORIGINS` for approved webhook origins with these profiles. [Webhook settings](webhooks.md) · [Monitoring settings](operations.md)

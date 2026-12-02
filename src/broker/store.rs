@@ -17,7 +17,7 @@ use crate::broker::security::ApiKeyGenerationError;
 
 mod access;
 pub(crate) mod actor;
-pub(in crate::broker) use actor::ReceiveGuard;
+pub(in crate::broker) use actor::AccessGuard;
 pub(in crate::broker) mod administration;
 mod api_keys;
 mod consume;
