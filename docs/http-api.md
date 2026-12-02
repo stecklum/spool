@@ -77,6 +77,6 @@ Broker-generated API errors have the shape `{"code":"lease_lost","message":"The 
 | 415 | `unsupported_media_type`. Supply a JSON request with the corresponding content type. |
 | 429 | `rate_limited`, `request_capacity_exhausted`, `authentication_capacity_exhausted`, `consumer_capacity_exhausted`. Honor `Retry-After` when present. |
 | 500 | `internal_error`. Check broker logs and consider whether a submitted write's result is unknown. |
-| 503 | `broker_unavailable`, `broker_shutting_down`, `identity_provider_unavailable`. |
+| 503 | `broker_unavailable`, `broker_shutting_down`, `identity_provider_unavailable`, `access_changed`. An `access_changed` response confirms the request was rejected because the access policy changed during that request. A new request is evaluated against the current policy. |
 
 If a connection drops after submitting a mutation, interpret the result conservatively. Replay a deduplicated publish with the original content and key. For receive and settlement, allow lease recovery and make processing idempotent. [SDK outcome model](dotnet-sdk.md#failures-and-retry)

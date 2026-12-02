@@ -289,7 +289,7 @@ async fn data_request(
         return Err(ApiError::ShuttingDown);
     }
     if data.access.snapshot().revision != snapshot.revision {
-        return Err(ApiError::Forbidden);
+        return Err(ApiError::AccessChanged);
     }
 
     request.headers_mut().remove(AUTHORIZATION);

@@ -98,9 +98,10 @@ internal sealed class LeaseCoordinator(ISpoolClient client, ConsumerOptions opti
                 linked.Token.ThrowIfCancellationRequested();
                 return result;
             }
-            catch (SpoolRateLimitedException error) when (attempt < RetryPolicy.MaxAttempts)
+            catch (SpoolApiException error) when (attempt < RetryPolicy.MaxAttempts
+                && (error is SpoolRateLimitedException || error.ErrorCode == "access_changed"))
             {
-                var delay = RetryPolicy.Delay(attempt, error.RetryAfter);
+                var delay = RetryPolicy.Delay(attempt, (error as SpoolRateLimitedException)?.RetryAfter);
                 if (delay >= Min(UsableTime(lease), total - time.GetElapsedTime(started)))
                     throw;
                 await Task.Delay(delay, time, linked.Token).ConfigureAwait(false);

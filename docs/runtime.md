@@ -2,7 +2,7 @@
 
 ## Process entry points
 
-[`main.rs`](../src/main.rs) starts a single-threaded Tokio runtime, initializes telemetry under the service name `spool`, and runs the broker. The SQLite worker runs on its own OS thread. Statistics sampling and provider shutdown use blocking tasks. [`lib.rs`](../src/lib.rs) delegates `run()` to the broker runtime. [`broker/mod.rs`](../src/broker/mod.rs) assembles the domain, storage, security, HTTP and operations modules.
+[`main.rs`](../src/main.rs) starts a single-threaded Tokio runtime. [`lib.rs`](../src/lib.rs) loads the authentication configuration, initializes telemetry under the service name `spool`, and runs the broker. The SQLite worker runs on its own OS thread. Statistics sampling and provider shutdown use blocking tasks. [`broker/mod.rs`](../src/broker/mod.rs) assembles the domain, storage, security, HTTP and operations modules.
 
 ## Startup sequence
 
@@ -25,7 +25,7 @@ An unusable database or optional configuration can prevent startup. A temporary 
 | `GET /livez` | The HTTP server can answer. | HTTP 200 with `ok`. |
 | `GET /readyz` | The last completed storage check succeeded less than three seconds ago and shutdown is inactive. | HTTP 200 when ready, HTTP 503 at startup, after failure or when the snapshot has expired. |
 
-Both probes are unauthenticated. The readiness handler reads the snapshot without issuing a new storage command. Readiness covers actor responsiveness and a SQLite read. Windows of storage write unavailability require operational signals or a separate end-to-end probe.
+Both probes are unauthenticated. The readiness handler reads the snapshot without issuing a new storage command. Readiness covers actor responsiveness and a SQLite read. In the standalone and federated profiles, both `/readyz` and `spool.broker.ready` also require a published access policy. Windows of storage write unavailability require operational signals or a separate end-to-end probe.
 
 ## Shutdown and failure propagation
 

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
@@ -9,6 +10,40 @@ namespace Spool.Client.Tests;
 
 public sealed class ConsumerTests
 {
+    [Fact]
+    public async Task Consumer_retries_after_policy_replacement()
+    {
+        var time = new TestClock();
+        using var stopping = new CancellationTokenSource();
+        int receives = 0, completions = 0, handled = 0;
+        var changed = new SpoolApiException(HttpStatusCode.ServiceUnavailable, "access_changed", SpoolFailureOutcome.Rejected);
+        var client = new ConsumerClient
+        {
+            Receive = (_, _, _) => ++receives == 1
+                ? Task.FromException<IReadOnlyList<LeasedMessage>>(changed)
+                : Task.FromResult<IReadOnlyList<LeasedMessage>>([Delivery(time)]),
+            Complete = (_, _) =>
+            {
+                if (++completions == 1)
+                    return Task.FromException(changed);
+                stopping.Cancel();
+                return Task.CompletedTask;
+            }
+        };
+        var consumer = new MessageConsumer(client, Queue, timeProvider: time);
+        var running = consumer.RunRawAsync((_, _) => Mark(ref handled), stopping.Token);
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            await time.WaitForTimerAsync(delay => delay >= TimeSpan.FromMilliseconds(250)
+                && delay <= TimeSpan.FromMilliseconds(300));
+            time.Advance(0.301);
+        }
+        await Await(running);
+        Assert.Equal(2, receives);
+        Assert.Equal(2, completions);
+        Assert.Equal(1, handled);
+    }
+
     [Fact]
     public async Task Consumer_respects_retry_after_and_operation_deadlines()
     {

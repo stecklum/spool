@@ -31,6 +31,7 @@ async fn broker_http_error_responses_match_shared_contract() {
     assert_eq!(expected.len(), expected_count, "duplicate error fixture");
 
     let errors = [
+        ApiError::from(StoreError::AccessChanged),
         ApiError::ApiKeyNotFound,
         ApiError::AuthenticationCapacityExhausted,
         ApiError::BrokerUnavailable,

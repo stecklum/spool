@@ -1,5 +1,14 @@
 [
   {
+    "status": 503,
+    "body": {
+      "code": "access_changed",
+      "message": "The broker access policy changed during the request. Retry with the current policy."
+    },
+    "sdkException": "SpoolApiException",
+    "mutationOutcome": "Rejected"
+  },
+  {
     "status": 400,
     "body": {
       "code": "invalid_lease_token",

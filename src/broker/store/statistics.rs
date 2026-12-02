@@ -9,7 +9,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::broker::{operations::monitoring::Target, retry::MAX_ATTEMPTS};
 
-use super::{StoreError, delivery_target_params, system_time_to_unix_ms};
+use super::{
+    StoreError, delivery_target_params, resources::require_delivery_target, system_time_to_unix_ms,
+};
 
 const _: () = assert!(MAX_ATTEMPTS == 5);
 const SELECT: &str = include_str!("scripts/select_target_statistics.sql");
@@ -99,6 +101,7 @@ pub(in crate::broker) fn sample(
         if stopped() {
             return Err(StoreError::StatisticsInterrupted);
         }
+        require_delivery_target(&tx, &scope.namespace, &scope.target)?;
         targets.push(target_statistics(&tx, scope, now).map_err(StoreError::Read)?);
     }
     tx.commit().map_err(StoreError::Read)?;

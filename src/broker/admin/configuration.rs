@@ -56,25 +56,22 @@ impl Document {
     fn from_deployment(
         target_access: bool,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        fn file(key: &str) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-            match std::env::var(key) {
-                Ok(path) => Ok(read_bounded(&mut std::fs::File::open(path)?, 128 * 1024)?),
-                Err(std::env::VarError::NotPresent) => Ok(String::new()),
-                Err(error) => Err(error.into()),
-            }
-        }
         Ok(Self {
             authorization_toml: if target_access {
                 String::new()
             } else {
-                file("SPOOL_AUTHORIZATION_CONFIG")?
+                read_setting("SPOOL_AUTHORIZATION_CONFIG")?.unwrap_or_default()
             },
             oauth2_toml: if target_access {
                 String::new()
             } else {
-                file("SPOOL_OAUTH2_CONFIG")?
+                read_setting("SPOOL_OAUTH2_CONFIG")?.unwrap_or_default()
             },
-            monitoring_toml: file("SPOOL_MONITORING_CONFIG")?,
+            monitoring_toml: if target_access {
+                String::new()
+            } else {
+                read_setting("SPOOL_MONITORING_CONFIG")?.unwrap_or_default()
+            },
             webhook: std::env::var("SPOOL_WEBHOOK_URL").ok().map(|url| Webhook {
                 namespace: std::env::var("SPOOL_WEBHOOK_NAMESPACE").unwrap_or_default(),
                 target: std::env::var("SPOOL_WEBHOOK_TARGET").unwrap_or_default(),
@@ -84,7 +81,12 @@ impl Document {
         })
     }
 
-    fn references(&self, resource: &Resource, target_access: bool) -> bool {
+    fn references(
+        &self,
+        resource: &Resource,
+        target_access: bool,
+        monitoring_file: Option<&str>,
+    ) -> bool {
         let ns = resource.namespace.as_str();
         let kind = resource.kind;
         let name = resource.name.as_str();
@@ -111,9 +113,10 @@ impl Document {
             }
         };
         let sections = [
-            (!target_access).then_some((&self.authorization_toml, "applications")),
-            (!target_access).then_some((&self.oauth2_toml, "bindings")),
-            Some((&self.monitoring_toml, "targets")),
+            (!target_access).then_some((self.authorization_toml.as_str(), "applications")),
+            (!target_access).then_some((self.oauth2_toml.as_str(), "bindings")),
+            Some((self.monitoring_toml.as_str(), "targets")),
+            monitoring_file.map(|file| (file, "targets")),
         ];
         for (text, section) in sections.into_iter().flatten() {
             let Ok(value) = toml::from_str::<toml::Value>(text) else {
@@ -150,6 +153,12 @@ impl Document {
                 .as_ref()
                 .is_some_and(|target| target.namespace == ns && matches(&target.target))
     }
+}
+
+fn read_setting(key: &str) -> std::io::Result<Option<String>> {
+    std::env::var_os(key)
+        .map(|path| read_bounded(&mut std::fs::File::open(path)?, 128 * 1024))
+        .transpose()
 }
 
 #[derive(Clone, Serialize)]
@@ -212,6 +221,7 @@ pub(in crate::broker) struct Configuration {
     store: MessageStoreHandle,
     outbound: Vec<String>,
     target_access: bool,
+    monitoring_file: Option<Arc<str>>,
 }
 
 impl Configuration {
@@ -220,7 +230,7 @@ impl Configuration {
         store: MessageStoreHandle,
         outbound: Vec<String>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Self::start_with_access(initial, store, outbound, false).await
+        Self::start_with_access(initial, store, outbound, false, None).await
     }
 
     pub(in crate::broker) async fn start_target(
@@ -228,7 +238,8 @@ impl Configuration {
         store: MessageStoreHandle,
         outbound: Vec<String>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Self::start_with_access(initial, store, outbound, true).await
+        let monitoring_file = read_setting("SPOOL_MONITORING_CONFIG")?.map(Arc::from);
+        Self::start_with_access(initial, store, outbound, true, monitoring_file).await
     }
 
     async fn start_with_access(
@@ -236,6 +247,7 @@ impl Configuration {
         store: MessageStoreHandle,
         outbound: Vec<String>,
         target_access: bool,
+        monitoring_file: Option<Arc<str>>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let (mut revision, document) = match initial {
             Some(config) => config,
@@ -243,7 +255,15 @@ impl Configuration {
             None => (0, Document::from_env()?),
         };
         let allowed = target_access.then_some(outbound.as_slice());
-        let active = prepare(&store, &document, None, allowed, target_access).await?;
+        let active = prepare(
+            &store,
+            &document,
+            None,
+            allowed,
+            target_access,
+            monitoring_file.as_deref(),
+        )
+        .await?;
         if revision == 0 {
             let encoded = serde_json::to_string(&document)?;
             let audit = Audit {
@@ -264,7 +284,12 @@ impl Configuration {
             store,
             outbound,
             target_access,
+            monitoring_file,
         })
+    }
+
+    pub(super) fn monitoring_file(&self) -> Option<&str> {
+        self.monitoring_file.as_deref()
     }
 
     pub(super) async fn validate(&self, document: &Document) -> Result<Arc<Active>, AdminError> {
@@ -283,6 +308,7 @@ impl Configuration {
             Some(&current),
             Some(&self.outbound),
             self.target_access,
+            self.monitoring_file(),
         )
         .await
         .map(Arc::new)
@@ -357,7 +383,10 @@ impl Configuration {
         access_guard: Option<crate::broker::store::AccessGuard>,
     ) -> Result<(), AdminError> {
         let current = self.revision.lock().await;
-        if current.document.references(&resource, self.target_access) {
+        if current
+            .document
+            .references(&resource, self.target_access, self.monitoring_file())
+        {
             return Err(AdminError::Conflict(
                 "Remove the configuration reference before deleting this resource.",
             ));
@@ -383,6 +412,7 @@ async fn prepare(
     previous: Option<&Active>,
     outbound: Option<&[String]>,
     target_access: bool,
+    monitoring_file: Option<&str>,
 ) -> Result<Active, AdminError> {
     let authorization = if target_access {
         AuthorizationPolicy::default()
@@ -395,11 +425,8 @@ async fn prepare(
     } else {
         Some(OAuth2Config::parse(document.oauth2_toml.as_bytes()).map_err(AdminError::Invalid)?)
     };
-    let monitoring = if document.monitoring_toml.trim().is_empty() {
-        None
-    } else {
-        Some(monitoring::parse(document.monitoring_toml.as_bytes()).map_err(AdminError::Invalid)?)
-    };
+    let saved_monitoring = parse_monitoring(&document.monitoring_toml)?;
+    let deployed_monitoring = monitoring_file.map(parse_monitoring).transpose()?;
     let webhook = document
         .webhook
         .as_ref()
@@ -422,7 +449,9 @@ async fn prepare(
             configuration_reference(error, "Application authorization or broker OAuth 2.0 references a missing namespace. Create it before applying this configuration.")
         })?;
     }
-    for target in monitoring.iter().flatten() {
+    // Targets from the deployment file may be provisioned after the broker starts.
+    // The sampler checks that they exist before reporting a fresh snapshot.
+    for target in saved_monitoring.iter().flatten() {
         store
             .require_delivery_target(target.namespace.clone(), target.target.clone())
             .await
@@ -539,12 +568,20 @@ async fn prepare(
         oauth2,
         limits,
         webhook,
-        monitoring,
+        monitoring: deployed_monitoring.unwrap_or(saved_monitoring),
         history,
         oauth2_source: document.oauth2_toml.clone(),
         authorization_source: document.authorization_toml.clone(),
         webhook_source: document.webhook.clone(),
     })
+}
+
+fn parse_monitoring(source: &str) -> Result<Option<Vec<monitoring::Target>>, AdminError> {
+    if source.trim().is_empty() {
+        return Ok(None);
+    }
+    let targets = monitoring::parse(source.as_bytes()).map_err(AdminError::Invalid)?;
+    Ok((!targets.is_empty()).then_some(targets))
 }
 
 fn configuration_reference(error: StoreError, message: &'static str) -> AdminError {
@@ -572,6 +609,9 @@ fn require_origin(url: &Url, allowed: &[String]) -> Result<(), AdminError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::{
+        message::PublishTarget, resource::EntityKey, store::actor::start_message_store,
+    };
 
     #[test]
     fn managed_configuration_ignores_inactive_authentication_references() {
@@ -590,8 +630,8 @@ publish = ["queue:jobs"]
             .into(),
             ..Document::default()
         };
-        assert!(document.references(&queue, false));
-        assert!(!document.references(&queue, true));
+        assert!(document.references(&queue, false, None));
+        assert!(!document.references(&queue, true, None));
 
         document.monitoring_toml = r#"
 [[targets]]
@@ -599,6 +639,79 @@ namespace = "demo"
 target = "queue:jobs"
 "#
         .into();
-        assert!(document.references(&queue, true));
+        assert!(document.references(&queue, true, None));
+    }
+
+    #[tokio::test]
+    async fn deployment_monitoring_takes_precedence_after_restart() {
+        use crate::broker::store::statistics::sample;
+        use tokio_util::sync::CancellationToken;
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("spool.db");
+        let (store, worker) = start_message_store(database.clone()).await.unwrap();
+        let original =
+            Configuration::start_with_access(None, store.clone(), Vec::new(), true, None)
+                .await
+                .unwrap();
+        assert!(original.active.borrow().monitoring.is_none());
+        let saved = stored(&database).unwrap().unwrap();
+        drop(original);
+        let file = r#"[[targets]]
+namespace = "demo"
+target = "queue:jobs"
+"#;
+        let configured = Configuration::start_with_access(
+            Some(saved),
+            store.clone(),
+            Vec::new(),
+            true,
+            Some(Arc::from(file)),
+        )
+        .await
+        .unwrap();
+        let targets = configured.active.borrow().monitoring.clone().unwrap();
+        assert_eq!(configured.monitoring_file(), Some(file));
+        assert!(matches!(
+            sample(&database, &targets, CancellationToken::new()),
+            Err(StoreError::NamespaceNotFound)
+        ));
+
+        let namespace = "demo"
+            .parse::<crate::broker::message::EntityName>()
+            .unwrap();
+        let queue = "jobs".parse().unwrap();
+        store.create_namespace(namespace.clone()).await.unwrap();
+        store
+            .create_entity(EntityKey::new(namespace, PublishTarget::Queue(queue)))
+            .await
+            .unwrap();
+        assert_eq!(
+            sample(&database, &targets, CancellationToken::new())
+                .unwrap()
+                .1
+                .len(),
+            1
+        );
+        assert_eq!(
+            configured
+                .validate(&Document::default())
+                .await
+                .unwrap()
+                .monitoring,
+            Some(targets)
+        );
+        assert!(
+            stored(&database)
+                .unwrap()
+                .unwrap()
+                .1
+                .monitoring_toml
+                .is_empty()
+        );
+
+        drop(configured);
+        drop(store);
+        worker.join().await.unwrap();
     }
 }

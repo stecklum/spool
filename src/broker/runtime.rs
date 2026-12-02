@@ -27,11 +27,11 @@ use super::{
 type ComponentError = Box<dyn Error + Send + Sync>;
 type ComponentResult = (&'static str, Result<(), ComponentError>);
 
-pub(crate) async fn run_broker() -> Result<(), ComponentError> {
-    match std::env::var("SPOOL_AUTH_CONFIG") {
-        Ok(path) => return run_target_deployment(PathBuf::from(path)).await,
-        Err(std::env::VarError::NotPresent) => {}
-        Err(error) => return Err(error.into()),
+pub(crate) async fn run_broker(
+    auth: Option<super::access::AccessConfig>,
+) -> Result<(), ComponentError> {
+    if let Some(auth) = auth {
+        return run_target_deployment(auth).await;
     }
     let admin = AdminSettings::from_env()?;
     let database =
@@ -56,16 +56,15 @@ pub(crate) async fn run_broker() -> Result<(), ComponentError> {
 }
 
 #[cfg(not(unix))]
-async fn run_target_deployment(_path: PathBuf) -> Result<(), ComponentError> {
+async fn run_target_deployment(_auth: super::access::AccessConfig) -> Result<(), ComponentError> {
     Err(io::Error::other("SPOOL_AUTH_CONFIG requires Unix control socket support").into())
 }
 
 #[cfg(unix)]
-async fn run_target_deployment(path: PathBuf) -> Result<(), ComponentError> {
-    use super::access::AccessConfig;
+async fn run_target_deployment(auth: super::access::AccessConfig) -> Result<(), ComponentError> {
     use crate::config::TargetNetwork;
 
-    let auth = Arc::new(AccessConfig::load(&path)?);
+    let auth = Arc::new(auth);
     let network = TargetNetwork::from_env()?;
     if let Some(management) = &auth.management {
         network.validate_listener(management.bind_addr)?;
@@ -110,7 +109,7 @@ async fn serve_target(
     use super::{access::Access, control};
 
     let access = Access::start(store.clone(), auth.clone()).await?;
-    let control = control::Listener::bind(&auth.control.socket, &auth.control.allowed_uids)?;
+    let control = control::Listener::bind(&auth.control.socket, &auth.control.allowed_uids).await?;
     let settings = auth
         .management
         .as_ref()
@@ -129,7 +128,7 @@ async fn serve_target(
     let configuration = Configuration::start_target(persisted, store.clone(), outbound).await?;
 
     let data_listener = TcpListener::bind(network.bind_addr).await?;
-    let health = Health::default();
+    let health = Health::with_policy(access.subscribe());
     let meter = super::metrics::meter();
     let _channel_gauge = store.observe_channel(&meter);
     let _ready_gauge = health.observe(&meter, shutdown.clone());

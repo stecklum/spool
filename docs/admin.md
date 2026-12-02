@@ -33,7 +33,7 @@ Assign a role to an exact OIDC issuer and subject at broker or namespace scope. 
 
 ## Apply and restore configuration
 
-SPOOL imports its webhook binding and monitoring settings on first startup and stores the active revision in the broker database. Manage webhook settings, monitoring and telemetry history in the console. Manage authentication and authorization policy with `spoolctl`.
+SPOOL imports its initial webhook binding on first startup and stores configuration revisions in the broker database. Manage webhook settings, monitoring and telemetry history in the console. If `SPOOL_MONITORING_CONFIG` is set, the console shows the active monitoring file as read-only. The file takes precedence at every start. Manage authentication and authorization policy with `spoolctl`.
 
 Validate changes before applying them to check syntax and resource references. Applying changes commits a new revision. Restoring one of the last 50 revisions creates another revision. Concurrent edits produce a revision conflict and can be reloaded. A changed webhook or monitoring sampler switches after the previous instance has shut down.
 

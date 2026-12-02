@@ -44,7 +44,7 @@ docker run -d --name spool-auth-demo --stop-timeout 60 \
   spool:local
 ```
 
-Keep the socket in a dedicated directory. Spool creates it with mode `0660`, and the setgid parent directory assigns the operator group. The broker checks the kernel-provided peer UID against `allowed_uids`. Mount the volume and the control directory only where needed. Keep the socket out of the proxy and application containers. With user namespace remapping, use the ownership and peer UID that the broker sees. If a socket path remains after an abrupt stop, confirm the previous broker has stopped before removing the stale socket. A normal shutdown removes its own socket.
+Keep the socket in a dedicated directory. Spool creates it with mode `0660`, and the setgid parent directory assigns the operator group. The broker checks the kernel-provided peer UID against `allowed_uids`. Mount the volume and the control directory only where needed. Keep the socket out of the proxy and application containers. With user namespace remapping, use the ownership and peer UID that the broker sees. Spool holds an exclusive lock beside the socket and reclaims a broker-owned socket left by an abrupt stop after confirming it has no listener. Keep the lock file in place. A normal shutdown removes the socket.
 
 Save the local permissions as `policy.toml`. `report-api` can publish jobs. `report-worker` can receive jobs and settle its leases.
 

@@ -4,7 +4,7 @@ Run one broker per persistent SQLite volume. Use `/livez` to detect a stalled HT
 
 ## Target statistics
 
-[`operations::monitoring`](../src/broker/operations/monitoring.rs) loads a TOML file of up to 32 distinct existing queue or subscription targets. Set `SPOOL_MONITORING_CONFIG` to the mounted file.
+[`operations::monitoring`](../src/broker/operations/monitoring.rs) loads a TOML file of up to 32 distinct queue or subscription targets. Set `SPOOL_MONITORING_CONFIG` to the mounted file. In the standalone and federated profiles, the broker reads this file on every start and gives it precedence over the saved console monitoring settings. Changes take effect after restart. You can provision the listed targets after startup. The sampler reports a fresh snapshot once all targets exist and a sample succeeds. Use `targets = []` to disable statistics while keeping the deployment file authoritative.
 
 ```toml
 [[targets]]

@@ -1355,6 +1355,7 @@ async fn config_get(
     let config = state.shared.config.revision.lock().await.clone();
     Ok(Json(
         json!({"configuration":config,"deployment":state.shared.deployment,
+        "monitoringFile":state.shared.config.monitoring_file(),
         "limits":{"leaseSeconds":30,"maxAttempts":5,"brokerRequestsPerSecond":100,
             "applicationRequestsPerSecond":20,"httpBatchSize":16,"payloadBytes":262144}}),
     ))

@@ -3,7 +3,7 @@ import { Check, Download, Plus, RotateCcw, Shield, Trash2 } from 'lucide-react'
 import { Button, Empty, Field, Modal, Next, Notice, Refresh, Status } from './components'
 import { ApiError, canAccess, namespacesWithRole, path, request, timestamp, useLoad, type Auth, type ApiKey, type Diagnostic, type Document, type Page, type Revision, type Role } from './api'
 
-type Configuration = { configuration: Revision; deployment: Record<string, string>; limits: Record<string, number> }
+type Configuration = { configuration: Revision; deployment: Record<string, string>; limits: Record<string, number>; monitoringFile?: string | null }
 type RevisionInfo = { revision: number; savedAtMs: number; actor: string }
 const configSources = [
   ['authorizationToml', 'Application authorization', 'Manage application identities and resource permissions.'],
@@ -84,11 +84,14 @@ export function ConfigurationView({ auth, managedPolicy }: { auth: Auth; managed
     {view.loading && <Empty text="Loading configuration…" />}
     <Notice message={view.error || error} /><Notice message={success} success />
     {document && <fieldset className="form-grid configuration-fields" disabled={!!busy} aria-label="Broker settings">
-      {sources.map(([key, title, description]) => <section className="panel settings-panel" key={key}>
-        <h2>{title}</h2><p>{description}</p>
-        <textarea aria-label={title} className="code-input" rows={8} spellCheck={false} value={document[key]}
-          onChange={event => edit({ [key]: event.target.value })} />
-      </section>)}
+      {sources.map(([key, title, description]) => {
+        const file = key === 'monitoringToml' ? view.data?.monitoringFile : undefined
+        return <section className="panel settings-panel" key={key}>
+          <h2>{title}</h2><p>{file != null ? 'Set by the deployment monitoring file. Restart the broker to apply file changes.' : description}</p>
+          <textarea aria-label={title} className="code-input" rows={8} spellCheck={false} value={file ?? document[key]}
+            readOnly={file != null} onChange={event => edit({ [key]: event.target.value })} />
+        </section>
+      })}
       <section className="panel settings-panel"><h2>Webhook delivery</h2><p>Configure outbound delivery for one queue or subscription.</p>
         <label className="check"><input type="checkbox" checked={!!webhook} onChange={event => edit({
           webhook: event.target.checked ? { namespace: '', target: '', url: '' } : null,

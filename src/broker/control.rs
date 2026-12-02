@@ -1,7 +1,7 @@
 use std::{
-    fs::{self, Permissions},
+    fs::{self, File, OpenOptions, Permissions},
     io,
-    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -34,6 +34,7 @@ const KEY_PAGE_SIZE: usize = 100;
 pub(super) struct Listener {
     listener: UnixListener,
     _socket: SocketPath,
+    _lock: File,
     allowed_uids: Vec<u32>,
 }
 
@@ -56,7 +57,7 @@ impl Drop for SocketPath {
 }
 
 impl Listener {
-    pub(super) fn bind(path: &Path, allowed_uids: &[u32]) -> io::Result<Self> {
+    pub(super) async fn bind(path: &Path, allowed_uids: &[u32]) -> io::Result<Self> {
         let parent = path.parent().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -72,7 +73,9 @@ impl Listener {
                 "control socket directory must be broker-owned without group write or other access",
             ));
         }
-        // bind fails if a path already exists. Never remove an existing path at startup.
+        // Keep the lock until the listener closes and its socket path is removed.
+        let lock = lock_socket_path(path, broker_uid)?;
+        recover_socket_path(path, broker_uid).await?;
         let listener = UnixListener::bind(path)?;
         let metadata = fs::symlink_metadata(path)?;
         let socket = SocketPath {
@@ -84,6 +87,7 @@ impl Listener {
         Ok(Self {
             listener,
             _socket: socket,
+            _lock: lock,
             allowed_uids: allowed_uids.to_vec(),
         })
     }
@@ -121,6 +125,59 @@ impl Listener {
             result.map_err(io::Error::other)?;
         }
         Ok(())
+    }
+}
+
+fn lock_socket_path(path: &Path, broker_uid: u32) -> io::Result<File> {
+    let mut name = path
+        .file_name()
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .to_os_string();
+    name.push(".lock");
+    let path = path.with_file_name(name);
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).mode(0o600);
+    let lock = match options.clone().create_new(true).open(&path) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let metadata = fs::symlink_metadata(&path)?;
+            if !metadata.is_file() || metadata.uid() != broker_uid || metadata.mode() & 0o077 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "invalid control socket lock file",
+                ));
+            }
+            options.open(path)?
+        }
+        Err(error) => return Err(error),
+    };
+    lock.try_lock().map_err(io::Error::from)?;
+    Ok(lock)
+}
+
+async fn recover_socket_path(path: &Path, broker_uid: u32) -> io::Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let occupied = || io::Error::new(io::ErrorKind::AddrInUse, "control socket path is in use");
+    if !metadata.file_type().is_socket() || metadata.uid() != broker_uid {
+        return Err(occupied());
+    }
+    match tokio::time::timeout(Duration::from_secs(1), UnixStream::connect(path)).await {
+        Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
+            let current = fs::symlink_metadata(path)?;
+            if !current.file_type().is_socket()
+                || current.uid() != broker_uid
+                || (current.dev(), current.ino()) != (metadata.dev(), metadata.ino())
+            {
+                return Err(occupied());
+            }
+            fs::remove_file(path)
+        }
+        Ok(Err(error)) => Err(error),
+        _ => Err(occupied()),
     }
 }
 
@@ -474,7 +531,7 @@ allowed_uids = [{uid}]
 
         let shutdown = CancellationToken::new();
         let wrong_uid = uid.wrapping_add(1);
-        let denied = Listener::bind(&socket, &[wrong_uid]).unwrap();
+        let denied = Listener::bind(&socket, &[wrong_uid]).await.unwrap();
         let denied_server = tokio::spawn(denied.serve(
             store.clone(),
             access.clone(),
@@ -493,7 +550,7 @@ allowed_uids = [{uid}]
         ));
 
         let shutdown = CancellationToken::new();
-        let allowed = Listener::bind(&socket, &[uid]).unwrap();
+        let allowed = Listener::bind(&socket, &[uid]).await.unwrap();
         let allowed_server = tokio::spawn(allowed.serve(
             store.clone(),
             access,
@@ -587,22 +644,41 @@ consume = ["queue:jobs"]
         let temp = private_tempdir();
         let path = temp.path().join("control.sock");
         fs::write(&path, "existing file").unwrap();
-        assert!(Listener::bind(&path, &[1000]).is_err());
+        assert!(Listener::bind(&path, &[1000]).await.is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "existing file");
 
         fs::remove_file(&path).unwrap();
         fs::set_permissions(temp.path(), Permissions::from_mode(0o770)).unwrap();
         assert_eq!(
-            Listener::bind(&path, &[1000]).err().unwrap().kind(),
+            Listener::bind(&path, &[1000]).await.err().unwrap().kind(),
             io::ErrorKind::PermissionDenied,
         );
         fs::set_permissions(temp.path(), Permissions::from_mode(0o2750)).unwrap();
-        let listener = Listener::bind(&path, &[1000]).unwrap();
+        let listener = Listener::bind(&path, &[1000]).await.unwrap();
         let metadata = fs::metadata(&path).unwrap();
         assert_eq!(metadata.mode() & 0o777, 0o660);
         assert_eq!(metadata.gid(), fs::metadata(temp.path()).unwrap().gid());
-        assert!(Listener::bind(&path, &[1000]).is_err());
+        assert!(Listener::bind(&path, &[1000]).await.is_err());
         drop(listener);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn control_socket_recovers_stale_path_without_replacing_a_live_listener() {
+        let directory = private_tempdir();
+        let path = directory.path().join("control.sock");
+        let existing = UnixListener::bind(&path).unwrap();
+        assert_eq!(
+            Listener::bind(&path, &[1000]).await.err().unwrap().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        assert!(UnixStream::connect(&path).await.is_ok());
+        drop(existing);
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_socket());
+
+        let recovered = Listener::bind(&path, &[1000]).await.unwrap();
+        assert!(UnixStream::connect(&path).await.is_ok());
+        drop(recovered);
         assert!(!path.exists());
     }
 }
