@@ -23,12 +23,14 @@ cargo test --release --locked crash_parent_ -- --ignored --test-threads=1
 cargo test --release --locked broker_backup_can_be_restored_consistently -- --ignored
 ```
 
-The backup test requires `sqlite3`. On Linux or macOS, set `SPOOL_INTEGRATION_BINARY` to the absolute path of the compiled broker and run the SDK test project to include its real broker lifecycle test. These checks cover process crashes and recovery from persisted data.
+The backup test uses the `sqlite3` CLI provided by the hosted Ubuntu runner. For a local run, ensure it is on `PATH`. On Linux or macOS, set `SPOOL_INTEGRATION_BINARY` to the absolute path of the compiled broker and run the SDK test project to include its real broker lifecycle test. These checks cover process crashes and recovery from persisted data.
 
 ## Release verification
 
-The [CI workflow](../.github/workflows/ci.yml) runs Rust, SDK and console checks. Pull requests and pushes to the default branch also run the crash and backup regression tests within the Linux Rust check. The [release workflow](../.github/workflows/release.yml) verifies matching broker and SDK versions, builds native Linux amd64 and arm64 images, tests the restored SDK package against the release broker, and checks container readiness and graceful shutdown. A manual run builds and verifies candidate artifacts.
+The [CI workflow](../.github/workflows/ci.yml) runs Rust, SDK, console, crash and backup checks on pull requests and pushes to the default branch. The [release workflow](../.github/workflows/release.yml) verifies the tagged version, builds native Linux amd64 and arm64 images, tests the restored SDK package against the release broker, and checks container readiness and graceful shutdown. It uses the hosted runner's `sqlite3` to check the container database schema.
 
-To publish artifacts, open **Releases → Draft a new release** on GitHub. Under **Choose a tag**, create `v<version>` and select the commit on the default branch that declares this version for both the broker and SDK. If the matching tag already exists, confirm that it points to that commit before selecting it. Mark `-rc.N` versions as pre-releases. Choose **Publish release** to start the workflow.
+To publish artifacts, open **Releases → Draft a new release** on GitHub. Under **Choose a tag**, create `v<version>` and select the commit on the default branch that declares this version for both the broker and SDK. If the matching tag already exists, confirm that it points to that commit before selecting it. Mark `-rc.N` versions as pre-releases and choose **Publish release** to start the workflow.
 
-The workflow uses the GitHub `release.published` event for both regular releases and pre-releases. The `release` environment provides Docker Hub credentials and NuGet.org Trusted Publishing. After public verification, the workflow adds the image digest and package checksum to the existing GitHub release notes. The artifact links are ready to use when verification passes.
+The workflow uses the GitHub `release.published` event for both regular releases and pre-releases. The `release` environment provides Docker Hub credentials and NuGet.org Trusted Publishing. After public verification, the workflow adds the image digest and package checksum to the existing release notes and derives the pre-release setting from the version. The artifact links are ready to use when verification passes.
+
+To resume a failed publication with the current workflow, open **Actions → Release → Run workflow**, select the default branch, and enter the existing published release tag in `release_tag`. The workflow builds from the tag's commit and updates that same release. Leave `release_tag` empty to build and verify candidates without publishing them.
