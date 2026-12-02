@@ -26,6 +26,24 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Run Rust tests
         run: cargo test --locked
+      - name: Install SQLite CLI for backup tests
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes sqlite3
+      - name: Run crash and backup regression tests
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        shell: bash
+        run: |
+          reports=$(mktemp -d)
+          trap 'rm -rf -- "$reports"' EXIT
+          cargo build --release --locked
+          cargo test --release --locked crash_parent_ -- --ignored --nocapture --test-threads=1 \
+            2>&1 | tee "$reports/crash.log"
+          cargo test --release --locked broker_backup_can_be_restored_consistently -- --ignored --nocapture \
+            2>&1 | tee "$reports/backup.log"
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$reports/crash.log"
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$reports/backup.log"
 
   dotnet:
     name: .NET SDK

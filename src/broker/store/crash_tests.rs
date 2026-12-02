@@ -229,7 +229,8 @@ fn historic_data(db: &Connection) -> Vec<Vec<Vec<Value>>> {
     let mut snapshot = tests::broker_data_snapshot(db);
     for table in [
         "SELECT name FROM namespaces ORDER BY name",
-        "SELECT * FROM api_keys ORDER BY id",
+        "SELECT id, namespace, application, secret_digest, created_at_unix_ms, revoked_at_unix_ms
+         FROM api_keys ORDER BY id",
         "SELECT lease_owner_application FROM deliveries ORDER BY id",
     ] {
         snapshot.push(tests::snapshot_rows(db, table));
@@ -247,6 +248,11 @@ fn schema(db: &Connection) -> Vec<Vec<Value>> {
 fn assert_upgraded(db: &Connection) {
     assert_database_integrity(db, LATEST_SCHEMA_VERSION);
     tests::assert_retention_indexes(db);
+    assert_eq!(
+        tests::snapshot_rows(db, "SELECT expires_at_unix_ms FROM api_keys ORDER BY id"),
+        [vec![Value::Null]],
+    );
+    assert!(tests::snapshot_rows(db, "SELECT revision FROM auth_policy").is_empty());
     assert_eq!(
         tests::snapshot_rows(
             db,
@@ -308,17 +314,15 @@ fn assert_migration_atomicity(version: i64, fixture: fn(&Path) -> Connection) {
                 "wal"
             );
             let original_schema = schema(&connection);
-            let mut store = SqliteMessageStore {
-                connection,
-                metrics: crate::broker::metrics::BrokerMetrics::new(
-                    &crate::broker::metrics::meter(),
-                ),
-            };
-            store
-                .create_api_key(&namespace(), "worker".parse().unwrap())
+            connection
+                .execute(
+                    "INSERT INTO api_keys (id, namespace, application, secret_digest, created_at_unix_ms)
+                     VALUES ('AAAAAAAAAAAAAAAAAAAAAA', 'demo', 'worker', zeroblob(32), 1000)",
+                    [],
+                )
                 .unwrap();
-            let original_data = historic_data(&store.connection);
-            drop(store);
+            let original_data = historic_data(&connection);
+            drop(connection);
 
             kill_at(&path, point);
 
