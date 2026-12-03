@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.DependencyInjection;
@@ -8,6 +9,7 @@ namespace Spool.Client.Protocol;
 internal static class HttpResources
 {
     internal const string BrokerClient = "Spool.Broker";
+    internal const string PollClient = "Spool.ReceivePoll";
     internal const string TokenClient = "Spool.OAuth2";
 
     private static readonly Lazy<IHttpClientFactory> Shared = new(() =>
@@ -22,17 +24,19 @@ internal static class HttpResources
     internal static void AddClients(IServiceCollection services)
     {
         AddClient(services, BrokerClient);
+        AddClient(services, PollClient, traceHttp: false);
         AddClient(services, TokenClient);
     }
 
-    private static void AddClient(IServiceCollection services, string name) =>
+    private static void AddClient(IServiceCollection services, string name, bool traceHttp = true) =>
         services.AddHttpClient(name, client => client.Timeout = Timeout.InfiniteTimeSpan)
             .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
             {
                 AllowAutoRedirect = false,
                 UseCookies = false,
                 UseProxy = false,
-                MaxConnectionsPerServer = 32
+                MaxConnectionsPerServer = 32,
+                ActivityHeadersPropagator = traceHttp ? DistributedContextPropagator.Current : null
             })
             .RemoveAllLoggers();
 }

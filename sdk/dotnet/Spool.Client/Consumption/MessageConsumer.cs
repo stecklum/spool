@@ -64,7 +64,13 @@ public sealed class MessageConsumer
                     || RetryPolicy.IsTemporary(error))
                 {
                     failures = Math.Min(failures + 1, 5);
-                    _logger.LogWarning("Receive will resume after {FailureType}.", error.GetType().Name);
+                    var transport = error as SpoolTransportException;
+                    var api = error as SpoolApiException;
+                    _logger.LogWarning("Receive will resume after {FailureType}. Outcome {Outcome}, " +
+                        "timed out {TimedOut}, transport error {TransportError}, HTTP status {StatusCode}, broker code {BrokerCode}, " +
+                        "elapsed {ElapsedMs} ms.",
+                        error.GetType().Name, error.Outcome, transport?.TimedOut, transport?.TransportError,
+                        api?.StatusCode ?? transport?.ResponseStatus, api?.ErrorCode, (long)_time.GetElapsedTime(started).TotalMilliseconds);
                     await PauseAsync(RetryPolicy.Delay(failures, (error as SpoolRateLimitedException)?.RetryAfter),
                         betweenBatches.Token).ConfigureAwait(false);
                     continue;

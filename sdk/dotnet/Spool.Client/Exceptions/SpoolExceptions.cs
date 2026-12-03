@@ -61,11 +61,14 @@ public sealed class SpoolRateLimitedException : SpoolApiException
 
 public sealed class SpoolTransportException : SpoolException
 {
-    internal SpoolTransportException(bool timedOut, SpoolFailureOutcome outcome)
+    internal SpoolTransportException(bool timedOut, SpoolFailureOutcome outcome, HttpRequestError? transportError = null,
+        HttpStatusCode? responseStatus = null)
         : base(timedOut ? "The broker operation exceeded its time budget." : "The broker exchange was interrupted.", outcome) =>
-        TimedOut = timedOut;
+        (TimedOut, TransportError, ResponseStatus) = (timedOut, transportError, responseStatus);
 
     public bool TimedOut { get; }
+    internal HttpRequestError? TransportError { get; }
+    internal HttpStatusCode? ResponseStatus { get; }
 }
 
 public sealed class SpoolProtocolException : SpoolException

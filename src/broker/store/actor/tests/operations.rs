@@ -321,3 +321,102 @@ async fn broker_traces_preserve_context_across_actor_boundary() {
     }
     provider.shutdown().unwrap();
 }
+
+#[tokio::test]
+async fn broker_records_receive_outcomes_without_tracing_the_poll_wait() {
+    use opentelemetry::{KeyValue, trace::Status};
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+
+    let exporter = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let dispatch = tracing::Dispatch::new(
+        tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("spool"))),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (store, worker) = start_message_store(dir.path().join("spool.db"))
+        .await
+        .unwrap();
+    let namespace: EntityName = "demo".parse().unwrap();
+    let target = PublishTarget::Queue("jobs".parse().unwrap());
+    store.create_namespace(namespace.clone()).await.unwrap();
+    store
+        .create_entity(EntityKey::new(namespace.clone(), target.clone()))
+        .await
+        .unwrap();
+    let app = router(store.clone(), CancellationToken::new(), Health::default());
+    let receive = |token: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/namespaces/demo/receive")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"target":{"kind":"queue","name":"jobs"},"waitMs":50}"#,
+            ))
+            .unwrap()
+    };
+
+    let idle = app
+        .clone()
+        .oneshot(receive(TOKEN))
+        .with_subscriber(dispatch.clone())
+        .await
+        .unwrap();
+    assert_eq!(idle.status(), StatusCode::OK);
+    assert!(
+        !exporter
+            .get_finished_spans()
+            .unwrap()
+            .iter()
+            .any(|span| span.name.starts_with("spool.broker.receive")
+                || span.name == "spool.broker.http_request")
+    );
+
+    store
+        .publish(
+            namespace,
+            message_with_key(target, bytes::Bytes::from_static(b"job"), None),
+        )
+        .await
+        .unwrap();
+    let delivered = app
+        .clone()
+        .oneshot(receive(TOKEN))
+        .with_subscriber(dispatch.clone())
+        .await
+        .unwrap();
+    assert_eq!(delivered.status(), StatusCode::OK);
+    let denied = app
+        .oneshot(receive("invalid"))
+        .with_subscriber(dispatch)
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    drop(store);
+    worker.join().await.unwrap();
+
+    let spans = exporter.get_finished_spans().unwrap();
+    assert!(
+        !spans
+            .iter()
+            .any(|span| span.name == "spool.broker.http_request")
+    );
+    let outcomes: Vec<_> = spans
+        .iter()
+        .filter(|span| span.name == "spool.broker.receive.result")
+        .collect();
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes.iter().any(|span| {
+        span.attributes
+            .contains(&KeyValue::new("deliveries", 1_i64))
+    }));
+    assert!(
+        outcomes
+            .iter()
+            .any(|span| matches!(span.status, Status::Error { .. }))
+    );
+    provider.shutdown().unwrap();
+}

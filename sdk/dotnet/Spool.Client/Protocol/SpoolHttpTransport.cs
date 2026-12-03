@@ -12,7 +12,7 @@ internal sealed class SpoolHttpTransport(
 
     internal async Task<TResult> ExecuteAsync<TResult>(
         HttpMethod method, string path, byte[]? body, BrokerOperation operation, TimeSpan budget,
-        Func<HttpStatusCode, ReadOnlyMemory<byte>, TResult> parse, CancellationToken caller)
+        Func<HttpStatusCode, ReadOnlyMemory<byte>, TResult> parse, CancellationToken caller, bool longPoll = false)
     {
         var started = timeProvider.GetTimestamp();
         using var deadline = new CancellationTokenSource(budget, timeProvider);
@@ -31,7 +31,7 @@ internal sealed class SpoolHttpTransport(
             {
                 token.ThrowIfCancellationRequested();
                 var credential = await ReadCredentialAsync(token).ConfigureAwait(false);
-                using var client = clients.CreateClient(HttpResources.BrokerClient);
+                using var client = clients.CreateClient(longPoll ? HttpResources.PollClient : HttpResources.BrokerClient);
                 using var request = new HttpRequestMessage(method, new Uri(address, path));
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", credential);
                 if (body is not null)
@@ -68,7 +68,11 @@ internal sealed class SpoolHttpTransport(
                     SpoolException known => known,
                     JsonException or ArgumentException => new SpoolProtocolException("The broker returned an invalid response.", Outcome(), status),
                     BodyTooLargeException => new SpoolProtocolException("The broker response exceeds its size limit.", Outcome(), status),
-                    _ => new SpoolTransportException(deadline.IsCancellationRequested, Outcome())
+                    HttpRequestException requestError => new SpoolTransportException(deadline.IsCancellationRequested,
+                        Outcome(), requestError.HttpRequestError, status),
+                    HttpIOException streamError => new SpoolTransportException(deadline.IsCancellationRequested,
+                        Outcome(), streamError.HttpRequestError, status),
+                    _ => new SpoolTransportException(deadline.IsCancellationRequested, Outcome(), responseStatus: status)
                 };
             }
 

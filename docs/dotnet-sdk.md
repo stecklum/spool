@@ -94,6 +94,8 @@ The built-in OAuth2 provider submits form-encoded `grant_type=client_credentials
 
 Temporary receive failures use backoff instead of a tight polling loop. When asked to stop, the consumer stops starting receives and drains the current exchange and batch. On drain timeout it signals cancellation. A handler that ignores cancellation can extend shutdown until it exits.
 
+Receive calls with a positive wait use a separate HTTP client without automatic HTTP tracing or trace propagation. This keeps the idle poll out of distributed traces. HTTP metrics still measure the full exchange. Receive warnings report the elapsed time, timeout flag and available HTTP or transport classification. The broker traces storage work and delivery or error outcomes separately.
+
 ## Hosted consumer
 
 Use the following in a .NET Generic Host project with `Microsoft.Extensions.Hosting`. The payload type matches the JSON message published by the main README.

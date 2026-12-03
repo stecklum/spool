@@ -58,6 +58,10 @@ const REQUEST_SLOTS: usize = 64;
 const BODY_LIMIT: usize = 512 * 1024;
 const CONSUMER_SLOTS: usize = 8;
 const AUTHENTICATION_SLOTS: usize = 16;
+const RECEIVE_HTTP_ROUTE: &str = "/v1/namespaces/{namespace}/receive";
+
+#[derive(Clone, Copy)]
+struct ReceivedDeliveries(usize);
 
 #[derive(Clone)]
 struct BrokerApiState {
@@ -275,6 +279,38 @@ async fn observe_http(
         .get::<MatchedPath>()
         .map_or("unmatched", MatchedPath::as_str)
         .to_owned();
+    let context = global::get_text_map_propagator(|propagator| {
+        propagator.extract(&HeaderExtractor(request.headers()))
+    });
+    if route == RECEIVE_HTTP_ROUTE {
+        let started = std::time::Instant::now();
+        let response = next.run(request).await;
+        let status = response.status();
+        let elapsed = started.elapsed();
+
+        // A receive can spend most of its lifetime waiting for work. Record its
+        // outcome separately from the storage spans and end-to-end HTTP metric.
+        let count = response
+            .extensions()
+            .get::<ReceivedDeliveries>()
+            .map_or(0, |count| count.0);
+        if status != StatusCode::OK || count > 0 {
+            let span = tracing::info_span!(
+                "spool.broker.receive.result",
+                http.route = route.as_str(),
+                http.response.status_code = status.as_u16(),
+                deliveries = count as i64,
+                request.duration_ms = elapsed.as_secs_f64() * 1_000.0,
+                otel.status_code = tracing::field::Empty,
+            );
+            let _ = span.set_parent(context);
+            if status.is_client_error() || status.is_server_error() {
+                span.record("otel.status_code", "ERROR");
+            }
+        }
+        metrics.http(route, status.as_u16(), elapsed);
+        return response;
+    }
     let span = tracing::info_span!(
         "spool.broker.http_request",
         otel.kind = "server",
@@ -285,9 +321,6 @@ async fn observe_http(
         application = tracing::field::Empty,
         credential_id = tracing::field::Empty,
     );
-    let context = global::get_text_map_propagator(|propagator| {
-        propagator.extract(&HeaderExtractor(request.headers()))
-    });
     let _ = span.set_parent(context);
 
     async move {
@@ -640,8 +673,9 @@ async fn receive(
     }
     .into_iter()
     .map(LeasedDeliveryDto::try_from)
-    .collect::<Result<_, _>>()?;
-    Ok(Json(ReceiveResponse { deliveries }).into_response())
+    .collect::<Result<Vec<_>, _>>()?;
+    let count = ReceivedDeliveries(deliveries.len());
+    Ok((Extension(count), Json(ReceiveResponse { deliveries })).into_response())
 }
 
 fn authorize_settlement(

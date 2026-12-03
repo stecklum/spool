@@ -27,6 +27,10 @@ An unusable database or optional configuration can prevent startup. A temporary 
 
 Both probes are unauthenticated. The readiness handler reads the snapshot without issuing a new storage command. Readiness covers actor responsiveness and a SQLite read. In the standalone and federated profiles, both `/readyz` and `spool.broker.ready` also require a published access policy. Windows of storage write unavailability require operational signals or a separate end-to-end probe.
 
+## Receive telemetry
+
+The HTTP duration metric includes time spent waiting for messages. A receive does not create an HTTP span covering that wait. SPOOL records storage work as it happens and emits a short `spool.broker.receive.result` span when it returns deliveries or encounters an error. Empty, successful polls have no result span.
+
 ## Shutdown and failure propagation
 
 On Unix, SIGINT and SIGTERM initiate shutdown. The supervisor also cancels the shared shutdown token when a supervised component fails or returns unexpectedly. This flips readiness immediately and tells Axum to drain the server. An already accepted long poll can wait for its normal deadline and return an empty batch.

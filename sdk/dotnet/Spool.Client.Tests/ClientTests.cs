@@ -26,7 +26,8 @@ public sealed class ClientTests
         var calls = new Queue<(HttpMethod Method, string Path, Func<JsonElement, HttpResponseMessage> Respond)>();
         var factory = new Factory(async (name, request, token) =>
         {
-            Assert.Equal(HttpResources.BrokerClient, name);
+            Assert.Equal(request.RequestUri!.AbsolutePath.EndsWith("/receive")
+                ? HttpResources.PollClient : HttpResources.BrokerClient, name);
             var next = calls.Dequeue();
             Assert.Equal(next.Method, request.Method);
             Assert.Equal(next.Path, request.RequestUri!.PathAndQuery);
@@ -516,7 +517,7 @@ public sealed class ClientTests
         var factory = Factory.From(_ =>
         {
             requests++;
-            throw new HttpRequestException(Secret);
+            throw new HttpRequestException(HttpRequestError.ConnectionError, Secret);
         });
         var client = Make(factory, time);
         var admin = new SpoolAdministrationClient(Address, new BootstrapCredentialProvider(Bootstrap), factory, time);
@@ -532,6 +533,7 @@ public sealed class ClientTests
             int before = requests;
             var error = await Assert.ThrowsAsync<SpoolTransportException>(send);
             Assert.Equal(SpoolFailureOutcome.Unknown, error.Outcome);
+            Assert.Equal(HttpRequestError.ConnectionError, error.TransportError);
             Assert.DoesNotContain(Secret, error.ToString());
             Assert.Equal(before + 1, requests);
         }

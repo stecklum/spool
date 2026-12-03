@@ -30,7 +30,7 @@ Use the [federated profile](docs/auth-profiles.md#federated-setup) to connect an
 Install the prerelease in a .NET 10 project.
 
 ```sh
-dotnet add package Spool.Client --version 1.0.0-rc.2
+dotnet add package Spool.Client --version 1.0.0-rc.3
 ```
 
 With the quickstart queue and `SPOOL_CLIENT_API_KEY` set, this example publishes a job, receives it, and completes its lease. It uses a fresh key for each run. A real producer should persist and reuse the same key when retrying the same business request.
