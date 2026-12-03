@@ -174,7 +174,9 @@ async fn recover_socket_path(path: &Path, broker_uid: u32) -> io::Result<()> {
             {
                 return Err(occupied());
             }
-            fs::remove_file(path)
+            fs::remove_file(path)?;
+            tracing::info!("Recovered stale broker control socket");
+            Ok(())
         }
         Ok(Err(error)) => Err(error),
         _ => Err(occupied()),

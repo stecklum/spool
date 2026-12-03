@@ -35,17 +35,27 @@ impl Health {
     }
 
     pub(super) fn ready(&self, shutdown: &CancellationToken) -> bool {
-        !shutdown.is_cancelled()
-            && self
-                .policy
-                .as_ref()
-                .is_none_or(|policy| policy.borrow().revision > 0)
-            && self.snapshot.read().is_ok_and(|snapshot| {
-                snapshot.last_check_succeeded
-                    && snapshot
-                        .last_success
-                        .is_some_and(|last| last.elapsed() < MAX_AGE)
-            })
+        self.not_ready_reason(shutdown).is_none()
+    }
+
+    fn not_ready_reason(&self, shutdown: &CancellationToken) -> Option<&'static str> {
+        if shutdown.is_cancelled() {
+            return Some("shutdown");
+        }
+        if self
+            .policy
+            .as_ref()
+            .is_some_and(|policy| policy.borrow().revision <= 0)
+        {
+            return Some("access_policy_unavailable");
+        }
+        match self.snapshot.read() {
+            Ok(snapshot) if snapshot.last_check_succeeded => snapshot
+                .last_success
+                .is_none_or(|last| last.elapsed() >= MAX_AGE)
+                .then_some("storage_probe_stale"),
+            _ => Some("storage_probe_unavailable"),
+        }
     }
 
     pub(super) fn observe(
@@ -63,6 +73,13 @@ impl Health {
     }
 
     pub(super) async fn monitor(self, store: MessageStoreHandle, shutdown: CancellationToken) {
+        tokio::join!(
+            self.probe_storage(store, &shutdown),
+            self.log_readiness(&shutdown)
+        );
+    }
+
+    async fn probe_storage(&self, store: MessageStoreHandle, shutdown: &CancellationToken) {
         let mut ticks = interval(INTERVAL);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
@@ -82,6 +99,29 @@ impl Health {
                     snapshot.last_success = Some(Instant::now());
                 }
             }
+        }
+    }
+
+    async fn log_readiness(&self, shutdown: &CancellationToken) {
+        let mut ticks = interval(INTERVAL);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // Check the snapshot independently of the probe, which may be waiting on storage.
+        let mut was_ready = false;
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return,
+                _ = ticks.tick() => {}
+            }
+            let reason = self.not_ready_reason(shutdown);
+            match (was_ready, reason) {
+                (false, None) => tracing::info!("Broker is ready"),
+                (true, Some(reason)) if reason != "shutdown" => {
+                    tracing::warn!(reason, "Broker lost readiness")
+                }
+                _ => {}
+            }
+            was_ready = reason.is_none();
         }
     }
 }
@@ -107,5 +147,61 @@ mod tests {
 
         shutdown.cancel();
         assert!(!health.ready(&shutdown));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn logs_readiness_loss_once_while_storage_is_stale() {
+        use opentelemetry::logs::AnyValue;
+        use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
+        use opentelemetry_sdk::logs::{InMemoryLogExporter, SdkLoggerProvider};
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::prelude::*;
+
+        let exporter = InMemoryLogExporter::default();
+        let provider = SdkLoggerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber =
+            tracing_subscriber::registry().with(OpenTelemetryTracingBridge::new(&provider));
+        let health = Health::default();
+        let mark_healthy = || {
+            *health.snapshot.write().unwrap() = HealthSnapshot {
+                last_success: Some(Instant::now()),
+                last_check_succeeded: true,
+            };
+        };
+        mark_healthy();
+        let shutdown = CancellationToken::new();
+        let reporting = tokio::spawn({
+            let health = health.clone();
+            let shutdown = shutdown.clone();
+            async move { health.log_readiness(&shutdown).await }.with_subscriber(subscriber)
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(MAX_AGE).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(INTERVAL).await;
+        tokio::task::yield_now().await;
+        mark_healthy();
+        tokio::time::advance(INTERVAL).await;
+        tokio::task::yield_now().await;
+        shutdown.cancel();
+        reporting.await.unwrap();
+
+        let logs = exporter.get_emitted_logs().unwrap();
+        let bodies: Vec<_> = logs.iter().map(|log| log.record.body().cloned()).collect();
+        let text = |value: &str| Some(AnyValue::String(value.to_owned().into()));
+        assert_eq!(
+            bodies,
+            [
+                text("Broker is ready"),
+                text("Broker lost readiness"),
+                text("Broker is ready")
+            ]
+        );
+        assert!(logs[1].record.attributes_iter().any(|(key, value)| {
+            key.as_str() == "reason" && Some(value.clone()) == text("storage_probe_stale")
+        }));
+        provider.shutdown().unwrap();
     }
 }

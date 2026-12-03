@@ -354,7 +354,16 @@ impl Configuration {
             })
             .await?;
         *current = Revision { revision, document };
+        let monitoring_targets = next.monitoring.as_ref().map_or(0, Vec::len);
+        let webhook_enabled = next.webhook.is_some();
         self.active.send_replace(next);
+        tracing::info!(
+            revision,
+            previous_revision = expected,
+            monitoring_targets,
+            webhook_enabled,
+            "Broker configuration applied"
+        );
         Ok(current.clone())
     }
 

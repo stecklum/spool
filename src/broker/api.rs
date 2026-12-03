@@ -59,6 +59,7 @@ const BODY_LIMIT: usize = 512 * 1024;
 const CONSUMER_SLOTS: usize = 8;
 const AUTHENTICATION_SLOTS: usize = 16;
 const RECEIVE_HTTP_ROUTE: &str = "/v1/namespaces/{namespace}/receive";
+const SLOW_REQUEST_THRESHOLD: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
 struct ReceivedDeliveries(usize);
@@ -327,8 +328,17 @@ async fn observe_http(
         let started = std::time::Instant::now();
         let response = next.run(request).await;
         let status = response.status().as_u16();
+        let elapsed = started.elapsed();
         tracing::Span::current().record("http.response.status_code", status);
-        metrics.http(route, status, started.elapsed());
+        if route.starts_with("/v1/") && elapsed >= SLOW_REQUEST_THRESHOLD {
+            tracing::warn!(
+                http.route = route.as_str(),
+                http.response.status_code = status,
+                duration_ms = elapsed.as_secs_f64() * 1_000.0,
+                "Slow broker HTTP request"
+            );
+        }
+        metrics.http(route, status, elapsed);
         response
     }
     .instrument(span)

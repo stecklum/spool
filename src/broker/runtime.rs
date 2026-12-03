@@ -109,6 +109,9 @@ async fn serve_target(
     use super::{access::Access, control};
 
     let access = Access::start(store.clone(), auth.clone()).await?;
+    if access.snapshot().revision == 0 {
+        tracing::info!("Broker is waiting for its first access policy");
+    }
     let control = control::Listener::bind(&auth.control.socket, &auth.control.allowed_uids).await?;
     let settings = auth
         .management
@@ -608,6 +611,12 @@ async fn supervise(
         _ = shutdown.cancelled() => None,
         result = components.join_next() => result.and_then(|result| component_error(result, !shutdown.is_cancelled())),
     };
+    let reason = if first_error.is_some() {
+        "component_failure"
+    } else {
+        "shutdown_requested"
+    };
+    tracing::info!(reason, "Broker shutdown started");
     shutdown.cancel();
     while let Some(result) = components.join_next().await {
         let failure = component_error(result, false);

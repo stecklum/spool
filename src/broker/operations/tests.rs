@@ -55,3 +55,58 @@ async fn statistics_sampler_preserves_freshness_and_shutdown() {
     assert_eq!(statistics.response()["sampledAtUnixMs"], 1000);
     assert!(started.try_recv().is_err());
 }
+
+#[tokio::test(start_paused = true)]
+async fn statistics_sampler_logs_failure_and_recovery_without_repeating_the_warning() {
+    use opentelemetry::logs::AnyValue;
+    use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
+    use opentelemetry_sdk::logs::{InMemoryLogExporter, SdkLoggerProvider};
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+
+    let exporter = InMemoryLogExporter::default();
+    let provider = SdkLoggerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let subscriber =
+        tracing_subscriber::registry().with(OpenTelemetryTracingBridge::new(&provider));
+    let shutdown = CancellationToken::new();
+    let statistics = Statistics::enabled();
+    let invocations = AtomicUsize::new(0);
+    let (progress, mut started) = mpsc::unbounded_channel();
+    let sampler = tokio::spawn(
+        statistics
+            .clone()
+            .sample_loop(shutdown.clone(), move |_| {
+                let index = invocations.fetch_add(1, Ordering::Relaxed);
+                progress.send(index).unwrap();
+                move || match index {
+                    0 | 1 => Err(StoreError::StatisticsInterrupted),
+                    _ => Ok((1_000, Vec::new())),
+                }
+            })
+            .with_subscriber(subscriber),
+    );
+
+    for index in 0..3 {
+        assert_eq!(started.recv().await, Some(index));
+    }
+    while statistics.latest().is_none() {
+        tokio::task::yield_now().await;
+    }
+    shutdown.cancel();
+    sampler.await.unwrap().unwrap();
+
+    let logs = exporter.get_emitted_logs().unwrap();
+    let bodies: Vec<_> = logs.iter().map(|log| log.record.body().cloned()).collect();
+    assert_eq!(
+        bodies,
+        [
+            Some(AnyValue::String("Broker statistics sampling failed".into())),
+            Some(AnyValue::String(
+                "Broker statistics sampling recovered".into()
+            )),
+        ]
+    );
+    provider.shutdown().unwrap();
+}
