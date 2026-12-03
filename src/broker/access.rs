@@ -23,6 +23,8 @@ use super::{
 
 mod config;
 
+#[cfg(all(unix, feature = "experimental-amqp"))]
+pub(super) use config::AmqpConfig;
 pub(crate) use config::{AccessConfig, ApiKeyConfig, DataConfig, OAuthProfile, OidcConfig};
 
 pub(crate) const MAX_POLICY_BYTES: usize = 128 * 1024;

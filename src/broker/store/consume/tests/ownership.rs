@@ -90,6 +90,19 @@ fn delivery_ownership_is_preserved_and_cleared_across_transitions() {
         assert!(tokens.insert(*entry.lease().token().as_bytes()));
     }
     let token = |i: usize| batch.deliveries[i].lease().token();
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    {
+        let owned_by_a = LeaseSettlement::new(ns.clone(), jobs[0].0, token(0));
+        let ttl_due = LeaseSettlement::new(ns.clone(), jobs[3].0, token(3));
+        assert!(matches!(
+            store.release_with_clock(&b, &owned_by_a, || time(101_000)),
+            Err(StoreError::LeaseLost)
+        ));
+        assert!(matches!(
+            store.release_with_clock(&a, &ttl_due, || time(105_000)),
+            Err(StoreError::LeaseLost)
+        ));
+    }
     store
         .renew_with_clock(
             &a,

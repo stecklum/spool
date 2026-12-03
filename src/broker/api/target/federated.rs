@@ -152,12 +152,10 @@ async fn federated_auth_separates_audiences_scopes_and_blocks_signing_keys() {
     let shutdown = CancellationToken::new();
     let data_router = data(
         store.clone(),
-        access.clone(),
-        &config.data,
+        DataAccess::new(access.clone(), &config.data).unwrap(),
         Health::default(),
         shutdown.clone(),
-    )
-    .unwrap();
+    );
     let management_router = management(
         store.clone(),
         access.clone(),

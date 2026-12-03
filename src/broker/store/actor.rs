@@ -194,6 +194,12 @@ enum MessageStoreCommand {
         settlement: LeaseSettlement,
         response: oneshot::Sender<Result<(), StoreError>>,
     },
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    Release {
+        access: ConsumerAccess,
+        settlement: LeaseSettlement,
+        response: oneshot::Sender<Result<(), StoreError>>,
+    },
     ListDeadLetters {
         namespace: EntityName,
         target: DeliveryTarget,
@@ -291,6 +297,8 @@ impl MessageStoreCommand {
             Self::CompleteBatch { .. } => "complete_batch",
             Self::Renew { .. } => "renew",
             Self::Abandon { .. } => "abandon",
+            #[cfg(all(unix, feature = "experimental-amqp"))]
+            Self::Release { .. } => "release",
             Self::ListDeadLetters { .. } => "list_dead_letters",
             #[cfg(test)]
             Self::Get { .. } => "get",
@@ -597,6 +605,20 @@ impl MessageStoreHandle {
         settlement: LeaseSettlement,
     ) -> Result<(), StoreError> {
         self.request(|response| MessageStoreCommand::Abandon {
+            access,
+            settlement,
+            response,
+        })
+        .await
+    }
+
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    pub(crate) async fn release(
+        &self,
+        access: ConsumerAccess,
+        settlement: LeaseSettlement,
+    ) -> Result<(), StoreError> {
+        self.request(|response| MessageStoreCommand::Release {
             access,
             settlement,
             response,
@@ -1127,6 +1149,18 @@ fn run_command(
             }
             let _ = response.send(result);
         }
+        #[cfg(all(unix, feature = "experimental-amqp"))]
+        MessageStoreCommand::Release {
+            access,
+            settlement,
+            response,
+        } => {
+            let result = check_access(store).and_then(|()| store.release(&access, &settlement));
+            if result.is_ok() {
+                availability.notify_waiters();
+            }
+            let _ = response.send(result);
+        }
         MessageStoreCommand::ListDeadLetters {
             namespace,
             target,
@@ -1196,7 +1230,9 @@ fn run_command(
             target,
             response,
         } => {
-            let _ = response.send(store.require_delivery_target(&namespace, &target));
+            let result = check_access(store)
+                .and_then(|()| store.require_delivery_target(&namespace, &target));
+            let _ = response.send(result);
         }
         MessageStoreCommand::CreateSubscription {
             definition,

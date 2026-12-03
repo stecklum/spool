@@ -96,6 +96,8 @@ pub(crate) enum StoreError {
     Complete(Error),
     Renew(Error),
     Abandon(Error),
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    Release(Error),
     Retry(RetryError),
     ReadDeadLetters(Error),
     InvalidDeadLetterLimit,
@@ -191,6 +193,8 @@ impl Display for StoreError {
             Self::InvalidReceiveWait => f.write_str("receive wait must be at most 30 seconds"),
             Self::Complete(error) => write!(f, "failed to complete delivery in SQLite: {error}"),
             Self::Renew(error) => write!(f, "failed to renew delivery lease in SQLite: {error}"),
+            #[cfg(all(unix, feature = "experimental-amqp"))]
+            Self::Release(error) => write!(f, "release delivery failed: {error}"),
             Self::Abandon(error) => {
                 write!(f, "failed to abandon delivery lease in SQLite: {error}")
             }
@@ -234,6 +238,8 @@ impl std::error::Error for StoreError {
             #[cfg(test)]
             Self::PublishGroup(error) => Some(error.as_ref()),
             Self::Publish(error) | Self::Receive(error) | Self::Complete(error) => Some(error),
+            #[cfg(all(unix, feature = "experimental-amqp"))]
+            Self::Release(error) => Some(error),
             Self::Renew(error) | Self::Abandon(error) | Self::ReadDeadLetters(error) => Some(error),
             Self::Retry(error) => Some(error),
             Self::Resource(error) => Some(error),

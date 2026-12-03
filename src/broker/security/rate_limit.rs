@@ -10,7 +10,7 @@ use super::authorization::{ApplicationIdentity, AuthorizationPolicy};
 
 const TOKEN_UNIT: u128 = 1_000_000_000;
 
-struct TokenBucket {
+pub(in crate::broker) struct TokenBucket {
     balance: u128,
     capacity: u128,
     rate: u128,
@@ -18,7 +18,7 @@ struct TokenBucket {
 }
 
 impl TokenBucket {
-    fn new(rate: u32, burst: u32, now: Instant) -> Self {
+    pub(in crate::broker) fn new(rate: u32, burst: u32, now: Instant) -> Self {
         assert!(rate > 0 && burst > 0);
         let capacity = u128::from(burst) * TOKEN_UNIT;
         Self {
@@ -29,7 +29,7 @@ impl TokenBucket {
         }
     }
 
-    fn try_take(&mut self, now: Instant) -> bool {
+    pub(in crate::broker) fn try_take(&mut self, now: Instant) -> bool {
         let Some(elapsed) = now.checked_duration_since(self.last_refill) else {
             return false;
         };

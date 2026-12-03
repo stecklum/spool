@@ -7,6 +7,19 @@ license = "MIT"
 repository = "https://github.com/stecklum/spool"
 description = "Persistent message broker for queues and topic subscriptions."
 
+[features]
+experimental-amqp = [
+    "dep:ntex-amqp",
+    "dep:ntex-bytes",
+    "dep:ntex-io",
+    "dep:ntex-net",
+    "dep:ntex-rt",
+    "dep:ntex-service",
+    "dep:ntex-tls",
+    "dep:rustls",
+    "dep:tracing-log",
+]
+
 [dependencies]
 axum = "0.8"
 futures-util = "0.3.34"
@@ -42,6 +55,17 @@ base64 = "0.22.1"
 getrandom = "0.4.3"
 sha2 = "0.10.9"
 jsonwebtoken = { version = "11.1", features = ["aws_lc_rs"] }
+
+[target.'cfg(unix)'.dependencies]
+ntex-amqp = { version = "6", optional = true }
+ntex-bytes = { version = "1", optional = true }
+ntex-io = { version = "4", optional = true }
+ntex-net = { version = "4", features = ["tokio"], optional = true }
+ntex-rt = { version = "4", optional = true }
+ntex-service = { version = "5", optional = true }
+ntex-tls = { version = "4", features = ["rustls"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+tracing-log = { version = "0.2", optional = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

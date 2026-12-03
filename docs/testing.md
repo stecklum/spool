@@ -25,6 +25,8 @@ cargo test --release --locked broker_backup_can_be_restored_consistently -- --ig
 
 The backup test uses the `sqlite3` CLI provided by the hosted Ubuntu runner. For a local run, ensure it is on `PATH`. On Linux or macOS, set `SPOOL_INTEGRATION_BINARY` to the absolute path of the compiled broker and run the SDK test project to include its real broker lifecycle test. These checks cover process crashes and recovery from persisted data.
 
+The [AMQP interoperability test](../sdk/dotnet/Spool.Client.Tests/AmqpIntegrationTests.cs) uses AMQPNetLite over TLS, the HTTP SDK, and `sqlite3` to check a shared broker. Enable it by building with `cargo build --locked --features experimental-amqp` and setting `SPOOL_AMQP_INTEGRATION_BINARY` to the absolute path of that binary. Build `spoolctl` into the same directory.
+
 ## Release verification
 
 The [CI workflow](../.github/workflows/ci.yml) runs Rust, SDK, console, crash and backup checks on pull requests and pushes to the default branch. The [release workflow](../.github/workflows/release.yml) verifies the tagged version, builds native Linux amd64 and arm64 images, tests the restored SDK package against the release broker, and checks container readiness and graceful shutdown. It uses the hosted runner's `sqlite3` to check the container database schema.

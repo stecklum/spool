@@ -1,0 +1,267 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using Amqp;
+using Amqp.Framing;
+using static Spool.Client.Tests.TestSupport;
+using HttpDeliveryTarget = Spool.Client.DeliveryTarget;
+
+namespace Spool.Client.Tests;
+
+public sealed partial class BrokerIntegrationTests
+{
+    private static readonly TimeSpan AmqpTimeout = TimeSpan.FromSeconds(5);
+
+    [AmqpFact]
+    [Trait("Category", "Integration")]
+    public async Task Amqp_and_http_share_authorization_messages_and_lease_settlements()
+    {
+        using var scratch = new TempDirectory();
+        using var rsa = RSA.Create(2048);
+        var certificateRequest = new CertificateRequest("CN=spool-test", rsa, HashAlgorithmName.SHA256,
+            RSASignaturePadding.Pkcs1);
+        var names = new SubjectAlternativeNameBuilder();
+        names.AddIpAddress(IPAddress.Loopback);
+        certificateRequest.CertificateExtensions.Add(names.Build());
+        using var certificate = certificateRequest.CreateSelfSigned(
+            DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+        string certPath = Path.Combine(scratch.Path, "tls.crt");
+        string keyPath = Path.Combine(scratch.Path, "tls.key");
+        string configPath = Path.Combine(scratch.Path, "access.toml");
+        string socket = Path.Combine(scratch.Path, "control.sock");
+        int port = GetLoopbackPort();
+        await File.WriteAllTextAsync(certPath, certificate.ExportCertificatePem());
+        await File.WriteAllTextAsync(keyPath, rsa.ExportPkcs8PrivateKeyPem());
+        string uid = (await RunCommandAsync("/usr/bin/id", "-u")).Trim();
+        await File.WriteAllTextAsync(configPath, $"""
+            version = 1
+
+            [data.api_keys]
+            enabled = true
+            max_ttl = "1h"
+
+            [control]
+            socket = "{socket}"
+            allowed_uids = [{uid}]
+
+            [amqp]
+            bind_addr = "127.0.0.1:{port}"
+            tls_cert_file = "{certPath}"
+            tls_key_file = "{keyPath}"
+            """);
+        await using var broker = await BrokerProcess.StartAsync(scratch.Path, access: configPath);
+        var executable = Environment.GetEnvironmentVariable("SPOOL_AMQP_INTEGRATION_BINARY")!;
+        string control = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(executable))!, "spoolctl");
+        Task<string> Ctl(params string[] args) => RunCommandAsync(control, ["--socket", socket, ..args]);
+        await Ctl("namespace", "create", "demo");
+        await Ctl("queue", "create", "--namespace", "demo", "jobs");
+        await Ctl("queue", "create", "--namespace", "demo", "private");
+        await Ctl("topic", "create", "--namespace", "demo", "events");
+        await Ctl("subscription", "create", "--namespace", "demo", "--topic", "events", "audit", "--filter", "job.*");
+        await Ctl("subscription", "create", "--namespace", "demo", "--topic", "events", "report", "--filter", "job.*");
+        string policy = Path.Combine(scratch.Path, "policy.toml");
+        await File.WriteAllTextAsync(policy, """
+            version = 1
+
+            [[applications]]
+            namespace = "demo"
+            application = "publisher"
+            publish = ["queue:jobs", "topic:events"]
+
+            [[applications]]
+            namespace = "demo"
+            application = "worker"
+            consume = ["queue:jobs", "subscription:events/audit", "subscription:events/report"]
+            """);
+        await Ctl("policy", "apply", "--file", policy);
+        async Task<(string Id, string Secret)> Issue(string application)
+        {
+            string path = Path.Combine(scratch.Path, application + ".key");
+            string id = await Ctl("api-key", "issue", "--namespace", "demo", "--application", application,
+                "--ttl", "30m", "--secret-out", path);
+            return (id.Trim(), (await File.ReadAllTextAsync(path)).Trim());
+        }
+        var publisherKey = await Issue("publisher");
+        var workerKey = await Issue("worker");
+        var producer = new SpoolClient(broker.Address, "demo", new ApiKeyCredentialProvider(publisherKey.Secret));
+        var worker = new SpoolClient(broker.Address, "demo", new ApiKeyCredentialProvider(workerKey.Secret));
+        var factory = new ConnectionFactory();
+        factory.SSL.RemoteCertificateValidationCallback = (_, peer, _, errors) =>
+            peer is not null && peer.GetCertHashString() == certificate.GetCertHashString()
+            && (errors & SslPolicyErrors.RemoteCertificateNameMismatch) == 0;
+        Address Address(string? password) => new("127.0.0.1", port, password is null ? null : "spool", password,
+            "/", "amqps");
+        async Task<Connection> Connect(string? password)
+        {
+            using var timeout = new CancellationTokenSource(AmqpTimeout);
+            return await factory.CreateAsync(Address(password), timeout.Token);
+        }
+        await Assert.ThrowsAnyAsync<AmqpException>(() => Connect("invalid"));
+        await Assert.ThrowsAnyAsync<Exception>(() => Connect(null));
+
+        var publication = await Connect(publisherKey.Secret);
+        var consumption = await Connect(workerKey.Secret);
+        string database = Path.Combine(scratch.Path, "broker.db");
+        try
+        {
+            var publisher = new Session(publication);
+            var consumer = new Session(consumption);
+            var sender = new SenderLink(publisher, "publish-jobs", "queue:jobs");
+            var denied = new SenderLink(publisher, "publish-private", "queue:private");
+            await Assert.ThrowsAsync<AmqpException>(() => denied.SendAsync(BinaryMessage(), AmqpTimeout));
+
+            await sender.SendAsync(BinaryMessage("amqp-dedup"), AmqpTimeout);
+            await sender.SendAsync(BinaryMessage("amqp-dedup"), AmqpTimeout);
+            var leased = Assert.Single(await worker.ReceiveAsync(Queue, new()));
+            Assert.Equal(Payload, leased.Message.Payload.ToArray());
+            Assert.Equal("amqp-correlation", leased.Message.CorrelationId);
+            Assert.Equal("audit", Assert.Single(leased.Message.Headers, header => header.Name == "x-origin").Value);
+            await worker.CompleteAsync(leased.Lease);
+            Assert.Empty(await worker.ReceiveAsync(Queue, new()));
+
+            var malformed = new Message("unsupported AMQP value");
+            await Assert.ThrowsAsync<AmqpException>(() => sender.SendAsync(malformed, AmqpTimeout));
+            await Assert.ThrowsAsync<AmqpException>(() =>
+                sender.SendAsync(BinaryMessage(payload: new byte[256 * 1024 + 1]), AmqpTimeout));
+            await sender.SendAsync(BinaryMessage(payload: new byte[128 * 1024]), AmqpTimeout);
+            var fragmented = Assert.Single(await worker.ReceiveAsync(Queue, new()));
+            Assert.Equal(128 * 1024, fragmented.Message.Payload.Length);
+            await worker.CompleteAsync(fragmented.Lease);
+
+            var receiver = new ReceiverLink(consumer, "consume-jobs", "queue:jobs");
+            var httpReceipt = await producer.PublishAsync(Publication());
+            // The unused AMQP link has no credit and leaves the delivery available to HTTP.
+            var httpLease = Assert.Single(await worker.ReceiveAsync(Queue, new()));
+            Assert.Equal(httpReceipt.MessageId, httpLease.Message.MessageId);
+            await worker.CompleteAsync(httpLease.Lease);
+
+            httpReceipt = await producer.PublishAsync(Publication());
+            receiver.SetCredit(1, false);
+            var item = Assert.IsType<Message>(await receiver.ReceiveAsync(AmqpTimeout));
+            Assert.Equal(httpReceipt.MessageId, item.Properties.GetMessageId().ToString());
+            receiver.Release(item);
+            // Rejecting the following attempt introduces the normal retry delay. Its next
+            // HTTP reservation proves release did not consume an attempt.
+            receiver.SetCredit(1, false);
+            item = Assert.IsType<Message>(await receiver.ReceiveAsync(AmqpTimeout));
+            receiver.Reject(item);
+            var retried = Assert.Single(await worker.ReceiveAsync(Queue,
+                new ReceiveOptions { Wait = TimeSpan.FromSeconds(4) }));
+            Assert.Equal(httpReceipt.MessageId, retried.Message.MessageId);
+            Assert.Equal(2ul, retried.AttemptCount);
+            await worker.CompleteAsync(retried.Lease);
+            await receiver.CloseAsync().WaitAsync(AmqpTimeout);
+
+            var topic = new SenderLink(publisher, "publish-topic", "topic:events");
+            await topic.SendAsync(BinaryMessage(), AmqpTimeout);
+            var audit = new ReceiverLink(consumer, "consume-audit", "subscription:events/audit");
+            audit.SetCredit(1, false);
+            var eventMessage = Assert.IsType<Message>(await audit.ReceiveAsync(AmqpTimeout));
+            audit.Accept(eventMessage);
+            var report = Assert.Single(await worker.ReceiveAsync(HttpDeliveryTarget.Subscription("events", "report"), new()));
+            Assert.Equal(report.Message.MessageId, eventMessage.Properties.GetMessageId().ToString());
+            await worker.CompleteAsync(report.Lease);
+            await WaitForAuditCompletionAsync(database);
+            await audit.CloseAsync().WaitAsync(AmqpTimeout);
+            Assert.Empty(await worker.ReceiveAsync(HttpDeliveryTarget.Subscription("events", "audit"), new()));
+
+            httpReceipt = await producer.PublishAsync(Publication());
+            var lost = new ReceiverLink(consumer, "disconnect-with-lease", "queue:jobs");
+            lost.SetCredit(1, false);
+            item = Assert.IsType<Message>(await lost.ReceiveAsync(AmqpTimeout));
+            Assert.Equal(httpReceipt.MessageId, item.Properties.GetMessageId().ToString());
+            await consumption.CloseAsync().WaitAsync(AmqpTimeout);
+            Assert.Empty(await worker.ReceiveAsync(Queue, new()));
+
+            await Ctl("api-key", "revoke", "--namespace", "demo", "--id", publisherKey.Id);
+            await Assert.ThrowsAsync<AmqpException>(() => sender.SendAsync(BinaryMessage(), AmqpTimeout));
+            Assert.Empty(await worker.ReceiveAsync(Queue, new()));
+        }
+        finally
+        {
+            await publication.CloseAsync().WaitAsync(AmqpTimeout);
+            await consumption.CloseAsync().WaitAsync(AmqpTimeout);
+        }
+        await broker.StopAsync();
+        Assert.Equal("worker|1", (await RunCommandAsync("sqlite3", database,
+            "PRAGMA query_only = ON; SELECT lease_owner_application, attempt_count FROM deliveries WHERE state = 'leased'")).Trim());
+    }
+
+    private static async Task WaitForAuditCompletionAsync(string database)
+    {
+        using var deadline = new CancellationTokenSource(AmqpTimeout);
+        while (true)
+        {
+            string value = await RunCommandAsync("sqlite3", "-readonly", database,
+                "SELECT state FROM deliveries WHERE subscription_name = 'audit'");
+            if (value.Trim() == "completed")
+                return;
+            await Task.Delay(TimeSpan.FromMilliseconds(50), deadline.Token);
+        }
+    }
+
+    private static Message BinaryMessage(string? deduplicationKey = null, byte[]? payload = null)
+    {
+        var message = new Message
+        {
+            BodySection = new Data { Binary = payload ?? Payload },
+            Properties = new Properties { Subject = "job.requested", ContentType = "application/octet-stream", CorrelationId = "amqp-correlation" },
+            ApplicationProperties = new ApplicationProperties()
+        };
+        message.ApplicationProperties["x-origin"] = "audit";
+        if (deduplicationKey is not null)
+            message.ApplicationProperties["spool-deduplication-key"] = deduplicationKey;
+        return message;
+    }
+
+    private static int GetLoopbackPort()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try { return ((IPEndPoint)listener.LocalEndpoint).Port; }
+        finally { listener.Stop(); }
+    }
+
+    private static async Task<string> RunCommandAsync(string executable, params string[] arguments)
+    {
+        var start = new ProcessStartInfo(executable)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        foreach (var argument in arguments)
+            start.ArgumentList.Add(argument);
+        using var process = Process.Start(start)!;
+        var output = process.StandardOutput.ReadToEndAsync();
+        var error = process.StandardError.ReadToEndAsync();
+        using var deadline = new CancellationTokenSource(AmqpTimeout);
+        try
+        {
+            await process.WaitForExitAsync(deadline.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            if (!process.HasExited)
+                process.Kill();
+            await process.WaitForExitAsync();
+            throw;
+        }
+        Assert.True(process.ExitCode == 0, await error);
+        return await output;
+    }
+
+    private sealed class AmqpFactAttribute : FactAttribute
+    {
+        public AmqpFactAttribute()
+        {
+            if (!(OperatingSystem.IsMacOS() || OperatingSystem.IsLinux()))
+                Skip = "The broker control socket requires Unix.";
+            else if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SPOOL_AMQP_INTEGRATION_BINARY")))
+                Skip = "Set SPOOL_AMQP_INTEGRATION_BINARY to the broker built with experimental-amqp.";
+        }
+    }
+}

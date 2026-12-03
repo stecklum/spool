@@ -28,6 +28,29 @@ fn local_filter() -> EnvFilter {
     })
 }
 
+#[cfg(all(unix, feature = "experimental-amqp"))]
+struct ProtocolLogFilter;
+
+#[cfg(all(unix, feature = "experimental-amqp"))]
+impl<S: tracing::Subscriber> Layer<S> for ProtocolLogFilter {
+    fn event_enabled(
+        &self,
+        event: &tracing::Event<'_>,
+        _: tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        use tracing_log::NormalizeEvent as _;
+
+        // The log bridge can carry the actual library target as a field.
+        // Protocol diagnostics may contain credentials or message contents.
+        let normalized = event.normalized_metadata();
+        let target = normalized
+            .as_ref()
+            .unwrap_or_else(|| event.metadata())
+            .target();
+        !(target == "ntex" || target.starts_with("ntex_") || target.starts_with("ntex::"))
+    }
+}
+
 pub struct Telemetry {
     pub trace_provider: SdkTracerProvider,
     pub meter_provider: SdkMeterProvider,
@@ -105,8 +128,10 @@ pub(crate) fn init_for_config(
             .with_filter(filter_fn(|metadata| {
                 !metadata.target().starts_with("opentelemetry")
             }));
-    tracing_subscriber::registry()
-        .with(local_filter())
+    let subscriber = tracing_subscriber::registry().with(local_filter());
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    let subscriber = subscriber.with(ProtocolLogFilter);
+    subscriber
         .with(tracing_subscriber::fmt::layer())
         .with(
             signals.then(|| {
