@@ -855,7 +855,7 @@ async fn resources(
     State(state): State<Console>,
     headers: HeaderMap,
     Query(query): Query<CatalogQuery>,
-) -> Result<Json<Value>, AdminError> {
+) -> Result<Json<inspect::catalog::CatalogPage>, AdminError> {
     let (_, _, grants) = state.identify(&headers, false, true)?;
     if query.namespace.as_deref().is_some_and(|ns| !valid_name(ns))
         || query
@@ -873,59 +873,12 @@ async fn resources(
         grants.require(Role::Viewer, Some(namespace))?;
     }
     let allowed = grants.allowed_namespaces(Role::Viewer)?;
-    Ok(Json(state.shared.reader.read(move|db|{
-        let db = db.transaction()?;
-        let sql=match query.kind {
-            ResourceKind::Namespace=>"SELECT name,name,NULL,name FROM namespaces
-                WHERE name>?3 AND ?1 IS NULL AND ?2 IS NULL
-                AND (?4 IS NULL OR name IN (SELECT value FROM json_each(?4))) ORDER BY name LIMIT 101",
-            ResourceKind::Queue=>"SELECT namespace,name,NULL,namespace||'/'||name FROM queues
-                WHERE (?1 IS NULL OR namespace=?1) AND ?2 IS NULL AND namespace||'/'||name>?3
-                AND (?4 IS NULL OR namespace IN (SELECT value FROM json_each(?4))) ORDER BY namespace||'/'||name LIMIT 101",
-            ResourceKind::Topic=>"SELECT namespace,name,NULL,namespace||'/'||name FROM topics
-                WHERE (?1 IS NULL OR namespace=?1) AND ?2 IS NULL AND namespace||'/'||name>?3
-                AND (?4 IS NULL OR namespace IN (SELECT value FROM json_each(?4))) ORDER BY namespace||'/'||name LIMIT 101",
-            ResourceKind::Subscription=>"SELECT namespace,name,topic_name,namespace||'/'||topic_name||'/'||name FROM subscriptions
-                WHERE (?1 IS NULL OR namespace=?1) AND (?2 IS NULL OR topic_name=?2)
-                AND (?4 IS NULL OR namespace IN (SELECT value FROM json_each(?4)))
-                AND namespace||'/'||topic_name||'/'||name>?3 ORDER BY namespace||'/'||topic_name||'/'||name LIMIT 101",
-        };
-        let mut rows=db.prepare(sql)?.query_map(params![query.namespace,query.topic,query.after.unwrap_or_default(),allowed],|row|{
-            Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<String>>(2)?,row.get::<_,String>(3)?))
-        })?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let next=if rows.len()==101 { rows.pop();rows.last().map(|row|row.3.clone()) }else{None};
-        let mut items=rows.iter().map(|(namespace,name,topic,_)|{
-            let filters=if let Some(topic)=&topic{
-                db.prepare("SELECT pattern FROM subscription_filters WHERE namespace=?1 AND topic_name=?2
-                    AND subscription_name=?3 ORDER BY position")?.query_map(params![namespace,topic,name],|row|row.get::<_,String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-            }else{Vec::new()};
-            Ok(json!({"kind":query.kind.label(),"namespace":namespace,"name":name,"topic":topic,"filters":filters}))
-        }).collect::<rusqlite::Result<Vec<_>>>()?;
-        let sampled_at = if query.counts {
-            let counts = rows.into_iter().map(|(namespace, name, topic, _)| {
-                let scope = match query.kind {
-                    ResourceKind::Namespace => Scope { namespace: Some(namespace), ..Scope::default() },
-                    ResourceKind::Subscription => Scope { namespace: Some(namespace), kind: Some("subscription".into()), name: topic, subscription: Some(name) },
-                    kind => Scope { namespace: Some(namespace), kind: Some(kind.label().into()), name: Some(name), subscription: None },
-                };
-                inspect::catalog_counts(&db, &scope)
-            }).collect::<rusqlite::Result<Vec<_>>>();
-            match counts {
-                Ok(counts) => {
-                    for (item, count) in items.iter_mut().zip(counts) {
-                        item["counts"] = count;
-                    }
-                    Some(now_ms())
-                }
-                Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) => None,
-                Err(error) => return Err(error),
-            }
-        } else {
-            None
-        };
-        Ok(json!({"items":items,"nextAfter":next,"sampledAtMs":sampled_at}))
-    }).await?))
+    let page = state
+        .shared
+        .reader
+        .read(move |db| inspect::catalog::read(db, query, allowed))
+        .await?;
+    Ok(Json(page))
 }
 
 #[derive(Deserialize)]

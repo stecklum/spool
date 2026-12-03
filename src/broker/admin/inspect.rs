@@ -12,6 +12,8 @@ use tokio::sync::Semaphore;
 
 use super::{AdminError, now_ms, valid_name};
 
+pub(super) mod catalog;
+
 #[derive(Clone)]
 pub(super) struct Reader {
     path: PathBuf,
@@ -437,21 +439,4 @@ pub(super) fn counts(db: &Connection, scope: &Scope) -> rusqlite::Result<Value> 
           "ready":row.get::<_,i64>(5)?,"delayed":row.get::<_,i64>(6)?,
           "expiredLeases":row.get::<_,i64>(7)?,"ttlDue":row.get::<_,i64>(8)?}))
       })
-}
-
-pub(super) fn catalog_counts(db: &Connection, scope: &Scope) -> rusqlite::Result<Value> {
-    let mut values = Vec::new();
-    let conditions = scope.conditions("d", &mut values);
-    db.query_row(
-        &format!(
-            "SELECT
-            (SELECT count(*) FROM deliveries d WHERE d.state='available'{conditions}) +
-            (SELECT count(*) FROM deliveries d WHERE d.state='leased'{conditions}),
-            (SELECT count(*) FROM deliveries d WHERE d.state='dead_lettered'{conditions}
-             AND NOT EXISTS (SELECT 1 FROM admin_redrives r
-              WHERE r.source_delivery=d.id AND r.removed_at_ms IS NOT NULL))"
-        ),
-        rusqlite::params_from_iter(values),
-        |row| Ok(json!({"pending": row.get::<_, i64>(0)?, "deadLettered": row.get::<_, i64>(1)?})),
-    )
 }
