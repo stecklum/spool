@@ -37,7 +37,7 @@ docker run -d --name spool --stop-timeout 60 \
   --mount "type=bind,source=$PWD/config,target=/etc/spool,readonly" \
   --mount "type=bind,source=$PWD/control,target=/run/spool-control" \
   --mount "type=bind,source=$PWD/secrets,target=/run/spool-secrets" \
-  tstecklum/spool:1.0.0-rc.2
+  tstecklum/spool:1.0.0-rc.3
 
 curl --fail --retry 10 --retry-connrefused --retry-delay 1 \
   http://127.0.0.1:3000/livez

@@ -165,6 +165,10 @@ impl Statistics {
         targets: Vec<monitoring::Target>,
         shutdown: CancellationToken,
     ) -> Result<(), StoreError> {
+        tracing::info!(
+            monitoring_targets = targets.len(),
+            "Broker statistics sampling started"
+        );
         let targets: Arc<[monitoring::Target]> = targets.into();
         self.sample_loop(shutdown, move |shutdown| {
             let path = path.clone();
@@ -198,6 +202,7 @@ impl Statistics {
         let state = self.0.expect("enabled statistics sampler");
         let mut ticks = interval(INTERVAL);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut failures = 0_u64;
         loop {
             tokio::select! {
                 biased;
@@ -220,10 +225,33 @@ impl Statistics {
                             sampled_at,
                             targets,
                         }));
+                    if failures > 0 {
+                        tracing::info!(
+                            failed_samples = failures,
+                            "Broker statistics sampling recovered"
+                        );
+                        failures = 0;
+                    }
                 }
-                Err(_) => tracing::warn!(
-                    "broker statistics sampling failed; retaining the previous snapshot"
-                ),
+                Err(error) => {
+                    if failures == 0 {
+                        let reason = match error {
+                            StoreError::NamespaceNotFound
+                            | StoreError::TargetNotFound
+                            | StoreError::TopicNotFound => "target_unavailable",
+                            StoreError::StatisticsInterrupted => "sampling_interrupted",
+                            StoreError::Read(error)
+                                if error.sqlite_error_code()
+                                    == Some(rusqlite::ErrorCode::OperationInterrupted) =>
+                            {
+                                "sampling_interrupted"
+                            }
+                            _ => "storage_read_failed",
+                        };
+                        tracing::warn!(reason, "Broker statistics sampling failed");
+                    }
+                    failures += 1;
+                }
             }
         }
     }

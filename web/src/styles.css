@@ -142,9 +142,17 @@ tbody tr:hover { background: #f8fbfb; }
 .page-count { margin-inline-end: auto; color: var(--muted); font-size: .79rem; }
 .state { display: inline-flex; align-items: center; gap: .38rem; padding: .23rem .48rem; background: #eef2f5; color: #3a5261; font-size: .76rem; font-weight: 650; border-radius: 4px; white-space: nowrap; text-transform: capitalize; }
 .state span { width: .38rem; height: .38rem; border-radius: 50%; background: currentColor; }
-.state.active, .state.completed, .state.ready, .state.info { background: #e5f4ed; color: #176145; }
+.state.active, .state.completed, .state.ready, .state.info, .state.valid, .state.fresh { background: #e5f4ed; color: #176145; }
 .state.dead_lettered, .state.revoked, .state.error, .state.ttl_due { background: #fae9eb; color: #952e38; }
-.state.delayed, .state.warn, .state.expired_lease { background: #fff0d4; color: #79500e; }
+.state.delayed, .state.warn, .state.expired_lease, .state.expired, .state.attempts_exhausted, .state.no_policy, .state.stale, .state.unavailable { background: #fff0d4; color: #79500e; }
+.sample-time { margin: .55rem 0 0; font-size: .82rem; color: var(--muted); overflow-wrap: anywhere; }
+.data-panel > .sample-time, .data-panel > .filter-summary { margin-inline: 1rem; }
+.delivery-breakdown { display: flex; flex-wrap: wrap; gap: .45rem 1.4rem; margin: .85rem 0 0; font-size: .85rem; }
+.delivery-breakdown div, .statistics-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: .45rem; }
+.delivery-breakdown dt, .statistics-status p { color: var(--muted); }
+.delivery-breakdown dd { margin: 0; font-weight: 650; font-variant-numeric: tabular-nums; }
+.statistics-status { margin-top: .55rem; }
+.audit-filters { justify-content: flex-start; }
 .empty { padding: 2.3rem 1rem; text-align: center; color: #537783; }
 .empty p { margin-top: .5rem; font-size: .86rem; }
 .notice { padding: .72rem .8rem; border: 1px solid #f3c7c9; border-radius: 7px; background: #fcecef; color: #892539; display: flex; gap: .55rem; align-items: start; font-size: .85rem; overflow-wrap: anywhere; }

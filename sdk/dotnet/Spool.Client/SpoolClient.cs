@@ -86,7 +86,7 @@ public sealed class SpoolClient : ISpoolClient
                 if (messages.Select(message => message.DeliveryId).Distinct(StringComparer.Ordinal).Count() != messages.Count)
                     throw new JsonException();
                 return messages;
-            }, cancellationToken);
+            }, cancellationToken, longPoll: wait > 0);
     }
 
     public Task CompleteAsync(LeaseHandle lease, CancellationToken cancellationToken = default) =>

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Collections.Concurrent;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
@@ -90,6 +91,26 @@ public sealed class BrokerIntegrationTests
         Assert.Equal(2ul, recovered.AttemptCount);
         await consumer.CompleteAsync(recovered.Lease);
         Assert.Empty(await consumer.ReceiveAsync(Queue, new()));
+
+        using (var parent = new Activity("sdk-trace-test").SetIdFormat(ActivityIdFormat.W3C).Start())
+        {
+            var requests = new ConcurrentQueue<Activity>();
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = source => source.Name == "System.Net.Http",
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+                ActivityStopped = activity =>
+                {
+                    if (activity.TraceId == parent.TraceId && activity.OperationName == "System.Net.Http.HttpRequestOut")
+                        requests.Enqueue(activity);
+                }
+            };
+            ActivitySource.AddActivityListener(listener);
+            Assert.Empty(await consumer.ReceiveAsync(Queue, new ReceiveOptions { Wait = TimeSpan.FromMilliseconds(50) }));
+            Assert.Empty(requests);
+            Assert.Empty(await consumer.ReceiveAsync(Queue, new()));
+            Assert.Single(requests);
+        }
 
         var publisher = new MessagePublisher(producer);
         var eventReceipt = await publisher.PublishJsonAsync(PublishTarget.Topic("events"), "jobs.requested", new { jobId = 54 });

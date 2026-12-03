@@ -140,6 +140,11 @@ impl Access {
                 let revision = store.save_access_policy(expected, &document, &next, &audit)?;
                 next.revision = revision;
                 active.send_replace(Arc::new(next));
+                tracing::info!(
+                    revision,
+                    previous_revision = expected,
+                    "Broker access policy applied"
+                );
                 Ok((revision, false))
             })
             .await

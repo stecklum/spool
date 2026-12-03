@@ -16,6 +16,67 @@ use super::*;
 const WAIT: Duration = Duration::from_secs(10);
 const TOKEN: &str = "aabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccdd";
 
+#[test]
+fn managed_instance_waits_for_cleanup_after_reload_or_shutdown() {
+    use std::{
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+    use tokio::sync::oneshot;
+
+    for stop_broker in [false, true] {
+        let shutdown = CancellationToken::new();
+        let (updates, mut active) = watch::channel(0);
+        let (started, mut running) = oneshot::channel();
+        let (finish_cleanup, cleanup) = oneshot::channel();
+        let change = wait_change(&mut active, &shutdown, |version| *version == 2);
+        let mut instance = pin!(run_managed_instance(&shutdown, change, |stop| {
+            started.send(stop.clone()).unwrap();
+            async move {
+                stop.cancelled().await;
+                cleanup.await.unwrap();
+                Ok(())
+            }
+        }));
+        let mut context = Context::from_waker(Waker::noop());
+
+        assert!(instance.as_mut().poll(&mut context).is_pending());
+        let stop = running.try_recv().unwrap();
+        updates.send_replace(1);
+        assert!(instance.as_mut().poll(&mut context).is_pending());
+        assert!(!stop.is_cancelled());
+
+        if stop_broker {
+            shutdown.cancel();
+        } else {
+            updates.send_replace(2);
+        }
+        assert!(instance.as_mut().poll(&mut context).is_pending());
+        assert!(stop.is_cancelled());
+
+        finish_cleanup.send(()).unwrap();
+        assert!(matches!(
+            instance.as_mut().poll(&mut context),
+            Poll::Ready(Ok(ControlFlow::Continue(())))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn managed_instance_returns_completion_and_failure() {
+    use std::future::{pending, ready};
+
+    let shutdown = CancellationToken::new();
+    let completed = run_managed_instance(&shutdown, pending(), |_| ready(Ok(()))).await;
+    assert!(matches!(completed, Ok(ControlFlow::Break(()))));
+
+    let failed = run_managed_instance(&shutdown, pending(), |_| {
+        ready(Err(StoreError::WorkerStopped))
+    })
+    .await;
+    assert!(matches!(failed, Err(StoreError::WorkerStopped)));
+}
+
 struct Runtime {
     shutdown: CancellationToken,
     task: tokio::task::JoinHandle<Result<(), ComponentError>>,

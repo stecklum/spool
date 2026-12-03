@@ -245,6 +245,7 @@ pub(in crate::broker) struct Redriven {
     pub delivery: i64,
     pub existing: bool,
     pub removed: bool,
+    pub removed_now: bool,
 }
 
 pub(in crate::broker) enum RedriveOutcome {
@@ -368,6 +369,7 @@ fn redrive_on(
             delivery,
             existing: receipt.is_none(),
             removed: removed || removing,
+            removed_now: removing,
         }),
         receipt,
     ))

@@ -1,7 +1,11 @@
-use std::{collections::HashSet, error::Error, io, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashSet, error::Error, future::Future, io, ops::ControlFlow, path::PathBuf,
+    sync::Arc,
+};
 
 use tokio::{
     net::TcpListener,
+    sync::watch,
     task::{JoinError, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
@@ -27,11 +31,11 @@ use super::{
 type ComponentError = Box<dyn Error + Send + Sync>;
 type ComponentResult = (&'static str, Result<(), ComponentError>);
 
-pub(crate) async fn run_broker() -> Result<(), ComponentError> {
-    match std::env::var("SPOOL_AUTH_CONFIG") {
-        Ok(path) => return run_target_deployment(PathBuf::from(path)).await,
-        Err(std::env::VarError::NotPresent) => {}
-        Err(error) => return Err(error.into()),
+pub(crate) async fn run_broker(
+    auth: Option<super::access::AccessConfig>,
+) -> Result<(), ComponentError> {
+    if let Some(auth) = auth {
+        return run_target_deployment(auth).await;
     }
     let admin = AdminSettings::from_env()?;
     let database =
@@ -56,16 +60,15 @@ pub(crate) async fn run_broker() -> Result<(), ComponentError> {
 }
 
 #[cfg(not(unix))]
-async fn run_target_deployment(_path: PathBuf) -> Result<(), ComponentError> {
+async fn run_target_deployment(_auth: super::access::AccessConfig) -> Result<(), ComponentError> {
     Err(io::Error::other("SPOOL_AUTH_CONFIG requires Unix control socket support").into())
 }
 
 #[cfg(unix)]
-async fn run_target_deployment(path: PathBuf) -> Result<(), ComponentError> {
-    use super::access::AccessConfig;
+async fn run_target_deployment(auth: super::access::AccessConfig) -> Result<(), ComponentError> {
     use crate::config::TargetNetwork;
 
-    let auth = Arc::new(AccessConfig::load(&path)?);
+    let auth = Arc::new(auth);
     let network = TargetNetwork::from_env()?;
     if let Some(management) = &auth.management {
         network.validate_listener(management.bind_addr)?;
@@ -110,7 +113,10 @@ async fn serve_target(
     use super::{access::Access, control};
 
     let access = Access::start(store.clone(), auth.clone()).await?;
-    let control = control::Listener::bind(&auth.control.socket, &auth.control.allowed_uids)?;
+    if access.snapshot().revision == 0 {
+        tracing::info!("Broker is waiting for its first access policy");
+    }
+    let control = control::Listener::bind(&auth.control.socket, &auth.control.allowed_uids).await?;
     let settings = auth
         .management
         .as_ref()
@@ -129,7 +135,7 @@ async fn serve_target(
     let configuration = Configuration::start_target(persisted, store.clone(), outbound).await?;
 
     let data_listener = TcpListener::bind(network.bind_addr).await?;
-    let health = Health::default();
+    let health = Health::with_policy(access.subscribe());
     let meter = super::metrics::meter();
     let _channel_gauge = store.observe_channel(&meter);
     let _ready_gauge = health.observe(&meter, shutdown.clone());
@@ -160,7 +166,8 @@ async fn serve_target(
                     version: env!("CARGO_PKG_VERSION"),
                 },
             )
-            .await?;
+            .await?
+            .with_statistics(statistics.clone());
             let router = api::target::management(
                 store.clone(),
                 access.clone(),
@@ -393,7 +400,8 @@ async fn serve_broker(
                     version: env!("CARGO_PKG_VERSION"),
                 },
             )
-            .await?,
+            .await?
+            .with_statistics(statistics.clone()),
         ),
         None => None,
     };
@@ -495,24 +503,22 @@ async fn serve_broker(
 async fn run_managed_statistics(
     statistics: Statistics,
     path: PathBuf,
-    mut active: tokio::sync::watch::Receiver<Arc<Active>>,
+    mut active: watch::Receiver<Arc<Active>>,
     shutdown: CancellationToken,
 ) -> Result<(), ComponentError> {
     while !shutdown.is_cancelled() {
         let targets = active.borrow_and_update().monitoring.clone();
         statistics.set_enabled(targets.is_some());
         if let Some(targets) = targets {
-            let local = shutdown.child_token();
-            let work = statistics
-                .clone()
-                .run(path.clone(), targets.clone(), local.clone());
-            tokio::pin!(work);
-            tokio::select! {
-                result = &mut work => { result?; break; },
-                _ = wait_change(&mut active, &shutdown, |settings| settings.monitoring.as_ref() != Some(&targets)) => {
-                    local.cancel();
-                    work.await?;
-                }
+            let change = wait_change(&mut active, &shutdown, |settings| {
+                settings.monitoring.as_ref() != Some(&targets)
+            });
+            let exit = run_managed_instance(&shutdown, change, |stop| {
+                statistics.clone().run(path.clone(), targets.clone(), stop)
+            })
+            .await?;
+            if exit.is_break() {
+                break;
             }
         } else {
             wait_change(&mut active, &shutdown, |settings| {
@@ -526,7 +532,7 @@ async fn run_managed_statistics(
 
 async fn run_managed_webhook(
     store: MessageStoreHandle,
-    mut active: tokio::sync::watch::Receiver<Arc<Active>>,
+    mut active: watch::Receiver<Arc<Active>>,
     shutdown: CancellationToken,
     scoped: bool,
 ) -> Result<(), ComponentError> {
@@ -542,16 +548,18 @@ async fn run_managed_webhook(
             } else {
                 prepare_webhook(&store, binding.clone()).await?
             };
-            let local = shutdown.child_token();
-            let work = adapter.run(local.clone());
-            tokio::pin!(work);
-            tokio::select! {
-                result = &mut work => { result?; break; },
-                _ = wait_change(&mut active, &shutdown, |settings| settings.webhook.as_ref().is_none_or(|next|
-                    next.namespace()!=binding.namespace() || next.target()!=binding.target() || next.endpoint()!=binding.endpoint())) => {
-                    local.cancel();
-                    work.await?;
-                }
+            let change = wait_change(&mut active, &shutdown, |settings| {
+                settings.webhook.as_ref().is_none_or(|next| {
+                    next.namespace() != binding.namespace()
+                        || next.target() != binding.target()
+                        || next.endpoint() != binding.endpoint()
+                })
+            });
+            if run_managed_instance(&shutdown, change, |stop| adapter.run(stop))
+                .await?
+                .is_break()
+            {
+                break;
             }
         } else {
             wait_change(&mut active, &shutdown, |settings| {
@@ -563,10 +571,31 @@ async fn run_managed_webhook(
     Ok(())
 }
 
-async fn wait_change(
-    active: &mut tokio::sync::watch::Receiver<Arc<Active>>,
+async fn run_managed_instance<F>(
     shutdown: &CancellationToken,
-    differs: impl Fn(&Active) -> bool,
+    change: impl Future<Output = ()>,
+    start: impl FnOnce(CancellationToken) -> F,
+) -> Result<ControlFlow<()>, StoreError>
+where
+    F: Future<Output = Result<(), StoreError>>,
+{
+    let local = shutdown.child_token();
+    let work = start(local.clone());
+    tokio::pin!(work);
+    tokio::select! {
+        result = &mut work => result.map(|()| ControlFlow::Break(())),
+        _ = change => {
+            local.cancel();
+            work.await?;
+            Ok(ControlFlow::Continue(()))
+        }
+    }
+}
+
+async fn wait_change<T>(
+    active: &mut watch::Receiver<T>,
+    shutdown: &CancellationToken,
+    differs: impl Fn(&T) -> bool,
 ) {
     loop {
         tokio::select! {
@@ -609,6 +638,12 @@ async fn supervise(
         _ = shutdown.cancelled() => None,
         result = components.join_next() => result.and_then(|result| component_error(result, !shutdown.is_cancelled())),
     };
+    let reason = if first_error.is_some() {
+        "component_failure"
+    } else {
+        "shutdown_requested"
+    };
+    tracing::info!(reason, "Broker shutdown started");
     shutdown.cancel();
     while let Some(result) = components.join_next().await {
         let failure = component_error(result, false);

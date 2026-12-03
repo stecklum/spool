@@ -154,7 +154,8 @@ function Console({ session, refresh, sessionError }: {
         {page === 'diagnostics' && <TelemetryView />}
         {page === 'retention' && <RetentionView auth={auth} />}
         {page === 'configuration' && <ConfigurationView auth={auth} managedPolicy={session.managedPolicy} />}
-        {page === 'access' && <AccessView auth={auth} managedPolicy={session.managedPolicy} canIssueKeys={session.canIssueKeys} />}
+        {page === 'access' && <AccessView auth={auth} managedPolicy={session.managedPolicy} canIssueKeys={session.canIssueKeys}
+          keyTtlSeconds={session.keyTtlSeconds} />}
         {page === 'audit' && <AuditView />}
       </main>
     </div>

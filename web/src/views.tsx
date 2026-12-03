@@ -1,11 +1,11 @@
-import { lazy, Suspense, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { lazy, Suspense, useMemo, useState, type FormEvent } from 'react'
 import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Box, ChevronRight, Clock3, Copy, Gauge, GitBranch, Layers3, ListTodo, Plus, Radio, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Trash2, TriangleAlert } from 'lucide-react'
-import { activity, backlog, httpTraffic, latency, settlements, throughput } from './series'
+import { activity, backlog, httpTraffic, latency, settlements, throughput, waitLatency } from './series'
 import { Button, Empty, Field, LiveStatus, Metric, Modal, Notice, Pager, Refresh, Status } from './components'
 import {
   type History, type Item, type Kind, type Message,
   type Page, type Point, type Resource, type Scope,
-  canAccess, namespacesWithRole, useLoad, useLive, path, request, scopeFor, timestamp, type Auth,
+  canAccess, namespacesWithRole, useLoad, useLive, useRefreshInterval, path, request, scopeFor, timestamp, number, type Auth,
 } from './api'
 
 const Chart = lazy(() => import('./charts'))
@@ -14,10 +14,11 @@ const rangeChoices = [[15, '15 minutes'], [60, '1 hour'], [360, '6 hours'], [144
 const chartGroups = {
   Traffic: [
     { title: 'Message throughput', description: 'Published, received and completed per second', series: throughput },
-    { title: 'HTTP & webhook traffic', description: 'Requests, rejections and delivery attempts per second', series: httpTraffic },
+    { title: 'HTTP & webhook traffic', description: 'Requests and delivery attempts per second. API excludes Receive and health probes.', series: httpTraffic },
   ],
   Storage: [
-    { title: 'HTTP & storage latency', description: 'Estimated p95, in milliseconds', series: latency },
+    { title: 'API & storage latency', description: 'Estimated p95 in milliseconds, excluding Receive and health probes', series: latency },
+    { title: 'Receive & probe latency', description: 'Estimated p95 in milliseconds. Receive includes time waiting for a delivery.', series: waitLatency },
     { title: 'Storage pressure', description: 'Channel occupancy, including reserved capacity',
       series: [{ key: 'storage.channel.used', label: 'Slots in use' }] },
   ],
@@ -52,7 +53,7 @@ export function Dashboard({ live }: { live: Live }) {
   const [minutes, setMinutes] = useState(15)
   const [group, setGroup] = useState<keyof typeof chartGroups>('Traffic')
   const series = useSeries({}, live, minutes)
-  const metric = live.sample?.global?.values
+  const metric = live.status === 'live' ? live.sample?.global?.values : undefined
   const ready = live.status === 'live' ? live.sample?.ready : undefined
   const HealthIcon = ready === false ? TriangleAlert : Activity
   return <>
@@ -68,9 +69,12 @@ export function Dashboard({ live }: { live: Live }) {
     <div className="metrics-grid metric-band" aria-label="Broker metrics">
       <Metric label="Published" value={metric?.['messages.created/s']} unit="/s" icon={<ArrowUpRight size={17} />} />
       <Metric label="Completed" value={metric?.['deliveries.completed/s']} unit="/s" icon={<ShieldCheck size={17} />} />
-      <Metric label="HTTP p95" value={metric?.['http.request.duration.p95Ms']} unit="ms" icon={<Clock3 size={17} />} />
+      <Metric label="API p95" value={metric?.['http.operation.duration.p95Ms']} unit="ms" icon={<Clock3 size={17} />} />
       <Metric label="Storage channel" value={metric?.['storage.channel.used']} unit="/ 32" icon={<Layers3 size={17} />} />
     </div>
+    <p className="sample-time">{live.sample?.global ? `Metrics sampled ${timestamp(live.sample.global.timeMs)}`
+      : live.points.length ? `Metrics unavailable. Last sample ${timestamp(live.points.at(-1)?.timeMs)}.`
+        : 'Waiting for a broker metrics sample.'}{live.status === 'stale' && ' · Stream interrupted'}</p>
     <section className="telemetry-area" aria-label="Broker telemetry">
       <div className="section-toolbar">
         <div className="segmented" role="group" aria-label="Telemetry category">
@@ -123,7 +127,8 @@ function ResourceCatalog({ kind, auth, namespace }: { kind: Kind; auth: Auth; na
   const [cursors, setCursors] = useState<string[]>([])
   const [editor, setEditor] = useState<{ resource: Resource; mode: 'create' | 'update' | 'delete' }>()
   const [message, setMessage] = useState('')
-  const list = useLoad<Page<Resource>>(path('/resources', { kind, namespace, after: cursors.at(-1) }))
+  const list = useLoad<Page<Resource>>(path('/resources', { kind, namespace, after: cursors.at(-1), counts: 'true' }))
+  useRefreshInterval(list.refresh, 15_000, !editor)
   const namespaces = useLoad<Page<Resource>>(kind === 'namespace' ? null : '/resources?kind=namespace')
   const [title, description] = groups[kind]
   const ResourceIcon = resourceIcons[kind]
@@ -152,7 +157,8 @@ function ResourceCatalog({ kind, auth, namespace }: { kind: Kind; auth: Auth; na
       </form>}
       {list.loading ? <Empty text="Loading resources…" /> : list.data?.items.length ? <div className="table-wrap">
         <table><thead><tr><th>Name</th>{kind !== 'namespace' && <th>Namespace</th>}
-          {kind === 'subscription' && <><th>Topic</th><th>Filters</th></>}<th>Actions</th></tr></thead>
+          {kind === 'subscription' && <><th>Topic</th><th>Filters</th></>}
+          <th>Pending</th><th>Dead letters</th><th>Actions</th></tr></thead>
           <tbody>{list.data.items.map(resource => {
             const url = resource.kind === 'namespace' ? resourceLink('queue', resource.name)
               : resourceLink(kind, resource.namespace, resource.name, resource.topic, namespace)
@@ -161,6 +167,8 @@ function ResourceCatalog({ kind, auth, namespace }: { kind: Kind; auth: Auth; na
               <td><a className="table-link" href={url}><ResourceIcon size={16} aria-hidden />{resource.name}</a></td>
               {kind !== 'namespace' && <td className="mono">{resource.namespace}</td>}
               {kind === 'subscription' && <><td>{resource.topic}</td><td>{resource.filters.join(', ')}</td></>}
+              <td>{resource.counts ? number.format(resource.counts.pending) : '—'}</td>
+              <td>{resource.counts ? number.format(resource.counts.deadLettered) : '—'}</td>
               <td><div className="row-actions">
                 <a className="button ghost" href={url}>{kind === 'namespace' ? 'Browse queues' : 'Inspect'} <ArrowUpRight size={14} aria-hidden /></a>
                 {canManage && kind === 'subscription' && <Button variant="ghost" onClick={() => setEditor({ resource, mode: 'update' })}>Edit filters</Button>}
@@ -169,6 +177,9 @@ function ResourceCatalog({ kind, auth, namespace }: { kind: Kind; auth: Auth; na
             </tr>
           })}</tbody></table>
       </div> : !list.error && <Empty text={namespace ? `No ${title.toLowerCase()} in ${namespace}.` : `No ${title.toLowerCase()} yet.`} />}
+      {!!list.data?.items.length && <p className="sample-time">{list.data.sampledAtMs != null
+        ? `${list.error ? 'Last available snapshot' : 'Delivery totals sampled'} ${timestamp(list.data.sampledAtMs)}`
+        : 'Delivery totals unavailable for this page.'}</p>}
       {(list.data || cursors.length > 0) && <Pager cursors={cursors} next={list.data?.nextAfter} update={setCursors}
         loading={list.loading || list.refreshing} count={list.data?.items.length} />}
     </section>
@@ -226,7 +237,13 @@ function ResourceDetail({ resource, auth, listNamespace }: { resource: Resource;
   const live = useLive(scope)
   const [minutes, setMinutes] = useState(15)
   const series = useSeries(scope, live, minutes)
-  const counts = live.sample?.target
+  const counts = live.status === 'live' && live.sample?.targetStatus === 'fresh' ? live.sample.target : undefined
+  if (live.sample?.targetStatus === 'missing') return <>
+    <div className="page-heading"><h1>{resource.name}</h1>
+      <a className="button secondary" href={resourceLink(resource.kind, listNamespace)}>Back to {groups[resource.kind][0].toLowerCase()}</a>
+    </div>
+    <Empty text={`This ${resource.kind} no longer exists in ${resource.namespace}.`} />
+  </>
   return <>
     <nav className="resource-path" aria-label="Resource path">
       <a href={resourceLink(resource.kind, listNamespace)}>{groups[resource.kind][0]}</a>
@@ -250,18 +267,27 @@ function ResourceDetail({ resource, auth, listNamespace }: { resource: Resource;
     <div className="metrics-grid metric-band" aria-label="Delivery totals">
       <Metric label="Pending" value={counts?.pending} icon={<Layers3 size={17} />} />
       <Metric label="Ready" value={counts?.ready} icon={<Gauge size={17} />} />
-      <Metric label="Leased" value={counts?.leased} icon={<Clock3 size={17} />} />
+      <Metric label="Stored as leased" value={counts?.leased} icon={<Clock3 size={17} />} />
       <Metric label="Dead letters" value={counts?.deadLettered} icon={<Radio size={17} />} />
     </div>
+    <dl className="delivery-breakdown" aria-label="Delivery lifecycle totals">
+      {([['Delayed retry', 'delayed'], ['Expired leases', 'expiredLeases'], ['TTL due', 'ttlDue'], ['Completed', 'completed']] as const)
+        .map(([label, key]) => <div key={key}><dt>{label}</dt><dd>{counts?.[key] == null ? '—' : number.format(counts[key]!)}</dd></div>)}
+    </dl>
+    <p className="sample-time">{counts ? `Counts sampled ${timestamp(live.sample?.targetAtMs)}`
+      : live.points.length ? `Counts unavailable. Last sample ${timestamp(live.points.at(-1)?.timeMs)}.`
+        : live.sample?.targetStatus === 'unavailable' ? 'The broker could not sample this resource.' : 'Waiting for a resource sample.'}
+      {' · Pending includes all deliveries stored as available or leased.'}</p>
     <section className="telemetry-area" aria-label="Resource telemetry">
       <div className="section-toolbar">
         <h2>Delivery activity</h2>
         <div className="heading-actions"><LiveStatus status={live.status} /><Range minutes={minutes} change={setMinutes} /></div>
       </div>
       {series.error && <Notice message="Historical samples are temporarily unavailable." />}
+      {live.sample?.targetHistoryEnabled === false && <p className="sample-time">History collection is off for this resource. New samples appear while this view is open.</p>}
       <Suspense fallback={<Empty text="Loading diagrams…" />}><div className="chart-grid resource-charts">
-        <Chart title="Backlog over time" description="Pending, ready, leased and dead-lettered deliveries" series={backlog} {...series} />
-        <Chart title="Oldest pending delivery" description="Time since acceptance in milliseconds" series={oldest} {...series} />
+        <Chart title="Backlog over time" description="Pending, ready, stored leases and visible dead letters" series={backlog} {...series} cadence={series.cadence ?? 15000} />
+        <Chart title="Oldest pending delivery" description="Time since acceptance in milliseconds, when pending deliveries exist" series={oldest} {...series} cadence={series.cadence ?? 15000} />
       </div></Suspense>
     </section>
     <Messages scope={scope} auth={auth} />
@@ -293,11 +319,16 @@ export function DeadLetters({ auth, params }: { auth: Auth; params: URLSearchPar
 }
 
 const emptyFilters = { subject: '', id: '', state: '', from: '', to: '' }
-const deliveryStates = ['ready', 'delayed', 'available', 'leased', 'expired_lease', 'completed', 'dead_lettered', 'ttl_due']
+const deliveryStates: Record<string, string> = {
+  ready: 'Ready now', delayed: 'Delayed retry', available: 'Stored as available', leased: 'Stored as leased',
+  expired_lease: 'Expired lease', completed: 'Completed', dead_lettered: 'Dead lettered', ttl_due: 'TTL due',
+  attempts_exhausted: 'Attempts exhausted',
+}
 const dateResult = (value: string) => value ? new Date(value).getTime() : undefined
 const redriveLimit = 100
 type RedriveResult = {
-  sourceDeliveryId: string; status: 'created' | 'existing' | 'missing' | 'not_dead_lettered'; removed: boolean
+  sourceDeliveryId: string; status: 'created' | 'existing' | 'missing' | 'not_dead_lettered'; removed: boolean; removedNow?: boolean
+  messageId?: string; deliveryId?: string
 }
 
 function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dead?: boolean }) {
@@ -305,12 +336,13 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
   const [applied, setApplied] = useState(emptyFilters)
   const [advanced, setAdvanced] = useState(false)
   const [cursors, setCursors] = useState<string[]>([])
-  const [selected, setSelected] = useState<Item>()
+  const [selected, setSelected] = useState<Pick<Item, 'messageId' | 'deliveryId'>>()
   const [follow, setFollow] = useState(true)
   const [marked, setMarked] = useState<Set<string>>(new Set())
   const [replay, setReplay] = useState<string[]>()
   const [notice, setNotice] = useState('')
   const [redriveIssues, setRedriveIssues] = useState('')
+  const [redriveReceipts, setRedriveReceipts] = useState<RedriveResult[]>([])
   const [selectionError, setSelectionError] = useState('')
   const [filterError, setFilterError] = useState('')
   const topic = scope.kind === 'topic'
@@ -345,7 +377,7 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
   function redriven(results: RedriveResult[]) {
     const created = results.filter(result => result.status === 'created').length
     const existing = results.filter(result => result.status === 'existing').length
-    const removed = results.filter(result => result.removed).length
+    const removed = results.filter(result => result.removedNow).length
     const skipped = results.filter(result => result.status === 'missing' || result.status === 'not_dead_lettered')
     setNotice([
       created > 0 && `${created} redriven.`,
@@ -354,21 +386,13 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
     ].filter(Boolean).join(' '))
     setRedriveIssues(skipped.length ? `Skipped ${skipped.length}: ${skipped.map(result =>
       `#${result.sourceDeliveryId} (${result.status === 'missing' ? 'missing' : 'no longer a dead letter'})`).join(', ')}.` : '')
+    setRedriveReceipts(results.filter(result => result.messageId && result.deliveryId))
     const submitted = new Set(results.map(result => result.sourceDeliveryId))
     setMarked(previous => new Set([...previous].filter(id => !submitted.has(id))))
     setReplay(undefined); setSelectionError(''); list.refresh()
   }
 
-  useEffect(() => {
-    if (!following) return
-    const refreshVisible = () => { if (!document.hidden) list.refresh() }
-    const timer = window.setInterval(refreshVisible, 10000)
-    document.addEventListener('visibilitychange', refreshVisible)
-    return () => {
-      clearInterval(timer)
-      document.removeEventListener('visibilitychange', refreshVisible)
-    }
-  }, [following, list.refresh])
+  useRefreshInterval(list.refresh, 10_000, following)
 
   function submitFilters(event: FormEvent) {
     event.preventDefault()
@@ -386,7 +410,7 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
   const filtered = Object.values(applied).some(Boolean)
   const hasDraft = Object.values(filters).some(Boolean)
   const labels = {
-    id: topic ? 'Message ID' : 'Delivery ID', subject: 'Subject', state: 'State',
+    id: topic ? 'Message ID' : 'Delivery ID', subject: 'Subject', state: topic ? 'Delivery state' : 'State',
     from: 'Accepted after', to: 'Accepted before',
   }
   return <section className="panel data-panel messages" aria-label={topic ? 'Published messages' : 'Deliveries'} aria-busy={list.loading}>
@@ -405,9 +429,9 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
           onChange={event => setFilter('id', event.target.value)} /></Field>
         <Field label="Subject prefix"><input value={filters.subject} placeholder="e.g. orders."
           onChange={event => setFilter('subject', event.target.value)} /></Field>
-        {!dead && <Field label="State"><select value={filters.state} onChange={event => setFilter('state', event.target.value)}>
-          <option value="">All states</option>{deliveryStates.map(value =>
-            <option value={value} key={value}>{value.replaceAll('_', ' ')}</option>)}</select></Field>}
+        {!dead && <Field label={labels.state}><select value={filters.state} onChange={event => setFilter('state', event.target.value)}>
+          <option value="">All states</option>{Object.entries(deliveryStates).map(([value, label]) =>
+            <option value={value} key={value}>{label}</option>)}</select></Field>}
         <button type="button" className="button secondary" aria-expanded={advanced} aria-controls="delivery-date-fields"
           onClick={() => setAdvanced(!advanced)}><SlidersHorizontal size={15} aria-hidden /> Dates</button>
         <Button type="submit" variant="primary">Apply filters</Button>
@@ -426,10 +450,19 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
       {filtered && <ul className="filter-summary" aria-label="Applied filters">
         {(Object.keys(applied) as (keyof typeof applied)[]).filter(key => applied[key]).map(key =>
           <li key={key}>{labels[key]} <strong>{key === 'from' || key === 'to' ? timestamp(dateResult(applied[key]))
-            : key === 'state' ? applied[key].replaceAll('_', ' ') : applied[key]}</strong></li>)}
+            : key === 'state' ? deliveryStates[applied[key]] : applied[key]}</strong></li>)}
       </ul>}
     </form>
     <Notice message={filterError || list.error} /><Notice message={notice} success /><Notice message={redriveIssues} />
+    {redriveReceipts.length > 0 && <details className="drawer-section"><summary>Redrive receipts ({redriveReceipts.length})</summary>
+      <div className="table-wrap"><table><thead><tr><th>Original delivery</th><th>Copy delivery</th><th>Copy message</th><th>Outcome</th></tr></thead>
+        <tbody>{redriveReceipts.map(result => <tr key={result.sourceDeliveryId}>
+          <td>#{result.sourceDeliveryId}</td><td>#{result.deliveryId}</td>
+          <td><button className="table-link" onClick={() => setSelected({ messageId: result.messageId!, deliveryId: result.deliveryId })}>#{result.messageId}</button></td>
+          <td>{result.status === 'created' ? 'Created' : 'Already redriven'}{result.removed && ' · Original removed'}</td>
+        </tr>)}</tbody>
+      </table></div>
+    </details>}
     {canSelect && marked.size > 0 && <div className="selection-bar" role="group" aria-label="Dead-letter selection">
       <strong role="status">{marked.size} selected</strong>
       <div className="row-actions">
@@ -442,7 +475,8 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
       <thead><tr>{canSelect && <th className="selection-cell"><input type="checkbox" checked={allOnPage} disabled={!eligible.length}
         aria-label="Select dead letters on this page" ref={input => { if (input) input.indeterminate = markedOnPage > 0 && !allOnPage }}
         onChange={event => toggleIds(eligible, event.target.checked)} /></th>}
-        <th>ID</th><th>Subject</th>{dead && <th>Target</th>}<th>State</th><th>{topic ? 'Deliveries' : 'Attempt'}</th><th>Accepted</th>{dead && <th>Reason</th>}<th>Actions</th></tr></thead>
+        <th>ID</th><th>Subject</th>{dead && <th>Target</th>}<th>State</th><th>{topic ? 'Deliveries' : 'Attempt'}</th>
+        <th>{dead ? 'Dead-lettered' : 'Accepted'}</th>{dead && <><th>Reason</th><th>Redrive copy</th></>}<th>Actions</th></tr></thead>
       <tbody>{items.map(item => <tr key={item.deliveryId ?? item.messageId}>
         {canSelect && <td className="selection-cell">{item.deliveryId && canRedrive(item) && <input type="checkbox"
           checked={marked.has(item.deliveryId)} aria-label={`Select delivery ${item.deliveryId}`}
@@ -450,8 +484,13 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
         <td className="mono">#{item.deliveryId ?? item.messageId}</td>
         <td><button className="table-link subject-link" onClick={() => setSelected(item)}>{item.subject}</button></td>
         {dead && <td className="mono">{item.namespace} / {item.target}{item.subscription && `/${item.subscription}`}</td>}
-        <td><Status value={item.status} /></td><td>{item.attempt ?? item.deliveryCount ?? '—'}</td>
-        <td>{timestamp(item.acceptedAtMs)}</td>{dead && <td>{item.reason?.replaceAll('_', ' ')}</td>}
+        <td><DeliveryState state={item.state} status={item.status} />
+          {item.status === 'delayed' && <small>Available {timestamp(item.availableAtMs)}</small>}</td>
+        <td>{item.attempt ?? item.deliveryCount ?? '—'}</td>
+        <td>{timestamp(dead ? item.deadLetteredAtMs : item.acceptedAtMs)}</td>
+        {dead && <><td>{item.reason?.replaceAll('_', ' ')}</td>
+          <td>{item.redriveMessageId ? <button className="table-link" onClick={() => setSelected({ messageId: item.redriveMessageId!,
+            deliveryId: item.redriveDeliveryId })}>Delivery #{item.redriveDeliveryId}</button> : '—'}</td></>}
         <td><div className="row-actions">
           <Button variant="ghost" onClick={() => setSelected(item)}>View</Button>
           {item.deliveryId && canRedrive(item) &&
@@ -479,7 +518,12 @@ function decodePayload(message: Message): { bytes: Uint8Array<ArrayBuffer>; text
   }
   return { bytes, mode: 'Binary' }
 }
-function MessageDialog({ item, auth, close }: { item: Item; auth: Auth; close: () => void }) {
+function DeliveryState({ state, status }: { state?: string; status: string }) {
+  return <><Status value={status} />
+    {state && state !== status && <small>Stored as {state.replaceAll('_', ' ')}</small>}</>
+}
+
+function MessageDialog({ item, auth, close }: { item: Pick<Item, 'messageId' | 'deliveryId'>; auth: Auth; close: () => void }) {
   const [reveal, setReveal] = useState(false)
   const [cursors, setCursors] = useState<string[]>([])
   const [copied, setCopied] = useState(false)
@@ -487,9 +531,9 @@ function MessageDialog({ item, auth, close }: { item: Item; auth: Auth; close: (
   const route = `/messages/${item.messageId}`
   const metadata = useLoad<Message>(route)
   const page = useLoad<Message>(cursors.length ? path(route, { before: cursors.at(-1) }) : null)
-  const canReadPayload = canAccess(auth, 'operator', item.namespace)
-  const payload = useLoad<Message>(reveal && canReadPayload ? path(route, { payload: 'true' }) : null)
   const message = metadata.data
+  const canReadPayload = !!message && canAccess(auth, 'operator', message.namespace)
+  const payload = useLoad<Message>(reveal && canReadPayload ? path(route, { payload: 'true' }) : null)
   const deliveries = cursors.length ? page.data : message
   const body = useMemo(() => payload.data ? decodePayload(payload.data) : null, [payload.data])
   const download = () => {
@@ -505,14 +549,11 @@ function MessageDialog({ item, auth, close }: { item: Item; auth: Auth; close: (
     catch { setCopyError('Clipboard access is unavailable. Select the text or download the payload.') }
   }
   return <Modal title={`Message #${item.messageId}`} close={close} drawer>
-    <div className="message-overview">
-      <div><h3>{item.subject}</h3>
-        <p>{item.namespace} / {item.target}{item.subscription && ` / ${item.subscription}`}</p></div>
-      <Status value={item.status} />
-    </div>
     <Notice message={metadata.error} />
     {metadata.loading && <Empty text="Loading message…" />}
     {message && <>
+      <div className="message-overview"><div><h3>{message.subject}</h3>
+        <p>{message.namespace}{item.deliveryId && ` · Selected delivery #${item.deliveryId}`}</p></div></div>
       <dl className="definition message-definition">
         {Object.entries({ 'Content type': message.contentType, Accepted: timestamp(message.acceptedAtMs),
           Expires: message.expiresAtMs && timestamp(message.expiresAtMs), 'TTL (ms)': message.ttlMs,
@@ -537,16 +578,22 @@ function MessageDialog({ item, auth, close }: { item: Item; auth: Auth; close: (
         {!canReadPayload && <p>Payload access requires the Operator role in this namespace.</p>}
       </section>
       <section className="drawer-section" aria-label="Delivery history">
-        <h3>Delivery history</h3>
+        <div className="payload-head"><h3>Delivery details</h3>
+          <Refresh run={cursors.length ? page.refresh : metadata.refresh}
+            busy={page.loading || page.refreshing || metadata.refreshing} /></div>
         <Notice message={page.error} />
         {page.loading && <Empty text="Loading deliveries…" />}
-        {deliveries && <div className="table-wrap"><table><thead><tr><th>ID</th><th>Target</th><th>State</th><th>Attempt</th><th>Lease / completion</th></tr></thead>
+        {deliveries && <div className="table-wrap"><table><thead><tr><th>ID</th><th>Target</th><th>State</th><th>Attempt</th><th>Timing</th></tr></thead>
           <tbody>{deliveries.deliveries.map(delivery => <tr key={delivery.id}>
             <td className="mono">#{delivery.id}</td><td>{delivery.target}{delivery.subscription ? '/' + delivery.subscription : ''}</td>
-            <td><Status value={delivery.removedAtMs ? 'removed_after_redrive' : delivery.state} />
+            <td><DeliveryState state={delivery.state} status={delivery.removedAtMs ? 'removed_after_redrive' : delivery.status} />
               {delivery.reason && <small>{delivery.reason.replaceAll('_', ' ')}</small>}</td><td>{delivery.attempt}</td>
-            <td>{timestamp(delivery.leaseExpiresAtMs ?? delivery.completedAtMs ?? delivery.deadLetteredAtMs)}
-              {delivery.leaseOwner && <small>{delivery.leaseOwner}</small>}</td>
+            <td>{delivery.state === 'available' && <div>Available {timestamp(delivery.availableAtMs)}</div>}
+              {delivery.leaseExpiresAtMs != null && <div>Lease end {timestamp(delivery.leaseExpiresAtMs)}</div>}
+              {delivery.completedAtMs != null && <div>Completed {timestamp(delivery.completedAtMs)}</div>}
+              {delivery.deadLetteredAtMs != null && <div>Dead-lettered {timestamp(delivery.deadLetteredAtMs)}</div>}
+              {delivery.removedAtMs != null && <small>Removed {timestamp(delivery.removedAtMs)}</small>}
+              {delivery.leaseOwner && <small>Owner {delivery.leaseOwner}</small>}</td>
           </tr>)}</tbody></table></div>}
         {(cursors.length > 0 || deliveries?.nextBefore) && <Pager cursors={cursors} next={deliveries?.nextBefore}
           update={setCursors} loading={page.loading} count={deliveries?.deliveries.length} />}

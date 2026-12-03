@@ -58,6 +58,13 @@ test('administer resources, inspect live deliveries and apply configuration', as
     await page.getByRole('button', { name: 'Sign in' }).click()
     await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible()
     await expect(page.getByText('Broker ready', { exact: true })).toBeVisible()
+    const traffic = page.getByRole('region', { name: 'HTTP & webhook traffic' })
+    const probeRate = traffic.getByRole('button', { name: /^Health probes/ }).locator('strong')
+    await expect.poll(async () => {
+      expect((await request.get(broker + '/readyz')).status()).toBe(200)
+      return Number(await probeRate.textContent({ timeout: 500 }).catch(() => 0))
+    }, { timeout: 12_000 }).toBeGreaterThan(0)
+    await expect(page.getByRole('group', { name: 'API p95', exact: true })).toContainText('—')
     await page.getByRole('button', { name: 'Reliability', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Retries & errors' })).toBeVisible()
 
@@ -80,10 +87,15 @@ test('administer resources, inspect live deliveries and apply configuration', as
         payloadBase64: Buffer.from(payload).toString('base64') },
     })
     expect(published.status()).toBe(201)
+    await page.getByRole('button', { name: 'Refresh' }).click()
+    await expect(page.getByRole('row').filter({ hasText: 'jobs' }).getByRole('cell', { name: '1', exact: true })).toBeVisible()
     const inspect = page.getByRole('link', { name: 'Inspect' })
     const resourceUrl = new URL((await inspect.getAttribute('href'))!, page.url()).href
     await page.goto(resourceUrl)
     await expect(page.getByRole('heading', { name: 'jobs', exact: true })).toBeVisible()
+    await expect(page.getByText('History collection is off for this resource.', { exact: false })).toBeVisible()
+    const history = await page.request.get(recovery + '/admin/api/v1/telemetry/history?namespace=demo&kind=queue&name=jobs&minutes=15')
+    expect(await history.json()).toMatchObject({ scope: 'demo/queue/jobs', bucketMs: 15_000 })
     const backlog = page.getByRole('region', { name: 'Backlog over time' })
     await expect(backlog.getByRole('img')).toBeVisible()
     const pendingSeries = backlog.getByRole('button', { name: /^Pending/ })
@@ -140,6 +152,10 @@ test('administer resources, inspect live deliveries and apply configuration', as
     await page.getByRole('link', { name: 'Audit log' }).click()
     await expect(page.getByText('configuration.apply', { exact: true })).toBeVisible()
     await expect(page.getByText('message.payload', { exact: true })).toBeVisible()
+    await page.getByLabel('Action', { exact: true }).fill('message.payload')
+    await page.getByRole('button', { name: 'Apply filters' }).click()
+    await expect(page.getByRole('cell', { name: 'message.payload', exact: true })).toBeVisible()
+    await expect(page.getByRole('cell', { name: 'configuration.apply', exact: true })).toHaveCount(0)
 
     await page.getByRole('link', { name: 'Retention' }).click()
     await page.getByLabel('Namespace', { exact: true }).fill('demo')
@@ -170,6 +186,8 @@ test('administer resources, inspect live deliveries and apply configuration', as
     await page.getByRole('button', { name: 'Redrive selected' }).click()
     await page.getByRole('button', { name: 'Redrive and keep' }).click()
     await expect(page.getByText('2 redriven.', { exact: true })).toBeVisible()
+    await expect(page.getByRole('columnheader', { name: 'Dead-lettered', exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: /^Delivery #/ })).toHaveCount(2)
     await expect(page.getByRole('link', { name: 'Dead letters', exact: true })).toHaveAttribute('aria-current', 'page')
     await expect(page.getByRole('checkbox', { name: /^Select delivery / })).toHaveCount(2)
     await selectPage.check()
@@ -177,6 +195,11 @@ test('administer resources, inspect live deliveries and apply configuration', as
     await page.getByRole('button', { name: 'Redrive and remove' }).click()
     await expect(page.getByText('2 already redriven. 2 originals removed.', { exact: true })).toBeVisible()
     await expect(page.getByText('No dead letters in this scope.')).toBeVisible()
+    await page.getByText('Redrive receipts (2)', { exact: true }).click()
+    await expect(page.getByRole('cell', { name: 'Already redriven · Original removed' })).toHaveCount(2)
+
+    await page.goto(new URL('#queues?namespace=demo&name=missing', resourceUrl).href)
+    await expect(page.getByText('This queue no longer exists in demo.')).toBeVisible()
 
     await page.setViewportSize({ width: 390, height: 844 })
     await expect(page.getByRole('navigation', { name: 'Console navigation' })).toBeHidden()
@@ -215,7 +238,7 @@ test('target console navigation and security controls follow the session scope',
       return route.fulfill({ json: {
         signedIn: true, actor: 'operator', csrf: 'test-csrf', role: 'admin',
         brokerRole, namespaceRoles: { demo: 'admin', readonly: 'viewer' },
-        managedPolicy: true, canIssueKeys: !brokerRole,
+        managedPolicy: true, canIssueKeys: !brokerRole, keyTtlSeconds: 86400,
       } })
     }
     if (pathname === api + '/session/reauthenticate') {
@@ -234,6 +257,9 @@ test('target console navigation and security controls follow the session scope',
       requestedRoles = true
       const items = [{ issuer: 'https://id.example.net/', subject: 'operator', role: 'operator', namespace: 'demo' }]
       return route.fulfill({ json: { items, issuer: items[0].issuer } })
+    }
+    if (pathname === api + '/statistics') {
+      return route.fulfill({ json: { status: 'stale', sampledAtUnixMs: 1795942800000, targets: [{ namespace: 'demo', target: 'queue:jobs' }] } })
     }
     if (pathname === api + '/resources') {
       const kind = new URL(route.request().url()).searchParams.get('kind')
@@ -264,6 +290,9 @@ test('target console navigation and security controls follow the session scope',
   await keyNamespace.selectOption('demo')
   await expect(keyNamespace.getByRole('option', { name: 'readonly' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Issue key' })).toBeEnabled()
+  await page.getByRole('button', { name: 'Issue key' }).click()
+  await expect(page.getByText('The key expires 1 day after issuance.')).toBeVisible()
+  await page.getByRole('button', { name: 'Cancel' }).click()
   expect(requestedRoles).toBe(false)
 
   brokerRole = 'admin'
@@ -271,6 +300,7 @@ test('target console navigation and security controls follow the session scope',
   await page.reload()
   await expect(page.getByRole('heading', { name: 'Configuration', exact: true })).toBeVisible()
   await expect(page.getByRole('textbox', { name: 'Statistics monitoring' })).toBeVisible()
+  await expect(page.getByText(/Last successful sample .*1 sampled targets/)).toBeVisible()
   await expect(page.getByRole('textbox', { name: 'Application authorization' })).toHaveCount(0)
   await page.getByRole('link', { name: 'Access', exact: true }).click()
   await expect(page.getByRole('cell', { name: 'demo' })).toBeVisible()

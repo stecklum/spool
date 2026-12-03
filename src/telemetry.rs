@@ -1,7 +1,10 @@
 #[cfg(test)]
 mod tests;
 
-use crate::broker::admin::telemetry::{INTERVAL, LogTap, MetricTap, TraceTap};
+use crate::broker::{
+    access::AccessConfig,
+    admin::telemetry::{INTERVAL, LogTap, MetricTap, TraceTap},
+};
 use opentelemetry::{global, trace::TracerProvider};
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::{LogExporter, WithExportConfig};
@@ -34,7 +37,17 @@ pub struct Telemetry {
 pub fn init_telemetry(
     service_name: String,
 ) -> Result<Telemetry, Box<dyn std::error::Error + Send + Sync>> {
-    let local = env::var("SPOOL_ADMIN_ENABLED").as_deref() == Ok("1");
+    init_for_config(service_name, AccessConfig::from_env()?.as_ref())
+}
+
+pub(crate) fn init_for_config(
+    service_name: String,
+    auth: Option<&AccessConfig>,
+) -> Result<Telemetry, Box<dyn std::error::Error + Send + Sync>> {
+    let local = auth.map_or_else(
+        || env::var("SPOOL_ADMIN_ENABLED").as_deref() == Ok("1"),
+        |config| config.management.is_some(),
+    );
     let otlp = match env::var("SPOOL_TELEMETRY").as_deref() {
         Ok("off") => false,
         Ok("otlp") | Err(env::VarError::NotPresent) => true,

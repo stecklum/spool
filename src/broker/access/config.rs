@@ -27,6 +27,12 @@ pub(crate) struct AccessConfig {
 }
 
 impl AccessConfig {
+    pub(crate) fn from_env() -> Result<Option<Self>, AccessError> {
+        std::env::var_os("SPOOL_AUTH_CONFIG")
+            .map(|path| Self::load(Path::new(&path)))
+            .transpose()
+    }
+
     pub(crate) fn load(path: &Path) -> Result<Self, AccessError> {
         let mut bytes = Vec::new();
         File::open(path)

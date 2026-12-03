@@ -2,9 +2,15 @@
 
 Run one broker per persistent SQLite volume. Use `/livez` to detect a stalled HTTP process and `/readyz` to route requests only to a storage-ready broker. [Probe behavior](runtime.md#health-and-readiness)
 
+## Operational logs
+
+The broker logs readiness transitions, startup waiting for an access policy, graceful shutdown, and stale control socket recovery. Policy and settings changes log their revision after the database commit. Queries to operational HTTP routes that take at least one second log the route template, response status and duration. Health probes and receive polls do not generate these slow-request warnings.
+
+The statistics sampler logs the first failure in a series, then reports the number of failed samples when it recovers. Use Prometheus for request and delivery counts and traces for individual successful operations. Log entries added for these events contain no message bodies, authentication values or configuration documents.
+
 ## Target statistics
 
-[`operations::monitoring`](../src/broker/operations/monitoring.rs) loads a TOML file of up to 32 distinct existing queue or subscription targets. Set `SPOOL_MONITORING_CONFIG` to the mounted file.
+[`operations::monitoring`](../src/broker/operations/monitoring.rs) loads a TOML file of up to 32 distinct queue or subscription targets. Set `SPOOL_MONITORING_CONFIG` to the mounted file. In the standalone and federated profiles, the broker reads this file on every start and gives it precedence over the saved console monitoring settings. Changes take effect after restart. You can provision the listed targets after startup. The sampler reports a fresh snapshot once all targets exist and a sample succeeds. Use `targets = []` to disable statistics while keeping the deployment file authoritative.
 
 ```toml
 [[targets]]

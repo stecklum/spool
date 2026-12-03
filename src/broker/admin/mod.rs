@@ -34,6 +34,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     access::{Access, ConsoleRole},
     health::Health,
+    operations::Statistics,
     security::ApiKeyId,
     store::{
         AccessGuard, StoreError,
@@ -223,6 +224,7 @@ impl From<ConsoleRole> for Role {
 pub(super) struct Console {
     shared: Arc<Shared>,
     recovery: bool,
+    statistics: Statistics,
 }
 
 struct Shared {
@@ -339,6 +341,7 @@ impl Console {
         let sessions = Sessions::new(settings.idle, settings.absolute);
         Ok(Self {
             recovery: false,
+            statistics: Statistics::default(),
             shared: Arc::new(Shared {
                 settings,
                 sessions,
@@ -357,6 +360,11 @@ impl Console {
                 deployment,
             }),
         })
+    }
+
+    pub(super) fn with_statistics(mut self, statistics: Statistics) -> Self {
+        self.statistics = statistics;
+        self
     }
 
     pub(super) fn recovery_address(&self) -> Option<std::net::SocketAddr> {
@@ -544,6 +552,7 @@ impl Console {
             .route("/keys/{id}/revoke", post(revoke_key))
             .route("/retention", post(prune))
             .route("/configuration", get(config_get).put(config_apply))
+            .route("/statistics", get(statistics))
             .route("/configuration/validate", post(config_validate))
             .route("/configuration/revisions", get(config_history))
             .route(
@@ -686,11 +695,16 @@ async fn me(State(state): State<Console>, headers: HeaderMap) -> Response {
                 .target
                 .as_ref()
                 .is_none_or(|access| access.api_key_config().enabled);
+            let key_ttl_seconds = state
+                .shared
+                .target
+                .as_ref()
+                .map(|access| access.api_key_config().max_ttl.as_secs());
             json!({"signedIn":true,"actor":identity.label(),"role":grants.highest(),"csrf":csrf,
                 "brokerRole": grants.broker,
                 "namespaceRoles": grants.namespaces.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
                 "managedPolicy": state.shared.target.is_some(),
-                "canIssueKeys": can_issue_keys})
+                "canIssueKeys": can_issue_keys, "keyTtlSeconds": key_ttl_seconds})
         }
         _ => {
             json!({"signedIn":false,"oidc":!state.recovery&&state.shared.settings.oidc.is_some(),"recovery":state.recovery})
@@ -834,12 +848,14 @@ struct CatalogQuery {
     namespace: Option<String>,
     topic: Option<String>,
     after: Option<String>,
+    #[serde(default)]
+    counts: bool,
 }
 async fn resources(
     State(state): State<Console>,
     headers: HeaderMap,
     Query(query): Query<CatalogQuery>,
-) -> Result<Json<Value>, AdminError> {
+) -> Result<Json<inspect::catalog::CatalogPage>, AdminError> {
     let (_, _, grants) = state.identify(&headers, false, true)?;
     if query.namespace.as_deref().is_some_and(|ns| !valid_name(ns))
         || query
@@ -857,36 +873,12 @@ async fn resources(
         grants.require(Role::Viewer, Some(namespace))?;
     }
     let allowed = grants.allowed_namespaces(Role::Viewer)?;
-    Ok(Json(state.shared.reader.read(move|db|{
-        let sql=match query.kind {
-            ResourceKind::Namespace=>"SELECT name,name,NULL,name FROM namespaces
-                WHERE name>?3 AND ?1 IS NULL AND ?2 IS NULL
-                AND (?4 IS NULL OR name IN (SELECT value FROM json_each(?4))) ORDER BY name LIMIT 101",
-            ResourceKind::Queue=>"SELECT namespace,name,NULL,namespace||'/'||name FROM queues
-                WHERE (?1 IS NULL OR namespace=?1) AND ?2 IS NULL AND namespace||'/'||name>?3
-                AND (?4 IS NULL OR namespace IN (SELECT value FROM json_each(?4))) ORDER BY namespace||'/'||name LIMIT 101",
-            ResourceKind::Topic=>"SELECT namespace,name,NULL,namespace||'/'||name FROM topics
-                WHERE (?1 IS NULL OR namespace=?1) AND ?2 IS NULL AND namespace||'/'||name>?3
-                AND (?4 IS NULL OR namespace IN (SELECT value FROM json_each(?4))) ORDER BY namespace||'/'||name LIMIT 101",
-            ResourceKind::Subscription=>"SELECT namespace,name,topic_name,namespace||'/'||topic_name||'/'||name FROM subscriptions
-                WHERE (?1 IS NULL OR namespace=?1) AND (?2 IS NULL OR topic_name=?2)
-                AND (?4 IS NULL OR namespace IN (SELECT value FROM json_each(?4)))
-                AND namespace||'/'||topic_name||'/'||name>?3 ORDER BY namespace||'/'||topic_name||'/'||name LIMIT 101",
-        };
-        let mut rows=db.prepare(sql)?.query_map(params![query.namespace,query.topic,query.after.unwrap_or_default(),allowed],|row|{
-            Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<String>>(2)?,row.get::<_,String>(3)?))
-        })?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let next=if rows.len()==101 { rows.pop();rows.last().map(|row|row.3.clone()) }else{None};
-        let items=rows.into_iter().map(|(namespace,name,topic,_)|{
-            let filters=if let Some(topic)=&topic{
-                db.prepare("SELECT pattern FROM subscription_filters WHERE namespace=?1 AND topic_name=?2
-                    AND subscription_name=?3 ORDER BY position")?.query_map(params![namespace,topic,name],|row|row.get::<_,String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-            }else{Vec::new()};
-            Ok(json!({"kind":query.kind.label(),"namespace":namespace,"name":name,"topic":topic,"filters":filters}))
-        }).collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(json!({"items":items,"nextAfter":next}))
-    }).await?))
+    let page = state
+        .shared
+        .reader
+        .read(move |db| inspect::catalog::read(db, query, allowed))
+        .await?;
+    Ok(Json(page))
 }
 
 #[derive(Deserialize)]
@@ -1156,6 +1148,7 @@ async fn redrive_dead_letters(
             let mut receipt = redrive_receipt(&done);
             receipt["status"] = json!(if done.existing { "existing" } else { "created" });
             receipt["removed"] = json!(done.removed);
+            receipt["removedNow"] = json!(done.removed_now);
             receipt
         }
         RedriveOutcome::Missing(id) => json!({"sourceDeliveryId": id.to_string(), "status": "missing", "removed": false}),
@@ -1183,16 +1176,48 @@ async fn keys(
     {
         return Err(AdminError::Invalid("Invalid API key query."));
     }
+    let target_access = state.shared.target.is_some();
+    let policy = state
+        .shared
+        .target
+        .as_ref()
+        .map(|access| access.snapshot().authorization.clone())
+        .unwrap_or_else(|| state.shared.config.active.borrow().authorization.clone());
+    let enabled = state
+        .shared
+        .target
+        .as_ref()
+        .is_none_or(|access| access.api_key_config().enabled);
     Ok(Json(state.shared.reader.read(move|db|{
+        let applications = policy.identities()
+            .filter(|identity| identity.namespace().as_str() == query.namespace)
+            .map(|identity| identity.application().as_str())
+            .collect::<HashSet<_>>();
         let mut query_sql=db.prepare("SELECT id,application,created_at_unix_ms,revoked_at_unix_ms,expires_at_unix_ms FROM api_keys
             WHERE namespace=?1 AND id>?2 ORDER BY id LIMIT 101")?;
-        let mut items=query_sql.query_map(params![query.namespace,query.after.unwrap_or_default()],|row|Ok(json!({
-            "keyId":row.get::<_,String>(0)?,"application":row.get::<_,String>(1)?,
-            "createdAtMs":row.get::<_,i64>(2)?,"revokedAtMs":row.get::<_,Option<i64>>(3)?,
-            "expiresAtMs":row.get::<_,Option<i64>>(4)?
-        })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let now = now_ms();
+        let mut items=query_sql.query_map(params![query.namespace,query.after.unwrap_or_default()],|row|{
+            let application = row.get::<_, String>(1)?;
+            let revoked = row.get::<_, Option<i64>>(3)?;
+            let expires = row.get::<_, Option<i64>>(4)?;
+            let status = if revoked.is_some() {
+                "revoked"
+            } else if expires.is_some_and(|expires| expires <= now) {
+                "expired"
+            } else if !enabled || (target_access && expires.is_none()) {
+                "disabled"
+            } else if !applications.contains(application.as_str()) {
+                "no_policy"
+            } else {
+                "valid"
+            };
+            Ok(json!({
+                "keyId":row.get::<_,String>(0)?,"application":application,
+                "createdAtMs":row.get::<_,i64>(2)?,"revokedAtMs":revoked,"expiresAtMs":expires,"status":status
+            }))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
         let next=if items.len()==101{items.pop();items.last().map(|item|item["keyId"].clone())}else{None};
-        Ok(json!({"items":items,"nextAfter":next}))
+        Ok(json!({"items":items,"nextAfter":next,"sampledAtMs":now}))
     }).await?))
 }
 #[derive(Deserialize)]
@@ -1262,7 +1287,9 @@ async fn issue_key(
             .await?
     };
     Ok(Json(
-        json!({"keyId":issued.info.id.to_wire_string(),"apiKey":issued.credential.to_wire_string()}),
+        json!({"keyId":issued.info.id.to_wire_string(),"apiKey":issued.credential.to_wire_string(),
+            "expiresAtMs": issued.info.expires_at.and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .and_then(|duration| i64::try_from(duration.as_millis()).ok())}),
     ))
 }
 async fn revoke_key(
@@ -1355,9 +1382,17 @@ async fn config_get(
     let config = state.shared.config.revision.lock().await.clone();
     Ok(Json(
         json!({"configuration":config,"deployment":state.shared.deployment,
+        "monitoringFile":state.shared.config.monitoring_file(),
         "limits":{"leaseSeconds":30,"maxAttempts":5,"brokerRequestsPerSecond":100,
             "applicationRequestsPerSecond":20,"httpBatchSize":16,"payloadBytes":262144}}),
     ))
+}
+async fn statistics(
+    State(state): State<Console>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AdminError> {
+    state.authorize(&headers, Role::Admin, false, true)?;
+    Ok(Json(state.statistics.response()))
 }
 async fn config_validate(
     State(state): State<Console>,
@@ -1554,18 +1589,31 @@ async fn update_role(
     Ok(StatusCode::NO_CONTENT)
 }
 #[derive(Deserialize)]
-struct Cursor {
+struct AuditQuery {
     before: Option<i64>,
+    actor: Option<String>,
+    action: Option<String>,
+    target: Option<String>,
 }
 async fn audit_log(
     State(state): State<Console>,
     headers: HeaderMap,
-    Query(query): Query<Cursor>,
+    Query(query): Query<AuditQuery>,
 ) -> Result<Json<Value>, AdminError> {
     state.authorize(&headers, Role::Admin, false, true)?;
+    if [&query.actor, &query.action, &query.target]
+        .into_iter()
+        .flatten()
+        .any(|value| value.len() > 512 || value.chars().any(char::is_control))
+    {
+        return Err(AdminError::Invalid("Invalid audit filter."));
+    }
     Ok(Json(state.shared.reader.read(move|db|{
-        let mut query_sql=db.prepare("SELECT id,time_ms,actor,action,target FROM admin_audit WHERE id<?1 ORDER BY id DESC LIMIT 101")?;
-        let mut items=query_sql.query_map([query.before.unwrap_or(i64::MAX)],|row|Ok(json!({
+        let mut query_sql=db.prepare("SELECT id,time_ms,actor,action,target FROM admin_audit
+            WHERE id<?1 AND (?2 IS NULL OR instr(lower(actor),lower(?2))>0)
+            AND (?3 IS NULL OR instr(lower(action),lower(?3))>0)
+            AND (?4 IS NULL OR instr(lower(target),lower(?4))>0) ORDER BY id DESC LIMIT 101")?;
+        let mut items=query_sql.query_map(params![query.before.unwrap_or(i64::MAX),query.actor,query.action,query.target],|row|Ok(json!({
             "id":row.get::<_,i64>(0)?.to_string(),"timeMs":row.get::<_,i64>(1)?,"actor":row.get::<_,String>(2)?,
             "action":row.get::<_,String>(3)?,"target":row.get::<_,String>(4)?
         })))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1616,6 +1664,10 @@ async fn live(
                 .require(Role::Viewer, scope.namespace.as_deref())
                 .ok()?;
             let mut value = state.shared.telemetry.live(scope.clone()).await.ok()?;
+            if scope.kind.is_some() {
+                value["targetHistoryEnabled"] =
+                    json!(state.shared.config.active.borrow().history.contains(&scope));
+            }
             state
                 .authorize_namespace(
                     &headers,

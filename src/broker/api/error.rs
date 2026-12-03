@@ -18,6 +18,7 @@ use crate::broker::{
 
 #[derive(Debug)]
 pub(super) enum ApiError {
+    AccessChanged,
     ApiKeyNotFound,
     AuthenticationCapacityExhausted,
     BrokerUnavailable,
@@ -55,6 +56,11 @@ struct ErrorResponse {
 impl ApiError {
     const fn definition(&self) -> (StatusCode, &'static str, &'static str) {
         match self {
+            Self::AccessChanged => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "access_changed",
+                "The broker access policy changed during the request. Retry with the current policy.",
+            ),
             Self::ApiKeyNotFound => (
                 StatusCode::NOT_FOUND,
                 "api_key_not_found",
@@ -269,7 +275,8 @@ impl From<StoreError> for ApiError {
             StoreError::ResourceAlreadyExists => Self::ResourceAlreadyExists,
             StoreError::DeduplicationConflict => Self::DeduplicationConflict,
             StoreError::NoMatchingSubscriptions => Self::NoMatchingSubscriptions,
-            StoreError::Forbidden | StoreError::AccessChanged => Self::Forbidden,
+            StoreError::Forbidden => Self::Forbidden,
+            StoreError::AccessChanged => Self::AccessChanged,
             StoreError::CredentialInvalid => Self::Unauthorized,
             StoreError::LeaseLost => Self::LeaseLost,
             StoreError::InvalidReceiveLimit

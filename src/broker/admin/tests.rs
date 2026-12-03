@@ -613,6 +613,25 @@ async fn administration_target_filters_namespaces_and_invalidates_sessions_on_po
             .await
             .unwrap();
     }
+    {
+        let mut connection = Connection::open(&database).unwrap();
+        let transaction = connection.transaction().unwrap();
+        for index in 0..=100 {
+            transaction
+                .execute(
+                    "INSERT INTO queues (namespace, name) VALUES ('demo', ?1)",
+                    [format!("jobs-{index:03}")],
+                )
+                .unwrap();
+        }
+        transaction
+            .execute(
+                "INSERT INTO queues (namespace, name) VALUES ('private', 'jobs')",
+                [],
+            )
+            .unwrap();
+        transaction.commit().unwrap();
+    }
 
     let auth_file = directory.path().join("auth.toml");
     let secret_file = directory.path().join("oidc-secret");
@@ -727,6 +746,47 @@ namespace = "demo"
     .await;
     assert_eq!(items["items"].as_array().unwrap().len(), 1);
     assert_eq!(items["items"][0]["namespace"], "demo");
+    assert!(items["items"][0].get("counts").is_none());
+    assert!(items["sampledAtMs"].is_null());
+
+    let queues = "/admin/api/v1/resources?kind=queue&counts=true";
+    for (route, start, end, next) in [
+        (queues, 0, 100, json!("demo/jobs-099")),
+        (
+            "/admin/api/v1/resources?kind=queue&counts=true&after=demo/jobs-099",
+            100,
+            101,
+            Value::Null,
+        ),
+    ] {
+        let page = json_body(
+            call(
+                &client,
+                &server,
+                Method::GET,
+                route,
+                Some(&session),
+                None,
+                None,
+            )
+            .await,
+            StatusCode::OK,
+        )
+        .await;
+        let rows = page["items"].as_array().unwrap();
+        assert_eq!(rows.len(), end - start);
+        assert_eq!(page["nextAfter"], next);
+        assert!(page["sampledAtMs"].is_i64());
+        for (index, row) in (start..end).zip(rows) {
+            assert_eq!(
+                *row,
+                json!({
+                    "kind": "queue", "namespace": "demo", "name": format!("jobs-{index:03}"),
+                    "topic": null, "filters": [], "counts": { "pending": 0, "deadLettered": 0 }
+                })
+            );
+        }
+    }
     let session_info = json_body(
         call(
             &client,
@@ -747,6 +807,7 @@ namespace = "demo"
     );
     assert!(session_info["brokerRole"].is_null());
     for route in [
+        "/admin/api/v1/resources?kind=queue&namespace=private&counts=true",
         "/admin/api/v1/messages?namespace=private",
         "/admin/api/v1/telemetry/live?namespace=private",
         "/admin/api/v1/telemetry/history",
