@@ -1,7 +1,11 @@
-use std::{collections::HashSet, error::Error, io, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashSet, error::Error, future::Future, io, ops::ControlFlow, path::PathBuf,
+    sync::Arc,
+};
 
 use tokio::{
     net::TcpListener,
+    sync::watch,
     task::{JoinError, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
@@ -499,24 +503,22 @@ async fn serve_broker(
 async fn run_managed_statistics(
     statistics: Statistics,
     path: PathBuf,
-    mut active: tokio::sync::watch::Receiver<Arc<Active>>,
+    mut active: watch::Receiver<Arc<Active>>,
     shutdown: CancellationToken,
 ) -> Result<(), ComponentError> {
     while !shutdown.is_cancelled() {
         let targets = active.borrow_and_update().monitoring.clone();
         statistics.set_enabled(targets.is_some());
         if let Some(targets) = targets {
-            let local = shutdown.child_token();
-            let work = statistics
-                .clone()
-                .run(path.clone(), targets.clone(), local.clone());
-            tokio::pin!(work);
-            tokio::select! {
-                result = &mut work => { result?; break; },
-                _ = wait_change(&mut active, &shutdown, |settings| settings.monitoring.as_ref() != Some(&targets)) => {
-                    local.cancel();
-                    work.await?;
-                }
+            let change = wait_change(&mut active, &shutdown, |settings| {
+                settings.monitoring.as_ref() != Some(&targets)
+            });
+            let exit = run_managed_instance(&shutdown, change, |stop| {
+                statistics.clone().run(path.clone(), targets.clone(), stop)
+            })
+            .await?;
+            if exit.is_break() {
+                break;
             }
         } else {
             wait_change(&mut active, &shutdown, |settings| {
@@ -530,7 +532,7 @@ async fn run_managed_statistics(
 
 async fn run_managed_webhook(
     store: MessageStoreHandle,
-    mut active: tokio::sync::watch::Receiver<Arc<Active>>,
+    mut active: watch::Receiver<Arc<Active>>,
     shutdown: CancellationToken,
     scoped: bool,
 ) -> Result<(), ComponentError> {
@@ -546,16 +548,18 @@ async fn run_managed_webhook(
             } else {
                 prepare_webhook(&store, binding.clone()).await?
             };
-            let local = shutdown.child_token();
-            let work = adapter.run(local.clone());
-            tokio::pin!(work);
-            tokio::select! {
-                result = &mut work => { result?; break; },
-                _ = wait_change(&mut active, &shutdown, |settings| settings.webhook.as_ref().is_none_or(|next|
-                    next.namespace()!=binding.namespace() || next.target()!=binding.target() || next.endpoint()!=binding.endpoint())) => {
-                    local.cancel();
-                    work.await?;
-                }
+            let change = wait_change(&mut active, &shutdown, |settings| {
+                settings.webhook.as_ref().is_none_or(|next| {
+                    next.namespace() != binding.namespace()
+                        || next.target() != binding.target()
+                        || next.endpoint() != binding.endpoint()
+                })
+            });
+            if run_managed_instance(&shutdown, change, |stop| adapter.run(stop))
+                .await?
+                .is_break()
+            {
+                break;
             }
         } else {
             wait_change(&mut active, &shutdown, |settings| {
@@ -567,10 +571,31 @@ async fn run_managed_webhook(
     Ok(())
 }
 
-async fn wait_change(
-    active: &mut tokio::sync::watch::Receiver<Arc<Active>>,
+async fn run_managed_instance<F>(
     shutdown: &CancellationToken,
-    differs: impl Fn(&Active) -> bool,
+    change: impl Future<Output = ()>,
+    start: impl FnOnce(CancellationToken) -> F,
+) -> Result<ControlFlow<()>, StoreError>
+where
+    F: Future<Output = Result<(), StoreError>>,
+{
+    let local = shutdown.child_token();
+    let work = start(local.clone());
+    tokio::pin!(work);
+    tokio::select! {
+        result = &mut work => result.map(|()| ControlFlow::Break(())),
+        _ = change => {
+            local.cancel();
+            work.await?;
+            Ok(ControlFlow::Continue(()))
+        }
+    }
+}
+
+async fn wait_change<T>(
+    active: &mut watch::Receiver<T>,
+    shutdown: &CancellationToken,
+    differs: impl Fn(&T) -> bool,
 ) {
     loop {
         tokio::select! {
