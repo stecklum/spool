@@ -24,6 +24,20 @@ pub(crate) struct AccessConfig {
     pub data: DataConfig,
     pub management: Option<ManagementConfig>,
     pub control: ControlConfig,
+    pub amqp: Option<AmqpConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AmqpConfig {
+    #[serde(default = "amqp_bind_addr")]
+    pub bind_addr: SocketAddr,
+    pub tls_cert_file: PathBuf,
+    pub tls_key_file: PathBuf,
+}
+
+fn amqp_bind_addr() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 5671))
 }
 
 impl AccessConfig {
@@ -88,6 +102,21 @@ impl AccessConfig {
             }) {
                 return Err(AccessError::Invalid(
                     "data and management token audiences must differ",
+                ));
+            }
+        }
+        if let Some(amqp) = &self.amqp {
+            if amqp.bind_addr.port() == 0
+                || !amqp.tls_cert_file.is_absolute()
+                || !amqp.tls_key_file.is_absolute()
+            {
+                return Err(AccessError::Invalid(
+                    "AMQP requires a nonzero port and absolute TLS certificate and key paths",
+                ));
+            }
+            if !cfg!(all(unix, feature = "experimental-amqp")) {
+                return Err(AccessError::Invalid(
+                    "AMQP support is not available in this build",
                 ));
             }
         }
@@ -309,6 +338,28 @@ allowed_uids = [20001]
         ] {
             assert!(AccessConfig::parse(invalid.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn validates_optional_amqp_tls_configuration() {
+        let config = format!(
+            r#"{LOCAL}
+[amqp]
+tls_cert_file = "/etc/spool/tls/fullchain.pem"
+tls_key_file = "/run/secrets/spool-amqp-key.pem"
+"#
+        );
+        if cfg!(all(unix, feature = "experimental-amqp")) {
+            let amqp = AccessConfig::parse(config.as_bytes())
+                .unwrap()
+                .amqp
+                .unwrap();
+            assert_eq!(amqp.bind_addr, "127.0.0.1:5671".parse().unwrap());
+        } else {
+            assert!(AccessConfig::parse(config.as_bytes()).is_err());
+        }
+        let relative = config.replace("/run/secrets/", "secrets/");
+        assert!(AccessConfig::parse(relative.as_bytes()).is_err());
     }
 
     #[test]

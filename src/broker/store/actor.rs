@@ -173,6 +173,14 @@ enum MessageStoreCommand {
         request: Box<ReceiveBatchRequest>,
         response: oneshot::Sender<Result<ReceiveBatchResult, StoreError>>,
     },
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    ReceiveAmqp {
+        access: ConsumerAccess,
+        namespace: EntityName,
+        target: DeliveryTarget,
+        max_message_size: Option<u32>,
+        response: oneshot::Sender<Result<ReceiveBatchResult, StoreError>>,
+    },
     Complete {
         access: ConsumerAccess,
         settlement: LeaseSettlement,
@@ -190,6 +198,12 @@ enum MessageStoreCommand {
         response: oneshot::Sender<Result<Lease, StoreError>>,
     },
     Abandon {
+        access: ConsumerAccess,
+        settlement: LeaseSettlement,
+        response: oneshot::Sender<Result<(), StoreError>>,
+    },
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    Release {
         access: ConsumerAccess,
         settlement: LeaseSettlement,
         response: oneshot::Sender<Result<(), StoreError>>,
@@ -287,10 +301,14 @@ impl MessageStoreCommand {
             Self::Insert { .. } => "insert",
             Self::Publish(_) => "publish",
             Self::ReceiveBatch { .. } => "receive_batch",
+            #[cfg(all(unix, feature = "experimental-amqp"))]
+            Self::ReceiveAmqp { .. } => "receive_batch",
             Self::Complete { .. } => "complete",
             Self::CompleteBatch { .. } => "complete_batch",
             Self::Renew { .. } => "renew",
             Self::Abandon { .. } => "abandon",
+            #[cfg(all(unix, feature = "experimental-amqp"))]
+            Self::Release { .. } => "release",
             Self::ListDeadLetters { .. } => "list_dead_letters",
             #[cfg(test)]
             Self::Get { .. } => "get",
@@ -480,6 +498,35 @@ impl MessageStoreHandle {
         .await
     }
 
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    pub(in crate::broker) async fn receive_amqp(
+        &self,
+        access: ConsumerAccess,
+        namespace: EntityName,
+        target: DeliveryTarget,
+        max_message_size: Option<u32>,
+    ) -> Result<(Option<LeasedDelivery>, Option<SystemTime>), StoreError> {
+        let mut batch = self
+            .request(|response| MessageStoreCommand::ReceiveAmqp {
+                access,
+                namespace,
+                target,
+                max_message_size,
+                response,
+            })
+            .await?;
+        let next_wakeup = batch
+            .next_wakeup_at_unix_ms
+            .map(super::unix_ms_to_system_time)
+            .transpose()?;
+        Ok((batch.deliveries.pop(), next_wakeup))
+    }
+
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    pub(in crate::broker) fn availability_changed(&self) -> impl Future<Output = ()> + '_ {
+        self.availability.notified()
+    }
+
     async fn wait_for_deliveries<F: Future<Output = ()>>(
         &self,
         request: ReceiveBatchRequest,
@@ -597,6 +644,20 @@ impl MessageStoreHandle {
         settlement: LeaseSettlement,
     ) -> Result<(), StoreError> {
         self.request(|response| MessageStoreCommand::Abandon {
+            access,
+            settlement,
+            response,
+        })
+        .await
+    }
+
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    pub(crate) async fn release(
+        &self,
+        access: ConsumerAccess,
+        settlement: LeaseSettlement,
+    ) -> Result<(), StoreError> {
+        self.request(|response| MessageStoreCommand::Release {
             access,
             settlement,
             response,
@@ -1086,6 +1147,31 @@ fn run_command(
         MessageStoreCommand::ReceiveBatch { request, response } => {
             let _ = response.send(request.reserve(store));
         }
+        #[cfg(all(unix, feature = "experimental-amqp"))]
+        MessageStoreCommand::ReceiveAmqp {
+            access,
+            namespace,
+            target,
+            max_message_size,
+            response,
+        } => {
+            let result = check_access(store).and_then(|()| {
+                store.receive_batch_checked(
+                    &access,
+                    &namespace,
+                    &target,
+                    1,
+                    SystemTime::now,
+                    |delivery| match max_message_size {
+                        Some(maximum) => {
+                            crate::broker::amqp::messages::check_size(delivery, maximum)
+                        }
+                        None => Ok(()),
+                    },
+                )
+            });
+            let _ = response.send(result);
+        }
         MessageStoreCommand::Complete {
             access,
             settlement,
@@ -1122,6 +1208,18 @@ fn run_command(
             response,
         } => {
             let result = check_access(store).and_then(|()| store.abandon(&access, &settlement));
+            if result.is_ok() {
+                availability.notify_waiters();
+            }
+            let _ = response.send(result);
+        }
+        #[cfg(all(unix, feature = "experimental-amqp"))]
+        MessageStoreCommand::Release {
+            access,
+            settlement,
+            response,
+        } => {
+            let result = check_access(store).and_then(|()| store.release(&access, &settlement));
             if result.is_ok() {
                 availability.notify_waiters();
             }
@@ -1196,7 +1294,9 @@ fn run_command(
             target,
             response,
         } => {
-            let _ = response.send(store.require_delivery_target(&namespace, &target));
+            let result = check_access(store)
+                .and_then(|()| store.require_delivery_target(&namespace, &target));
+            let _ = response.send(result);
         }
         MessageStoreCommand::CreateSubscription {
             definition,

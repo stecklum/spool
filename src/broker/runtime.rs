@@ -73,6 +73,9 @@ async fn run_target_deployment(auth: super::access::AccessConfig) -> Result<(), 
     if let Some(management) = &auth.management {
         network.validate_listener(management.bind_addr)?;
     }
+    if let Some(amqp) = &auth.amqp {
+        network.validate_listener(amqp.bind_addr)?;
+    }
     let signal = shutdown_signal()?;
     let shutdown = CancellationToken::new();
     let runtime = run_target(network, auth, shutdown.clone());
@@ -142,13 +145,13 @@ async fn serve_target(
     let statistics = Statistics::enabled();
     statistics.set_enabled(configuration.active.borrow().monitoring.is_some());
     let _statistics_gauges = statistics.observe(&meter);
+    let authentication = api::target::DataAccess::new(access.clone(), &auth.data)?;
     let data_router = api::target::data(
         store.clone(),
-        access.clone(),
-        &auth.data,
+        authentication.clone(),
         health.clone(),
         shutdown.clone(),
-    )?;
+    );
     let management = match (&auth.management, settings) {
         (Some(management), Some(settings)) => {
             let listener = TcpListener::bind(management.bind_addr).await?;
@@ -182,6 +185,19 @@ async fn serve_target(
     };
 
     let mut components = JoinSet::new();
+    #[cfg(feature = "experimental-amqp")]
+    if let Some(config) = &auth.amqp {
+        let amqp = super::amqp::Listener::bind(config, authentication)?;
+        let access = access.clone();
+        let store = store.clone();
+        let stop = shutdown.clone();
+        components.spawn(async move {
+            (
+                "AMQP listener",
+                amqp.serve(access, store, stop).await.map_err(Into::into),
+            )
+        });
+    }
     let stop = shutdown.clone();
     let poll = health.clone();
     let health_store = store.clone();

@@ -1,0 +1,157 @@
+use ntex_amqp::{
+    codec::{
+        Decode, Encode, Message,
+        protocol::{Header, MessageId, Section, Transfer, TransferBody},
+        types::{Variant, VecStringMap},
+    },
+    error::AmqpError,
+};
+use ntex_bytes::Bytes;
+
+use crate::broker::{
+    delivery::LeasedDelivery,
+    message::{MessageHeaders, MessageMetadata, MessageTtl, NewMessage, PublishTarget},
+    store::StoreError,
+};
+
+const DEDUPLICATION_KEY: &str = "spool-deduplication-key";
+
+pub(super) fn decode(transfer: &Transfer, target: PublishTarget) -> Result<NewMessage, AmqpError> {
+    if transfer.message_format().unwrap_or_default() != 0 {
+        return Err(unsupported());
+    }
+    let mut encoded = match transfer.body() {
+        Some(TransferBody::Data(bytes)) => bytes.clone(),
+        Some(TransferBody::Pages(pages)) => Bytes::from(pages.clone()),
+        _ => return Err(unsupported()),
+    };
+    let mut ttl = None;
+    let mut properties = None;
+    let mut application_properties = None;
+    let mut payload = None;
+    let mut last_section = 0;
+    while !encoded.is_empty() {
+        let next_section =
+            match Section::decode(&mut encoded).map_err(|_| AmqpError::decode_error())? {
+                Section::Header(header) => {
+                    ttl = header.ttl();
+                    1
+                }
+                Section::Properties(value) => {
+                    properties = Some(value);
+                    2
+                }
+                Section::ApplicationProperties(value) => {
+                    application_properties = Some(value);
+                    3
+                }
+                Section::Data(data) => {
+                    payload = Some(data);
+                    4
+                }
+                _ => return Err(unsupported()),
+            };
+        if next_section <= last_section {
+            return Err(unsupported());
+        }
+        last_section = next_section;
+    }
+    let payload: Bytes = payload.ok_or_else(unsupported)?;
+    let properties = properties.unwrap_or_default();
+    let subject = match properties.subject() {
+        Some(subject) => subject.as_ref(),
+        None if matches!(target, PublishTarget::Queue(_)) => "message",
+        None => return Err(AmqpError::invalid_field().text("topic publishes require a subject")),
+    };
+    let content_type = properties
+        .content_type()
+        .map_or("application/octet-stream", |value| value.as_str());
+    let correlation = match properties.correlation_id() {
+        Some(MessageId::String(value)) => Some(value.as_str().to_owned()),
+        None => None,
+        _ => return Err(invalid_metadata()),
+    };
+    let metadata = metadata(application_properties.unwrap_or_default(), correlation)?;
+    let mut message = NewMessage::try_new(
+        target,
+        subject.parse().map_err(|_| invalid_metadata())?,
+        content_type.parse().map_err(|_| invalid_metadata())?,
+        bytes::Bytes::copy_from_slice(payload.as_ref()),
+        metadata,
+    )
+    .map_err(|_| invalid_metadata())?;
+    if let Some(ttl) = ttl {
+        message =
+            message.with_ttl(MessageTtl::try_from(u64::from(ttl)).map_err(|_| invalid_metadata())?);
+    }
+    Ok(message)
+}
+
+fn metadata(
+    properties: VecStringMap,
+    correlation: Option<String>,
+) -> Result<MessageMetadata, AmqpError> {
+    let mut headers = Vec::new();
+    let mut deduplication = None;
+    if properties.0.len() > 33 {
+        return Err(invalid_metadata());
+    }
+    for (name, value) in properties.0 {
+        let Variant::String(value) = value else {
+            return Err(invalid_metadata());
+        };
+        if name.as_str() == DEDUPLICATION_KEY {
+            if deduplication.replace(value.as_str().to_owned()).is_some() {
+                return Err(invalid_metadata());
+            }
+        } else {
+            headers.push((name.as_str().to_owned(), value.as_str().to_owned()));
+        }
+    }
+    MessageMetadata::try_new(
+        MessageHeaders::try_from_entries(headers).map_err(|_| invalid_metadata())?,
+        correlation,
+        deduplication,
+    )
+    .map_err(|_| invalid_metadata())
+}
+
+pub(in crate::broker) fn check_size(item: &LeasedDelivery, maximum: u32) -> Result<(), StoreError> {
+    if encode(item).encoded_size() > maximum as usize {
+        return Err(StoreError::DeliveryTooLarge);
+    }
+    Ok(())
+}
+
+pub(super) fn encode(item: &LeasedDelivery) -> Message {
+    let stored = item.message();
+    let source = stored.message();
+    let mut message = Message::with_body(Bytes::copy_from_slice(source.payload()));
+    message.set_header(Header {
+        durable: true,
+        delivery_count: u32::try_from(item.attempt_count().get() - 1).unwrap_or(u32::MAX),
+        ..Header::default()
+    });
+    message.set_properties(|properties| {
+        *properties.message_id_mut() = Some(MessageId::Ulong(stored.id().as_u64()));
+        *properties.subject_mut() = Some(source.subject().as_str().to_owned().into());
+        *properties.content_type_mut() = Some(source.content_type().to_string().into());
+        *properties.correlation_id_mut() = source
+            .metadata()
+            .correlation_id()
+            .as_ref()
+            .map(|value| MessageId::String(value.clone().into()));
+    });
+    for (name, value) in source.metadata().headers().values() {
+        message.set_app_property(name.clone(), value.clone());
+    }
+    message
+}
+
+fn unsupported() -> AmqpError {
+    AmqpError::not_implemented().text("expected AMQP message format 0 with one binary Data section")
+}
+
+fn invalid_metadata() -> AmqpError {
+    AmqpError::invalid_field().text("invalid message metadata or payload")
+}

@@ -65,6 +65,8 @@ foreach (var delivery in batch)
 
 For a long-running worker, the SDK offers typed handlers, automatic lease renewal, and a hosted consumer for .NET dependency injection. Other languages can use the [HTTP API](docs/http-api.md). [SDK guide](docs/dotnet-sdk.md)
 
+[Experimental AMQP 1.0](docs/amqp.md) adds an opt-in TLS listener for AMQP clients using the same queues and application permissions.
+
 ## See your broker in action
 
 Open the [broker console](docs/admin.md) to watch throughput and backlog, follow a topic message into its subscriptions, or inspect and redrive a dead letter. Administrators can manage resources, API keys and configuration revisions from the same container. Sign in through the identity provider configured for the federated profile.
