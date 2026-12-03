@@ -59,6 +59,10 @@ The sender link determines the destination. Receive transfers include the SPOOL 
 
 AMQP uses receiver settlement mode `First`. A local consumer acknowledgement can still be followed by redelivery if the connection drops before settlement commits. The standard SPOOL lease duration is 30 seconds.
 
+The broker checks the encoded message against the receiver link's advertised size limit before reserving it. Use a receiver with a larger limit if the broker closes a link with `amqp:link:message-size-exceeded`. Another receiver can still consume the message on its original attempt.
+
+With drain credit, the broker sends available messages before returning unused credit. When a drain has credit for several messages, settle each delivery as it arrives to progress the drain.
+
 ## Limits and supported scope
 
 The experiment supports static links, transfer format 0, and a single binary data section. It excludes AMQP 0-9-1, AMQP transactions, dynamic nodes, link resumption, client-side filters, AMQP lease renewal, and Azure Service Bus APIs or CBS. Queue and subscription configuration, inspection, and redrive use SPOOL's existing administration surfaces.
@@ -66,5 +70,7 @@ The experiment supports static links, transfer format 0, and a single binary dat
 The listener admits up to 32 simultaneous connections, with eight concurrent handshakes and a ten-second handshake deadline. Each connection supports up to four sessions and eight links. The frame limit is 64 KiB and the reassembly limit is 272 KiB. At most one outbound delivery per link is unsettled. The AMQP listener has a shared budget of 25 storage operations per second with a burst of 25, in addition to the broker's shared global and per-application limits.
 
 An attached AMQP receiver uses one of the application's two consumer slots until its link closes. HTTP receives use the same slots while the request runs.
+
+The broker reserves capacity for settlement when it admits a receive. An empty receive returns the unused settlement capacity and waits for storage activity, flow changes, or the next scheduled delivery.
 
 Continue to use the HTTP listener for `/livez` and `/readyz`. The AMQP listener logs startup and uses the existing storage and messaging metrics. Broker diagnostics omit raw protocol frames and credentials.

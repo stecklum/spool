@@ -57,7 +57,7 @@ sha2 = "0.10.9"
 jsonwebtoken = { version = "11.1", features = ["aws_lc_rs"] }
 
 [target.'cfg(unix)'.dependencies]
-ntex-amqp = { version = "6", optional = true }
+ntex-amqp = { path = "vendor/ntex-amqp", version = "6.4.0", optional = true }
 ntex-bytes = { version = "1", optional = true }
 ntex-io = { version = "4", optional = true }
 ntex-net = { version = "4", features = ["tokio"], optional = true }

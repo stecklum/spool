@@ -83,6 +83,8 @@ pub(crate) enum StoreError {
     #[cfg(test)]
     PublishGroup(std::sync::Arc<StoreError>),
     Receive(Error),
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    DeliveryTooLarge,
     InvalidReceiveLimit,
     InvalidCompleteBatch,
     StatisticsInterrupted,
@@ -174,6 +176,8 @@ impl Display for StoreError {
             #[cfg(test)]
             Self::PublishGroup(error) => write!(f, "publish group failed: {error}"),
             Self::Publish(error) => write!(f, "failed to publish message in SQLite: {error}"),
+            #[cfg(all(unix, feature = "experimental-amqp"))]
+            Self::DeliveryTooLarge => f.write_str("delivery exceeds the peer message size limit"),
             Self::Receive(error) => write!(f, "failed to reserve delivery in SQLite: {error}"),
             Self::Forbidden => f.write_str("consumer access is forbidden"),
             Self::ReadLeaseScope(error) => {
@@ -226,6 +230,8 @@ impl Display for StoreError {
 impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            #[cfg(all(unix, feature = "experimental-amqp"))]
+            Self::DeliveryTooLarge => None,
             Self::Open { source, .. } | Self::Configure { source, .. } => Some(source),
             Self::Migration(error) | Self::Insert(error) | Self::Read(error) => Some(error),
             Self::WriteResource(error) | Self::ReadResource(error) => Some(error),

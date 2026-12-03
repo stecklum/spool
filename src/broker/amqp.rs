@@ -8,7 +8,7 @@ use std::{
 };
 
 use ntex_amqp::{
-    AmqpServiceConfig,
+    AmqpServiceConfig, ConnectionRef,
     codec::protocol::SaslCode,
     server::{Handshake, HandshakeAck, HandshakeError, Server},
 };
@@ -29,11 +29,11 @@ use super::{
     access::{Access, AmqpConfig, Snapshot},
     api::target::DataAccess,
     security::{Principal, authorization::ApplicationIdentity, rate_limit::TokenBucket},
-    store::{AccessGuard, actor::MessageStoreHandle},
+    store::actor::MessageStoreHandle,
 };
 
 mod links;
-mod messages;
+pub(super) mod messages;
 
 const CONNECTIONS: usize = 32;
 const HANDSHAKES: usize = 8;
@@ -158,6 +158,7 @@ impl Listener {
                 };
                 let (admitted, ready) = oneshot::channel();
                 let tasks = Rc::new(RefCell::new(JoinSet::new()));
+                let connection = Rc::new(RefCell::new(None));
                 let handshake = HandshakeContext {
                     access: access.clone(),
                     authentication,
@@ -165,6 +166,7 @@ impl Listener {
                     budget,
                     admitted: RefCell::new(Some((admitted, handshake_slot))),
                     tasks: tasks.clone(),
+                    connection: connection.clone(),
                 };
                 let service = Server::builder(fn_service_st(authenticate))
                     .control(fn_service_st(links::control))
@@ -190,9 +192,13 @@ impl Listener {
                     // Errors from the protocol library can contain frame contents.
                     _ = service.call(((), io)) => {}
                 }
-                io_ref.terminate();
+                if let Some(connection) = connection.borrow_mut().take() {
+                    connection.force_close();
+                } else {
+                    io_ref.terminate();
+                }
                 let mut link_tasks = std::mem::take(&mut *tasks.borrow_mut());
-                link_tasks.shutdown().await;
+                while link_tasks.join_next().await.is_some() {}
             });
         };
         // If accepting fails, first let the supervisor cancel the other components.
@@ -221,6 +227,7 @@ struct HandshakeContext {
     budget: Budget,
     admitted: RefCell<Option<HandshakeSlot>>,
     tasks: LinkTasks,
+    connection: Rc<RefCell<Option<ConnectionRef>>>,
 }
 
 async fn authenticate(
@@ -262,10 +269,10 @@ async fn authenticate(
         return Err(HandshakeError::Sasl(SaslCode::Auth));
     }
     let guard = ctx.authentication.guard(snapshot.clone(), &identity);
+    *ctx.connection.borrow_mut() = Some(open.sink().get_ref());
     let _ = admitted.send((snapshot.clone(), identity.expires_at));
     Ok(open.ack(Connection {
         access: LinkAccess {
-            guard: guard.clone(),
             store: ctx.store.with_access_guard(Some(guard)),
             snapshot,
             principal: identity.principal,
@@ -325,7 +332,6 @@ impl Connection {
 
 #[derive(Clone)]
 struct LinkAccess {
-    guard: AccessGuard,
     store: MessageStoreHandle,
     snapshot: Arc<Snapshot>,
     principal: Principal,
@@ -335,8 +341,30 @@ struct LinkAccess {
 
 impl LinkAccess {
     fn charge(&self) -> bool {
-        take_token(&self.budget)
-            && self.snapshot.limits.global().is_ok()
-            && self.snapshot.limits.application(&self.application).is_ok()
+        self.reserve_requests(1)
+    }
+
+    fn reserve_requests(&self, count: u32) -> bool {
+        if !self
+            .budget
+            .borrow_mut()
+            .try_take_count(Instant::now(), count)
+        {
+            return false;
+        }
+        if !self
+            .snapshot
+            .limits
+            .reserve_requests(&self.application, count)
+        {
+            self.budget.borrow_mut().refund(count);
+            return false;
+        }
+        true
+    }
+
+    fn refund_request(&self) {
+        self.budget.borrow_mut().refund(1);
+        self.snapshot.limits.refund_requests(&self.application, 1);
     }
 }

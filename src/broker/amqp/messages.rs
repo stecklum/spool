@@ -1,6 +1,6 @@
 use ntex_amqp::{
     codec::{
-        Decode, Message,
+        Decode, Encode, Message,
         protocol::{Header, MessageId, Section, Transfer, TransferBody},
         types::{Variant, VecStringMap},
     },
@@ -11,6 +11,7 @@ use ntex_bytes::Bytes;
 use crate::broker::{
     delivery::LeasedDelivery,
     message::{MessageHeaders, MessageMetadata, MessageTtl, NewMessage, PublishTarget},
+    store::StoreError,
 };
 
 const DEDUPLICATION_KEY: &str = "spool-deduplication-key";
@@ -113,6 +114,13 @@ fn metadata(
         deduplication,
     )
     .map_err(|_| invalid_metadata())
+}
+
+pub(in crate::broker) fn check_size(item: &LeasedDelivery, maximum: u32) -> Result<(), StoreError> {
+    if encode(item).encoded_size() > maximum as usize {
+        return Err(StoreError::DeliveryTooLarge);
+    }
+    Ok(())
 }
 
 pub(super) fn encode(item: &LeasedDelivery) -> Message {

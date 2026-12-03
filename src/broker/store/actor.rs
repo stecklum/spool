@@ -173,6 +173,14 @@ enum MessageStoreCommand {
         request: Box<ReceiveBatchRequest>,
         response: oneshot::Sender<Result<ReceiveBatchResult, StoreError>>,
     },
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    ReceiveAmqp {
+        access: ConsumerAccess,
+        namespace: EntityName,
+        target: DeliveryTarget,
+        max_message_size: Option<u32>,
+        response: oneshot::Sender<Result<ReceiveBatchResult, StoreError>>,
+    },
     Complete {
         access: ConsumerAccess,
         settlement: LeaseSettlement,
@@ -293,6 +301,8 @@ impl MessageStoreCommand {
             Self::Insert { .. } => "insert",
             Self::Publish(_) => "publish",
             Self::ReceiveBatch { .. } => "receive_batch",
+            #[cfg(all(unix, feature = "experimental-amqp"))]
+            Self::ReceiveAmqp { .. } => "receive_batch",
             Self::Complete { .. } => "complete",
             Self::CompleteBatch { .. } => "complete_batch",
             Self::Renew { .. } => "renew",
@@ -486,6 +496,35 @@ impl MessageStoreHandle {
             || ready(()),
         )
         .await
+    }
+
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    pub(in crate::broker) async fn receive_amqp(
+        &self,
+        access: ConsumerAccess,
+        namespace: EntityName,
+        target: DeliveryTarget,
+        max_message_size: Option<u32>,
+    ) -> Result<(Option<LeasedDelivery>, Option<SystemTime>), StoreError> {
+        let mut batch = self
+            .request(|response| MessageStoreCommand::ReceiveAmqp {
+                access,
+                namespace,
+                target,
+                max_message_size,
+                response,
+            })
+            .await?;
+        let next_wakeup = batch
+            .next_wakeup_at_unix_ms
+            .map(super::unix_ms_to_system_time)
+            .transpose()?;
+        Ok((batch.deliveries.pop(), next_wakeup))
+    }
+
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    pub(in crate::broker) fn availability_changed(&self) -> impl Future<Output = ()> + '_ {
+        self.availability.notified()
     }
 
     async fn wait_for_deliveries<F: Future<Output = ()>>(
@@ -1107,6 +1146,31 @@ fn run_command(
         }
         MessageStoreCommand::ReceiveBatch { request, response } => {
             let _ = response.send(request.reserve(store));
+        }
+        #[cfg(all(unix, feature = "experimental-amqp"))]
+        MessageStoreCommand::ReceiveAmqp {
+            access,
+            namespace,
+            target,
+            max_message_size,
+            response,
+        } => {
+            let result = check_access(store).and_then(|()| {
+                store.receive_batch_checked(
+                    &access,
+                    &namespace,
+                    &target,
+                    1,
+                    SystemTime::now,
+                    |delivery| match max_message_size {
+                        Some(maximum) => {
+                            crate::broker::amqp::messages::check_size(delivery, maximum)
+                        }
+                        None => Ok(()),
+                    },
+                )
+            });
+            let _ = response.send(result);
         }
         MessageStoreCommand::Complete {
             access,

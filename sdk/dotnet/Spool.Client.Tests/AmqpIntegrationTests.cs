@@ -127,8 +127,17 @@ public sealed partial class BrokerIntegrationTests
             await Assert.ThrowsAsync<AmqpException>(() =>
                 sender.SendAsync(BinaryMessage(payload: new byte[256 * 1024 + 1]), AmqpTimeout));
             await sender.SendAsync(BinaryMessage(payload: new byte[128 * 1024]), AmqpTimeout);
+            var limited = new ReceiverLink(consumer, "bounded-message", new Attach
+            {
+                Source = new Source { Address = "queue:jobs" },
+                MaxMessageSize = 1024
+            }, null);
+            limited.SetCredit(1, CreditMode.Manual);
+            var tooLarge = await Assert.ThrowsAsync<AmqpException>(() => limited.ReceiveAsync(AmqpTimeout));
+            Assert.Equal(ErrorCode.MessageSizeExceeded, tooLarge.Error.Condition);
             var fragmented = Assert.Single(await worker.ReceiveAsync(Queue, new()));
             Assert.Equal(128 * 1024, fragmented.Message.Payload.Length);
+            Assert.Equal(1ul, fragmented.AttemptCount);
             await worker.CompleteAsync(fragmented.Lease);
 
             var receiver = new ReceiverLink(consumer, "consume-jobs", "queue:jobs");
@@ -155,24 +164,40 @@ public sealed partial class BrokerIntegrationTests
             await worker.CompleteAsync(retried.Lease);
             await receiver.CloseAsync().WaitAsync(AmqpTimeout);
 
+            httpReceipt = await producer.PublishAsync(Publication());
+            var drain = new ReceiverLink(consumer, "drain-jobs", "queue:jobs");
+            drain.SetCredit(2, CreditMode.Drain);
+            item = Assert.IsType<Message>(await drain.ReceiveAsync(AmqpTimeout));
+            Assert.Equal(httpReceipt.MessageId, item.Properties.GetMessageId().ToString());
+            drain.Accept(item);
+            Assert.Null(await drain.ReceiveAsync(TimeSpan.FromMilliseconds(250)));
+            await drain.CloseAsync().WaitAsync(AmqpTimeout);
+
             var topic = new SenderLink(publisher, "publish-topic", "topic:events");
             await topic.SendAsync(BinaryMessage(), AmqpTimeout);
             var audit = new ReceiverLink(consumer, "consume-audit", "subscription:events/audit");
             audit.SetCredit(1, false);
             var eventMessage = Assert.IsType<Message>(await audit.ReceiveAsync(AmqpTimeout));
             audit.Accept(eventMessage);
+            await audit.CloseAsync().WaitAsync(AmqpTimeout);
             var report = Assert.Single(await worker.ReceiveAsync(HttpDeliveryTarget.Subscription("events", "report"), new()));
             Assert.Equal(report.Message.MessageId, eventMessage.Properties.GetMessageId().ToString());
             await worker.CompleteAsync(report.Lease);
             await WaitForAuditCompletionAsync(database);
-            await audit.CloseAsync().WaitAsync(AmqpTimeout);
             Assert.Empty(await worker.ReceiveAsync(HttpDeliveryTarget.Subscription("events", "audit"), new()));
+
+            httpReceipt = await producer.PublishAsync(Publication());
+            var graceful = new ReceiverLink(consumer, "close-after-accept", "queue:jobs");
+            graceful.SetCredit(1, CreditMode.Manual);
+            var accepted = Assert.IsType<Message>(await graceful.ReceiveAsync(AmqpTimeout));
+            Assert.Equal(httpReceipt.MessageId, accepted.Properties.GetMessageId().ToString());
 
             httpReceipt = await producer.PublishAsync(Publication());
             var lost = new ReceiverLink(consumer, "disconnect-with-lease", "queue:jobs");
             lost.SetCredit(1, false);
             item = Assert.IsType<Message>(await lost.ReceiveAsync(AmqpTimeout));
             Assert.Equal(httpReceipt.MessageId, item.Properties.GetMessageId().ToString());
+            graceful.Accept(accepted);
             await consumption.CloseAsync().WaitAsync(AmqpTimeout);
             Assert.Empty(await worker.ReceiveAsync(Queue, new()));
 

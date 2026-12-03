@@ -1,10 +1,13 @@
-use std::time::{Duration, SystemTime};
+use std::{
+    future::pending,
+    time::{Duration, SystemTime},
+};
 
 use ntex_amqp::{
     ControlFrame, ControlFrameKind, Delivery, ReceiverLink, SenderLink, State,
     codec::protocol::{
-        Accepted, AmqpError as Condition, Attach, DeliveryState, ReceiverSettleMode, Rejected,
-        SenderSettleMode,
+        Accepted, AmqpError as Condition, Attach, DeliveryState, LinkError, ReceiverSettleMode,
+        Rejected, SenderSettleMode,
     },
     error::AmqpError,
     types::Message,
@@ -19,7 +22,6 @@ use crate::broker::{
     store::StoreError,
 };
 
-const EMPTY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const BUDGET_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 pub(super) async fn control(
@@ -72,18 +74,12 @@ pub(super) async fn control(
                 .await
                 .map_err(attach_error)?;
             response.with(set_unsettled);
+            link.set_manual_drain();
             let link = link.clone();
             state.tasks().spawn_local(async move {
                 let (_slot, _consumer_slot) = (slot, consumer_slot);
-                let closed = link.on_close();
-                tokio::select! {
-                    biased;
-                    _ = closed => {}
-                    result = consume(&context, &link, consumer, target) => {
-                        if let Err(error) = result {
-                            let _ = timeout(Duration::from_secs(2), link.close_with_error(error)).await;
-                        }
-                    }
+                if let Err(error) = consume(&context, &link, consumer, target).await {
+                    let _ = timeout(Duration::from_secs(2), link.close_with_error(error)).await;
                 }
             });
         }
@@ -238,25 +234,39 @@ async fn consume(
 ) -> Result<(), AmqpError> {
     let namespace = context.application.namespace();
     while link.ready().await {
-        if link.credit() == 0 || !context.charge() {
-            sleep(BUDGET_POLL_INTERVAL).await;
+        // Reserve budget for both the receive and its eventual settlement. A
+        // delivery already on the wire must not compete with new work for tokens.
+        if !context.reserve_requests(2) {
+            tokio::select! {
+                _ = link.on_close() => return Ok(()),
+                _ = sleep(BUDGET_POLL_INTERVAL) => {}
+            }
             continue;
         }
-        let Some(item) = context
-            .store
-            .receive_wait_guarded(
-                access.clone(),
-                namespace.clone(),
-                target.clone(),
-                1,
-                Duration::ZERO,
-                context.guard.clone(),
-            )
-            .await
-            .map_err(attach_error)?
-            .pop()
-        else {
-            sleep(EMPTY_POLL_INTERVAL).await;
+        let mut settlement_budget = SettlementBudget(Some(context));
+        // Register before the storage read so that a publish or flow update
+        // concurrent with an empty read is still observed.
+        let available = context.store.availability_changed();
+        let credit_updated = link.on_credit_update();
+        let (item, next_wakeup) = tokio::select! {
+            biased;
+            _ = link.on_close() => return Ok(()),
+            result = context.store.receive_amqp(
+                access.clone(), namespace.clone(), target.clone(), link.max_message_size(),
+            ) => result.map_err(attach_error)?,
+        };
+        let Some(item) = item else {
+            drop(settlement_budget);
+            if link.drain_requested() {
+                link.finish_drain();
+            } else {
+                tokio::select! {
+                    _ = link.on_close() => return Ok(()),
+                    _ = available => {}
+                    _ = credit_updated => {}
+                    _ = wait_until_available(next_wakeup) => {}
+                }
+            }
             continue;
         };
         let lease = item.lease();
@@ -269,22 +279,53 @@ async fn consume(
             .await
             .map_err(|_| AmqpError::not_allowed().text("lease expired"))?
             .map_err(|_| AmqpError::not_allowed().text("delivery transfer failed"))?;
+        if link.credit() == 0 && link.drain_requested() {
+            link.finish_drain();
+        }
         let settlement = LeaseSettlement::new(namespace.clone(), item.id(), lease.token());
+        // The driver wakes Delivery::wait on detach. Let it return an already
+        // received disposition even if the link or connection is now closed.
         if !matches!(
             timeout_at(
                 deadline,
-                settle(context, &mut delivery, access.clone(), settlement)
+                settle(
+                    context,
+                    &mut delivery,
+                    access.clone(),
+                    settlement,
+                    &mut settlement_budget
+                )
             )
             .await,
             Ok(Ok(()))
         ) {
-            // Suppress the driver's implicit disposition on drop when SQLite
-            // did not confirm the requested settlement.
-            link.session().connection().force_close();
+            if !link.is_closed() {
+                // Suppress the driver's implicit disposition when SQLite did not
+                // confirm the requested settlement.
+                link.session().connection().force_close();
+            }
             return Ok(());
         }
     }
     Ok(())
+}
+
+async fn wait_until_available(at: Option<SystemTime>) {
+    if let Some(at) = at {
+        sleep(at.duration_since(SystemTime::now()).unwrap_or_default()).await;
+    } else {
+        pending::<()>().await;
+    }
+}
+
+struct SettlementBudget<'a>(Option<&'a LinkAccess>);
+
+impl Drop for SettlementBudget<'_> {
+    fn drop(&mut self) {
+        if let Some(context) = self.0 {
+            context.refund_request();
+        }
+    }
 }
 
 async fn settle(
@@ -292,6 +333,7 @@ async fn settle(
     delivery: &mut Delivery,
     access: ConsumerAccess,
     settlement: LeaseSettlement,
+    budget: &mut SettlementBudget<'_>,
 ) -> Result<(), AmqpError> {
     let outcome = delivery
         .wait()
@@ -306,9 +348,7 @@ async fn settle(
             )
         })
         .ok_or_else(|| AmqpError::not_implemented().text("unsupported delivery outcome"))?;
-    while !context.charge() {
-        sleep(BUDGET_POLL_INTERVAL).await;
-    }
+    budget.0 = None;
     match outcome {
         DeliveryState::Accepted(_) => context.store.complete(access, settlement).await,
         DeliveryState::Rejected(_) => context.store.abandon(access, settlement).await,
@@ -339,6 +379,10 @@ fn attach_error(error: StoreError) -> AmqpError {
             AmqpError::not_found()
         }
         StoreError::LeaseLost => AmqpError::not_allowed().text("lease lost"),
+        StoreError::DeliveryTooLarge => {
+            AmqpError::with_error(LinkError::MessageSizeExceeded.into())
+                .text("delivery exceeds the receiver's maximum message size")
+        }
         _ => AmqpError::internal_error().text("storage operation failed"),
     }
 }

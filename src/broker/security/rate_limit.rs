@@ -30,17 +30,27 @@ impl TokenBucket {
     }
 
     pub(in crate::broker) fn try_take(&mut self, now: Instant) -> bool {
+        self.try_take_count(now, 1)
+    }
+
+    pub(in crate::broker) fn try_take_count(&mut self, now: Instant, count: u32) -> bool {
         let Some(elapsed) = now.checked_duration_since(self.last_refill) else {
             return false;
         };
         let refill = elapsed.as_nanos().saturating_mul(self.rate);
         self.balance = self.balance.saturating_add(refill).min(self.capacity);
         self.last_refill = now;
-        if self.balance < TOKEN_UNIT {
+        let cost = u128::from(count) * TOKEN_UNIT;
+        if self.balance < cost {
             return false;
         }
-        self.balance -= TOKEN_UNIT;
+        self.balance -= cost;
         true
+    }
+
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    pub(in crate::broker) fn refund(&mut self, count: u32) {
+        self.balance = (self.balance + u128::from(count) * TOKEN_UNIT).min(self.capacity);
     }
 }
 
@@ -114,6 +124,44 @@ impl RateLimits {
         Ok(())
     }
 
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    pub(in crate::broker) fn reserve_requests(
+        &self,
+        identity: &ApplicationIdentity,
+        count: u32,
+    ) -> bool {
+        let Ok(mut global) = self.global.lock() else {
+            return false;
+        };
+        let Some(application) = self.applications.get(identity) else {
+            return false;
+        };
+        let Ok(mut application) = application.requests.lock() else {
+            return false;
+        };
+        let now = (self.now)();
+        if !global.try_take_count(now, count) {
+            return false;
+        }
+        if !application.try_take_count(now, count) {
+            global.refund(count);
+            return false;
+        }
+        true
+    }
+
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    pub(in crate::broker) fn refund_requests(&self, identity: &ApplicationIdentity, count: u32) {
+        if let Ok(mut global) = self.global.lock() {
+            global.refund(count);
+        }
+        if let Some(application) = self.applications.get(identity)
+            && let Ok(mut requests) = application.requests.lock()
+        {
+            requests.refund(count);
+        }
+    }
+
     pub(crate) fn consumer_slots(&self, identity: &ApplicationIdentity) -> Option<&Arc<Semaphore>> {
         self.applications
             .get(identity)
@@ -157,4 +205,37 @@ fn token_bucket_enforces_burst_rate_and_fractional_refill() {
     assert!(bucket.try_take(far));
     assert!(bucket.try_take(far));
     assert!(!bucket.try_take(far));
+}
+
+#[cfg(all(test, unix, feature = "experimental-amqp"))]
+#[test]
+fn reserve_receive_and_settlement_budget_together() {
+    use std::sync::OnceLock;
+
+    fn now() -> Instant {
+        static NOW: OnceLock<Instant> = OnceLock::new();
+        *NOW.get_or_init(Instant::now)
+    }
+
+    let policy = AuthorizationPolicy::parse(
+        br#"
+        [[applications]]
+        namespace = "demo"
+        application = "consumer"
+        consume = ["queue:jobs"]
+        "#,
+    )
+    .unwrap();
+    let consumer = policy.identities().next().unwrap();
+    let limits = RateLimits::with_limits(&policy, (25, 3), (20, 2), now);
+
+    assert!(limits.reserve_requests(consumer, 2));
+    assert!(!limits.reserve_requests(consumer, 1));
+    // The failed application reservation left the global token available.
+    assert_eq!(limits.global(), Ok(()));
+    assert!(!limits.reserve_requests(consumer, 1));
+    // An empty receive returns its unused settlement reservation.
+    limits.refund_requests(consumer, 1);
+    assert!(limits.reserve_requests(consumer, 1));
+    assert_eq!(limits.global(), Err(RateLimitError::Exhausted));
 }

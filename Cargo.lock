@@ -1344,8 +1344,6 @@ dependencies = [
 [[package]]
 name = "ntex-amqp"
 version = "6.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0961da5fc93870d61b9eb9e5394a74e3ba2db99c2969cf4f400fb72653392e26"
 dependencies = [
  "bitflags",
  "derive_more",

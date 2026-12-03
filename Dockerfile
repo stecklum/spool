@@ -38,6 +38,7 @@ RUN --mount=type=secret,id=build_ca set -eu; \
 
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY vendor/ntex-amqp ./vendor/ntex-amqp
 RUN --mount=type=secret,id=build_ca \
     --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked set -eu; \
@@ -59,6 +60,7 @@ RUN apt-get update \
 COPY --from=builder /usr/local/bin/spool /usr/local/bin/spoolctl /usr/local/bin/
 COPY --from=console /web/dist /usr/local/share/spool/admin
 COPY LICENSE /usr/share/licenses/spool/LICENSE
+COPY vendor/ntex-amqp/LICENSE-APACHE vendor/ntex-amqp/LICENSE-MIT /usr/share/licenses/spool/ntex-amqp/
 LABEL org.opencontainers.image.title="SPOOL" \
       org.opencontainers.image.description="Persistent message broker for queues and topic subscriptions" \
       org.opencontainers.image.source="https://github.com/stecklum/spool" \
