@@ -162,7 +162,8 @@ async fn serve_target(
                     version: env!("CARGO_PKG_VERSION"),
                 },
             )
-            .await?;
+            .await?
+            .with_statistics(statistics.clone());
             let router = api::target::management(
                 store.clone(),
                 access.clone(),
@@ -395,7 +396,8 @@ async fn serve_broker(
                     version: env!("CARGO_PKG_VERSION"),
                 },
             )
-            .await?,
+            .await?
+            .with_statistics(statistics.clone()),
         ),
         None => None,
     };

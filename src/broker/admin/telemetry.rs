@@ -5,13 +5,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use opentelemetry::logs::AnyValue;
+use opentelemetry::{KeyValue, logs::AnyValue};
 use opentelemetry_sdk::{
     error::OTelSdkResult,
     logs::{LogBatch, LogExporter},
     metrics::{
         Temporality,
-        data::{AggregatedMetrics, MetricData, ResourceMetrics},
+        data::{AggregatedMetrics, HistogramDataPoint, MetricData, ResourceMetrics},
         exporter::PushMetricExporter,
     },
     trace::{SpanData, SpanExporter},
@@ -72,6 +72,67 @@ struct Diagnostic {
 #[derive(Debug)]
 pub(crate) struct MetricTap;
 
+fn http_group<'a>(attributes: impl Iterator<Item = &'a KeyValue>) -> &'static str {
+    let route = attributes
+        .filter(|attribute| attribute.key.as_str() == "http.route")
+        .find_map(|attribute| match &attribute.value {
+            opentelemetry::Value::String(route) => Some(route.as_str()),
+            _ => None,
+        });
+    match route {
+        Some("/livez" | "/readyz") => "http.probe",
+        Some(super::super::api::RECEIVE_HTTP_ROUTE) => "http.receive",
+        Some(route) if route.starts_with("/v1/") => "http.operation",
+        _ => "http.other",
+    }
+}
+
+#[derive(Default)]
+struct HistogramSummary {
+    buckets: Vec<u64>,
+    bounds: Vec<f64>,
+    maximum: Option<f64>,
+}
+
+impl HistogramSummary {
+    fn add(&mut self, point: &HistogramDataPoint<f64>) {
+        if self.bounds.is_empty() {
+            self.bounds = point.bounds().collect();
+        }
+        self.buckets.resize(self.bounds.len() + 1, 0);
+        for (bucket, count) in self.buckets.iter_mut().zip(point.bucket_counts()) {
+            *bucket += count;
+        }
+        if let Some(value) = point.max() {
+            self.maximum = Some(self.maximum.map_or(value, |maximum| maximum.max(value)));
+        }
+    }
+
+    fn percentiles(&self, name: &str, values: &mut BTreeMap<String, f64>) {
+        let total = self.buckets.iter().sum::<u64>();
+        if total == 0 {
+            return;
+        }
+        for percent in [50, 95, 99] {
+            let rank = total.saturating_mul(percent).div_ceil(100);
+            let mut count = 0;
+            if let Some(index) = self.buckets.iter().position(|bucket| {
+                count += bucket;
+                count >= rank
+            }) {
+                let upper = self.bounds.get(index).copied();
+                let estimate = match (upper, self.maximum) {
+                    (Some(upper), Some(maximum)) => Some(upper.min(maximum)),
+                    _ => upper.or(self.maximum),
+                };
+                if let Some(seconds) = estimate {
+                    values.insert(format!("{name}.p{percent}Ms"), seconds * 1000.0);
+                }
+            }
+        }
+    }
+}
+
 impl PushMetricExporter for MetricTap {
     async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
         let mut values = BTreeMap::new();
@@ -87,11 +148,18 @@ impl PushMetricExporter for MetricTap {
                         .unwrap_or_default()
                         .as_secs_f64();
                     if seconds > 0.0 {
-                        let count = sum
-                            .data_points()
-                            .map(|point| point.value() as f64)
-                            .sum::<f64>();
-                        values.insert(format!("{name}/s"), count / seconds);
+                        for point in sum.data_points() {
+                            let key = match name {
+                                "http.requests" => {
+                                    format!("{}.requests/s", http_group(point.attributes()))
+                                }
+                                "http.requests.rejected" => {
+                                    format!("{}.rejected/s", http_group(point.attributes()))
+                                }
+                                _ => format!("{name}/s"),
+                            };
+                            *values.entry(key).or_default() += point.value() as f64 / seconds;
+                        }
                     }
                 }
                 AggregatedMetrics::U64(MetricData::Gauge(gauge))
@@ -102,35 +170,21 @@ impl PushMetricExporter for MetricTap {
                     }
                 }
                 AggregatedMetrics::F64(MetricData::Histogram(histogram)) => {
-                    let mut buckets = Vec::new();
-                    let mut bounds = Vec::new();
-                    let mut maximum = None::<f64>;
+                    let mut summaries = BTreeMap::<_, HistogramSummary>::new();
                     for point in histogram.data_points() {
-                        if bounds.is_empty() {
-                            bounds = point.bounds().collect();
-                        }
-                        let counts = point.bucket_counts().collect::<Vec<_>>();
-                        buckets.resize(counts.len(), 0_u64);
-                        for (bucket, count) in buckets.iter_mut().zip(counts) {
-                            *bucket += count;
-                        }
-                        if let Some(value) = point.max() {
-                            maximum = Some(maximum.map_or(value, |current| current.max(value)));
-                        }
+                        let name = match name {
+                            "http.request.duration" => match http_group(point.attributes()) {
+                                "http.operation" => "http.operation.duration",
+                                "http.receive" => "http.receive.duration",
+                                "http.probe" => "http.probe.duration",
+                                _ => "http.other.duration",
+                            },
+                            _ => name,
+                        };
+                        summaries.entry(name).or_default().add(point);
                     }
-                    let n = buckets.iter().sum::<u64>();
-                    if n == 0 {
-                        continue;
-                    }
-                    for percent in [50, 95, 99] {
-                        let mut count = 0;
-                        if let Some(index) = buckets.iter().position(|bucket| {
-                            count += bucket;
-                            count >= n.saturating_mul(percent).div_ceil(100)
-                        }) && let Some(bound) = bounds.get(index).copied().or(maximum)
-                        {
-                            values.insert(format!("{name}.p{percent}Ms"), bound * 1000.0);
-                        }
+                    for (name, summary) in summaries {
+                        summary.percentiles(name, &mut values);
                     }
                 }
                 _ => {}
@@ -147,8 +201,12 @@ impl PushMetricExporter for MetricTap {
             "deliveries.retries_scheduled/s",
             "deliveries.dead_lettered/s",
             "deliveries.lease_lost/s",
-            "http.requests/s",
-            "http.requests.rejected/s",
+            "http.operation.requests/s",
+            "http.receive.requests/s",
+            "http.probe.requests/s",
+            "http.other.requests/s",
+            "http.operation.rejected/s",
+            "http.receive.rejected/s",
             "webhook.attempts/s",
         ] {
             values.entry(rate.to_owned()).or_insert(0.0);
@@ -199,6 +257,8 @@ impl SpanExporter for TraceTap {
                             | "auth_method"
                             | "http_status"
                             | "settlement"
+                            | "deliveries"
+                            | "request.duration_ms"
                     )
                 })
                 .map(|item| {
@@ -247,6 +307,16 @@ impl LogExporter for LogTap {
                             | "broker retention batch committed"
                             | "Administrative read failed"
                             | "statistics sampling failed"
+                            | "Broker is waiting for its first access policy"
+                            | "Broker is ready"
+                            | "Broker lost readiness"
+                            | "Broker shutdown started"
+                            | "Broker access policy applied"
+                            | "Broker configuration applied"
+                            | "Broker statistics sampling started"
+                            | "Broker statistics sampling recovered"
+                            | "Broker statistics sampling failed"
+                            | "Slow broker HTTP request"
                     ) =>
                 {
                     message.as_str().to_owned()
@@ -256,16 +326,19 @@ impl LogExporter for LogTap {
             let fields = record
                 .attributes_iter()
                 .filter_map(|(key, value)| {
-                    if !matches!(key.as_str(), "category" | "component" | "operation") {
-                        return None;
-                    }
-                    match value {
-                        AnyValue::String(value) => Some((
-                            key.as_str(),
-                            value.as_str().chars().take(100).collect::<String>(),
-                        )),
+                    let value = match (key.as_str(), value) {
+                        (
+                            "category" | "component" | "operation" | "reason" | "http.route",
+                            AnyValue::String(value),
+                        ) => Some(value.as_str().chars().take(100).collect::<String>()),
+                        (
+                            "http.response.status_code" | "failed_samples" | "revision",
+                            AnyValue::Int(value),
+                        ) => Some(value.to_string()),
+                        ("duration_ms", AnyValue::Double(value)) => Some(format!("{value:.2}")),
                         _ => None,
-                    }
+                    }?;
+                    Some((key.as_str(), value))
                 })
                 .collect::<BTreeMap<_, _>>();
             enqueue(Diagnostic {
@@ -319,6 +392,7 @@ impl Telemetry {
         let time = now_ms();
         let mut target = None;
         let mut sampled = None;
+        let mut target_status = None;
         if key != "broker" {
             let cached = self
                 .live
@@ -328,15 +402,25 @@ impl Telemetry {
                 .filter(|(ts, _)| time - *ts < 4_000)
                 .cloned();
             let point = match cached {
-                Some(cached) => Some(cached),
-                None => self
-                    .reader
-                    .read(move |db| inspect::counts(db, &scope))
-                    .await
-                    .ok()
-                    .map(|value| (now_ms(), value)),
+                Some(cached) => Ok(Some(cached)),
+                None => {
+                    self.reader
+                        .read(move |db| {
+                            let tx = db.transaction()?;
+                            if !scope.exists(&tx)? {
+                                return Ok(None);
+                            }
+                            Ok(Some((now_ms(), inspect::counts(&tx, &scope)?)))
+                        })
+                        .await
+                }
             };
-            if let Some((timestamp, value)) = point {
+            target_status = Some(match &point {
+                Ok(Some(_)) => "fresh",
+                Ok(None) => "missing",
+                Err(_) => "unavailable",
+            });
+            if let Ok(Some((timestamp, value))) = point {
                 let mut live = self.live.lock().map_err(|_| AdminError::Unavailable)?;
                 if live.len() >= 64 {
                     live.retain(|_, (ts, _)| time - *ts < 10_000);
@@ -348,7 +432,9 @@ impl Telemetry {
                 target = Some(value);
             }
         }
-        Ok(json!({"scope":key,"timeMs":time,"global":global,"target":target,"targetAtMs":sampled}))
+        Ok(
+            json!({"scope":key,"timeMs":time,"global":global,"target":target,"targetAtMs":sampled,"targetStatus":target_status}),
+        )
     }
 
     pub(super) async fn run(
@@ -383,7 +469,14 @@ impl Telemetry {
                         let time = now_ms();
                         let points = scopes
                             .iter()
-                            .map(|scope| Ok((scope.key(), time, inspect::counts(&tx, scope)?)))
+                            .filter_map(|scope| match scope.exists(&tx) {
+                                Ok(true) => Some(
+                                    inspect::counts(&tx, scope)
+                                        .map(|counts| (scope.key(), time, counts)),
+                                ),
+                                Ok(false) => None,
+                                Err(error) => Some(Err(error)),
+                            })
                             .collect::<rusqlite::Result<Vec<_>>>()?;
                         tx.commit()?;
                         Ok(points)
@@ -435,7 +528,7 @@ impl Telemetry {
     pub(super) async fn history(&self, scope: Scope, minutes: i64) -> Result<Value, AdminError> {
         let key = scope.key();
         let from = now_ms() - minutes * 60_000;
-        let bucket = (minutes * 60_000 / 360).max(5_000);
+        let bucket = (minutes * 60_000 / 360).max(if key == "broker" { 5_000 } else { 15_000 });
         self.query(move |db|{
             let mut stmt=db.prepare("SELECT time_ms,data FROM samples WHERE scope=?1 AND time_ms IN
                  (SELECT max(time_ms) FROM samples WHERE scope=?1 AND time_ms>=?2 GROUP BY time_ms/?3)

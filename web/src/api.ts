@@ -4,7 +4,7 @@ export const base = '/admin/api/v1'
 export type Role = 'viewer' | 'operator' | 'admin'
 export type Auth = { csrf: string; brokerRole: Role | null; namespaceRoles: Record<string, Role> }
 export type Session = { signedIn: false; oidc: boolean; recovery: boolean } |
-  (Auth & { signedIn: true; actor: string; role: Role; managedPolicy: boolean; canIssueKeys: boolean })
+  (Auth & { signedIn: true; actor: string; role: Role; managedPolicy: boolean; canIssueKeys: boolean; keyTtlSeconds?: number | null })
 
 const roleRank: Record<Role, number> = { viewer: 0, operator: 1, admin: 2 }
 
@@ -19,15 +19,18 @@ export function namespacesWithRole(auth: Auth, minimum: Role): string[] {
 }
 
 export type Kind = 'namespace' | 'queue' | 'topic' | 'subscription'
-export type Resource = { kind: Kind; namespace: string; name: string; topic?: string; filters: string[] }
+export type Resource = { kind: Kind; namespace: string; name: string; topic?: string; filters: string[];
+  counts?: { pending: number; deadLettered: number } }
 export type Scope = { namespace?: string; kind?: string; name?: string; subscription?: string }
-export type Page<T> = { items: T[]; nextAfter?: string; nextBefore?: string }
+export type Page<T> = { items: T[]; nextAfter?: string; nextBefore?: string; sampledAtMs?: number | null }
 export type Item = {
   messageId: string; deliveryId?: string; subject: string; contentType: string; status: string;
   state?: string; acceptedAtMs: number; expiresAtMs?: number; namespace: string; target: string;
   subscription?: string; attempt?: number; deliveryCount?: number; bytes: number; reason?: string
+  availableAtMs?: number; leaseExpiresAtMs?: number; deadLetteredAtMs?: number
+  redriveMessageId?: string; redriveDeliveryId?: string
 }
-export type Delivery = { id: string; kind: string; target: string; subscription?: string; state: string;
+export type Delivery = { id: string; kind: string; target: string; subscription?: string; state: string; status: string;
   attempt: number; availableAtMs: number; leaseExpiresAtMs?: number; completedAtMs?: number;
   deadLetteredAtMs?: number; reason?: string; leaseOwner?: string; removedAtMs?: number }
 export type Message = { messageId: string; namespace: string; subject: string; contentType: string;
@@ -36,12 +39,13 @@ export type Message = { messageId: string; namespace: string; subject: string; c
 export type Values = Record<string, number | null>
 export type Point = { timeMs: number; values: Values }
 export type Sample = { timeMs: number; scope: string; ready: boolean; global?: Point;
-  target?: Values; targetAtMs?: number }
+  target?: Values; targetAtMs?: number; targetStatus?: 'fresh' | 'unavailable' | 'missing'; targetHistoryEnabled?: boolean }
 export type History = { scope: string; bucketMs: number; points: Point[] }
 export type Document = { authorizationToml: string; oauth2Toml: string; monitoringToml: string;
   webhook: { namespace: string; target: string; url: string } | null; historyTargets: { namespace: string; target: string }[] }
 export type Revision = { revision: number; document: Document }
-export type ApiKey = { keyId: string; application: string; createdAtMs: number; revokedAtMs?: number; expiresAtMs?: number }
+export type ApiKey = { keyId: string; application: string; createdAtMs: number; revokedAtMs?: number; expiresAtMs?: number;
+  status: 'valid' | 'no_policy' | 'expired' | 'revoked' | 'disabled' }
 export type Diagnostic = { id: string; timeMs: number; kind: string; traceId?: string; level?: string;
   data: { message?: string; target?: string; name?: string; parentSpanId?: string; spanId?: string;
     durationMs?: number; fields?: Record<string, string>; attributes?: Record<string, string> } }
@@ -144,6 +148,18 @@ export function useLive(scope: Scope = {}, enabled = true) {
     return () => { events.close(); window.clearInterval(watchdog) }
   }, [route, enabled])
   return enabled && state.route === route ? state : { status: 'connecting' as const, points: [] as Point[], sample: undefined }
+}
+export function useRefreshInterval(refresh: () => void, interval: number, enabled = true) {
+  useEffect(() => {
+    if (!enabled) return
+    const refreshVisible = () => { if (!document.hidden) refresh() }
+    const timer = window.setInterval(refreshVisible, interval)
+    document.addEventListener('visibilitychange', refreshVisible)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', refreshVisible)
+    }
+  }, [refresh, interval, enabled])
 }
 export const number = new Intl.NumberFormat('en', { maximumFractionDigits: 2 })
 export function timestamp(ms?: number | null) { return ms == null ? '—' : new Date(ms).toLocaleString() }

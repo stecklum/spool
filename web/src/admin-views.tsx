@@ -1,19 +1,23 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useState, type FormEvent } from 'react'
 import { Check, Download, Plus, RotateCcw, Shield, Trash2 } from 'lucide-react'
-import { Button, Empty, Field, Modal, Next, Notice, Refresh, Status } from './components'
-import { ApiError, canAccess, namespacesWithRole, path, request, timestamp, useLoad, type Auth, type ApiKey, type Diagnostic, type Document, type Page, type Revision, type Role } from './api'
+import { Button, Empty, Field, Modal, Next, Notice, Pager, Refresh, Status } from './components'
+import { ApiError, canAccess, namespacesWithRole, number, path, request, timestamp, useLoad, useRefreshInterval, type Auth, type ApiKey, type Diagnostic, type Document, type Page, type Revision, type Role } from './api'
 
 type Configuration = { configuration: Revision; deployment: Record<string, string>; limits: Record<string, number>; monitoringFile?: string | null }
+type Statistics = { status: 'fresh' | 'stale' | 'unavailable' | 'disabled'; sampledAtUnixMs: number | null;
+  targets: { namespace: string; target: string }[] }
 type RevisionInfo = { revision: number; savedAtMs: number; actor: string }
 const configSources = [
   ['authorizationToml', 'Application authorization', 'Manage application identities and resource permissions.'],
   ['oauth2Toml', 'Broker OAuth 2.0', 'Configure machine token validation and application bindings.'],
-  ['monitoringToml', 'Statistics monitoring', 'Choose the targets exported through the broker statistics endpoint.'],
+  ['monitoringToml', 'Statistics monitoring', 'Choose the targets sampled for operational metrics.'],
 ] as const
 
 export function ConfigurationView({ auth, managedPolicy }: { auth: Auth; managedPolicy: boolean }) {
   const sources = managedPolicy ? configSources.slice(2) : configSources
   const view = useLoad<Configuration>('/configuration')
+  const statistics = useLoad<Statistics>('/statistics')
+  useRefreshInterval(statistics.refresh, 15_000)
   const history = useLoad<Page<RevisionInfo>>('/configuration/revisions')
   const [saved, setSaved] = useState<Revision>()
   const [draft, setDraft] = useState<Revision>()
@@ -58,7 +62,7 @@ export function ConfigurationView({ auth, managedPolicy }: { auth: Auth; managed
           ? await request<Revision>('/configuration', 'PUT', active, auth.csrf)
           : await request<Revision>(`/configuration/revisions/${restore}/restore`, 'POST', { revision: current?.revision }, auth.csrf)
         setSaved(updated); setDraft(undefined); setHistoryText(undefined); setRestore(undefined)
-        setConfirmation(undefined); setConflict(false); view.refresh(); history.refresh()
+        setConfirmation(undefined); setConflict(false); view.refresh(); history.refresh(); statistics.refresh()
         setSuccess(`Revision ${updated.revision} is active.`)
       }
     } catch (failure) {
@@ -90,6 +94,14 @@ export function ConfigurationView({ auth, managedPolicy }: { auth: Auth; managed
           <h2>{title}</h2><p>{file != null ? 'Set by the deployment monitoring file. Restart the broker to apply file changes.' : description}</p>
           <textarea aria-label={title} className="code-input" rows={8} spellCheck={false} value={file ?? document[key]}
             readOnly={file != null} onChange={event => edit({ [key]: event.target.value })} />
+          {key === 'monitoringToml' && <div className="statistics-status">
+            {statistics.error ? <Notice message={statistics.error} /> : statistics.data
+              ? <><Status value={statistics.data.status} />
+                <p>{statistics.data.sampledAtUnixMs != null
+                  ? `Last successful sample ${timestamp(statistics.data.sampledAtUnixMs)} · ${statistics.data.targets.length} sampled targets`
+                  : statistics.data.status === 'disabled' ? 'Sampling is disabled.' : 'Waiting for the first successful sample.'}</p></>
+              : <p>Loading sampler status…</p>}
+          </div>}
         </section>
       })}
       <section className="panel settings-panel"><h2>Webhook delivery</h2><p>Configure outbound delivery for one queue or subscription.</p>
@@ -177,8 +189,17 @@ function checkHistory(text: string): string | undefined {
 
 type AccessRole = { issuer: string; subject: string; role: Role; namespace?: string }
 type Roles = { items: AccessRole[]; issuer?: string }
-type Issued = { keyId: string; apiKey: string }
-export function AccessView({ auth, managedPolicy, canIssueKeys }: { auth: Auth; managedPolicy: boolean; canIssueKeys: boolean }) {
+type Issued = { keyId: string; apiKey: string; expiresAtMs?: number | null }
+
+function keyLifetime(seconds: number) {
+  const units = [[86400, 'day'], [3600, 'hour'], [60, 'minute'], [1, 'second']] as const
+  const [scale, unit] = units.find(([scale]) => seconds % scale === 0) ?? units[3]
+  return new Intl.NumberFormat('en', { style: 'unit', unit, unitDisplay: 'long' }).format(seconds / scale)
+}
+
+export function AccessView({ auth, managedPolicy, canIssueKeys, keyTtlSeconds }: {
+  auth: Auth; managedPolicy: boolean; canIssueKeys: boolean; keyTtlSeconds?: number | null
+}) {
   const [namespace, setNamespace] = useState('')
   const [after, setAfter] = useState<string>()
   const [application, setApplication] = useState('')
@@ -194,6 +215,7 @@ export function AccessView({ auth, managedPolicy, canIssueKeys }: { auth: Auth; 
   const canManageKeys = Boolean(namespace) && canAccess(auth, 'admin', namespace)
   const roles = useLoad<Roles>(brokerAdmin ? '/roles' : null)
   const keys = useLoad<Page<ApiKey>>(canManageKeys ? path('/keys', { namespace, after }) : null)
+  useRefreshInterval(keys.refresh, 15_000, canManageKeys && !action)
   const namespaces = useLoad<Page<{ name: string }>>(brokerAdmin ? '/resources?kind=namespace' : null)
   function open(next: NonNullable<typeof action>) { setError(''); setAction(next) }
   function close() { setError(''); setAction(undefined); setIssued(undefined) }
@@ -215,7 +237,8 @@ export function AccessView({ auth, managedPolicy, canIssueKeys }: { auth: Auth; 
   }
   return <>
     <div className="page-heading"><div><h1>Access</h1><p>Manage application credentials and console permissions.</p></div></div>
-    <section className="panel data-panel"><div className="table-toolbar"><h2>Application API keys</h2>
+    <section className="panel data-panel"><div className="table-toolbar"><div><h2>Application API keys</h2>
+      <p>Resource permissions come from the current application policy.</p></div>
       <div className="heading-actions"><Field label="Namespace">{brokerAdmin ?
         <input list="access-namespaces" value={namespace} placeholder="Choose a namespace"
           onChange={event => { setNamespace(event.target.value); setAfter(undefined) }} /> :
@@ -224,15 +247,18 @@ export function AccessView({ auth, managedPolicy, canIssueKeys }: { auth: Auth; 
           {adminNamespaces.map(name => <option key={name}>{name}</option>)}
         </select>}</Field>
       {brokerAdmin && <datalist id="access-namespaces">{namespaces.data?.items.map(item => <option key={item.name} value={item.name} />)}</datalist>}
+      {canManageKeys && <Refresh run={keys.refresh} busy={keys.loading || keys.refreshing} />}
       {canIssueKeys && <Button onClick={() => open('issue')} disabled={!canManageKeys} variant="primary"><Plus size={16} /> Issue key</Button>}</div></div>
       <Notice message={keys.error} />
       {keys.data?.items.length ? <div className="table-wrap"><table><thead><tr><th>Key ID</th><th>Application</th><th>Issued</th><th>Expires</th><th>Status</th><th>Actions</th></tr></thead>
         <tbody>{keys.data.items.map(item => <tr key={item.keyId}><td className="mono">{item.keyId}</td><td>{item.application}</td>
           <td>{timestamp(item.createdAtMs)}</td><td>{timestamp(item.expiresAtMs)}</td>
-          <td><Status value={item.revokedAtMs ? 'revoked' : item.expiresAtMs != null && item.expiresAtMs <= Date.now() ? 'expired' : 'active'} /></td>
+          <td><Status value={item.status} />{item.revokedAtMs != null && <small>{timestamp(item.revokedAtMs)}</small>}</td>
           <td>{!item.revokedAtMs && <Button onClick={() => { setKey(item); open('revoke') }} variant="ghost">Revoke</Button>}</td></tr>)}</tbody>
-      </table></div> : <Empty text={namespace ? 'No API keys to display.' : 'Enter a namespace to find its keys.'} />}
-      <div className="pager"><Next cursor={keys.data?.nextAfter} move={setAfter} /></div>
+      </table></div> : !keys.error && <Empty text={keys.loading ? 'Loading API keys…'
+        : namespace ? 'No API keys to display.' : 'Enter a namespace to find its keys.'} />}
+      {keys.data?.sampledAtMs != null && <p className="sample-time">{keys.error ? 'Last available snapshot' : 'Key status checked'} {timestamp(keys.data.sampledAtMs)}</p>}
+      <div className="pager">{after && <Button onClick={() => setAfter(undefined)}>First page</Button>}<Next cursor={keys.data?.nextAfter} move={setAfter} /></div>
     </section>
     {brokerAdmin && <section className="panel data-panel"><div className="table-toolbar"><div><h2>Console roles</h2>
       <p>{managedPolicy ? 'Apply role changes through the local policy command.' : roles.data?.issuer ?? 'Configure an OIDC issuer to grant access to users.'}</p></div>
@@ -249,10 +275,12 @@ export function AccessView({ auth, managedPolicy, canIssueKeys }: { auth: Auth; 
     {action && <Modal title={action === 'issue' ? 'Issue API key' : action === 'revoke' ? 'Revoke API key' : action === 'remove' ? 'Remove console role' : 'Assign console role'} close={close}>
       <Notice message={error} />
       {issued ? <div className="stack"><p>Save this credential now. It is shown once.</p>
+        <p>Key ID <code>{issued.keyId}</code>{issued.expiresAtMs != null && ` · Expires ${timestamp(issued.expiresAtMs)}`}</p>
         <Field label="API key"><textarea readOnly value={issued.apiKey} rows={3} className="code-input" /></Field>
         <Button onClick={close}>Done</Button>
       </div> : <form className="stack" onSubmit={submit}>
-        {action === 'issue' && <Field label="Application"><input value={application} required onChange={event => setApplication(event.target.value)} /></Field>}
+        {action === 'issue' && <><Field label="Application"><input value={application} required onChange={event => setApplication(event.target.value)} /></Field>
+          {keyTtlSeconds != null && <p>The key expires {keyLifetime(keyTtlSeconds)} after issuance.</p>}</>}
         {action === 'revoke' && <p>Revoke key <code>{key?.keyId}</code> for {key?.application}?</p>}
         {action === 'remove' && <p>Remove access for <code>{subject}</code>?</p>}
         {action === 'role' && <>
@@ -338,20 +366,41 @@ export function RetentionView({ auth }: { auth: Auth }) {
 }
 
 type AuditRow = { id: string; timeMs: number; actor: string; action: string; target: string }
+const emptyAuditFilters = { actor: '', action: '', target: '' }
 export function AuditView() {
-  const [before, setBefore] = useState<string>()
-  const history = useLoad<Page<AuditRow>>(path('/audit', { before }))
+  const [cursors, setCursors] = useState<string[]>([])
+  const [filters, setFilters] = useState(emptyAuditFilters)
+  const [applied, setApplied] = useState(emptyAuditFilters)
+  const history = useLoad<Page<AuditRow>>(path('/audit', { ...applied, before: cursors.at(-1) }))
+  const filtered = Object.values(applied).some(Boolean)
   return <>
     <div className="page-heading"><div><h1>Audit log</h1><p>Review administrative changes, retention actions and payload access.</p></div>
-      <Refresh run={() => { setBefore(undefined); history.refresh() }} /></div>
+      <Refresh run={history.refresh} busy={history.loading || history.refreshing} /></div>
     <Notice message={history.error} />
     <section className="panel data-panel">
+      <form className="table-toolbar audit-filters" onSubmit={event => {
+        event.preventDefault()
+        setCursors([])
+        setApplied({ actor: filters.actor.trim(), action: filters.action.trim(), target: filters.target.trim() })
+      }}>
+        <Field label="Actor"><input value={filters.actor} onChange={event => setFilters({ ...filters, actor: event.target.value })} maxLength={128} /></Field>
+        <Field label="Action"><input value={filters.action} onChange={event => setFilters({ ...filters, action: event.target.value })} maxLength={128} /></Field>
+        <Field label="Target"><input value={filters.target} onChange={event => setFilters({ ...filters, target: event.target.value })} maxLength={128} /></Field>
+        <Button type="submit">Apply filters</Button>
+        {(filtered || Object.values(filters).some(Boolean)) && <Button variant="ghost" onClick={() => {
+          setCursors([]); setFilters(emptyAuditFilters); setApplied(emptyAuditFilters)
+        }}>Clear filters</Button>}
+      </form>
+      {filtered && <ul className="filter-summary" aria-label="Applied audit filters">
+        {Object.entries(applied).filter(([, value]) => value).map(([field, value]) => <li key={field}>{field} <strong>{value}</strong></li>)}
+      </ul>}
       {history.data?.items.length ? <div className="table-wrap"><table><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th></tr></thead>
         <tbody>{history.data.items.map(item => <tr key={item.id}><td>{timestamp(item.timeMs)}</td>
           <td>{item.actor}</td><td className="mono">{item.action}</td><td className="mono">{item.target}</td></tr>)}</tbody></table></div>
-        : <Empty text={history.loading ? 'Loading the audit log…' : 'No audit events to display.'} />}
-      <div className="pager">{before && <Button onClick={() => setBefore(undefined)}>Latest</Button>}
-        <Next cursor={history.data?.nextBefore} move={setBefore} /></div>
+        : !history.error && <Empty text={history.loading ? 'Loading the audit log…'
+          : filtered ? 'No audit events match the applied filters.' : 'No audit events to display.'} />}
+      {(history.data || cursors.length > 0) && <Pager cursors={cursors} next={history.data?.nextBefore}
+        update={setCursors} loading={history.loading || history.refreshing} count={history.data?.items.length} />}
     </section>
   </>
 }
@@ -360,15 +409,15 @@ export function TelemetryView() {
   const [kind, setKind] = useState<'log' | 'trace'>('log')
   const [level, setLevel] = useState('')
   const [traceId, setTraceId] = useState('')
+  const [appliedTraceId, setAppliedTraceId] = useState('')
   const [before, setBefore] = useState<string>()
   const [detail, setDetail] = useState<Diagnostic>()
   const [live, setLive] = useState(true)
-  const rows = useLoad<Page<Diagnostic>>(path('/telemetry/diagnostics', { kind, level: kind === 'log' ? level : undefined, traceId: traceId.length === 32 ? traceId : undefined, before }))
-  useEffect(() => {
-    if (before || !live) return
-    const timer = window.setInterval(rows.refresh, 5000)
-    return () => window.clearInterval(timer)
-  }, [before, live, rows.refresh])
+  const rows = useLoad<Page<Diagnostic>>(path('/telemetry/diagnostics', { kind, level: kind === 'log' ? level : undefined, traceId: appliedTraceId, before }))
+  useRefreshInterval(rows.refresh, 5000, !before && live && !detail)
+  function filterTrace(id: string) {
+    setTraceId(id); setAppliedTraceId(id.toLowerCase()); setBefore(undefined)
+  }
   function exportRows() {
     const url = URL.createObjectURL(new Blob([JSON.stringify(rows.data?.items ?? [], null, 2)], { type: 'application/json' }))
     const link = window.document.createElement('a')
@@ -376,7 +425,7 @@ export function TelemetryView() {
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
   return <>
-    <div className="page-heading"><div><h1>Diagnostics</h1><p>Inspect recent broker logs and sampled request traces.</p></div>
+    <div className="page-heading"><div><h1>Diagnostics</h1><p>Inspect a local, redacted selection of broker logs and sampled spans. Use the external telemetry backend for wider context.</p></div>
       <div className="heading-actions"><label className="check"><input type="checkbox" checked={live} onChange={event => setLive(event.target.checked)} /> Live refresh</label>
         <Refresh run={rows.refresh} /><Button onClick={exportRows} disabled={!rows.data?.items.length}><Download size={15} /> Export page</Button></div>
     </div>
@@ -389,16 +438,23 @@ export function TelemetryView() {
       <div className="heading-actions">
         {kind === 'log' && <Field label="Severity"><select value={level} onChange={event => { setBefore(undefined); setLevel(event.target.value) }}>
           <option value="">All levels</option><option>INFO</option><option>WARN</option><option>ERROR</option></select></Field>}
-        <Field label="Trace ID"><input value={traceId} maxLength={32}
-          onChange={event => { setBefore(undefined); setTraceId(event.target.value.replace(/[^0-9a-f]/gi, '')) }} placeholder="32 hexadecimal characters" /></Field>
+        <form className="heading-actions" onSubmit={event => { event.preventDefault(); filterTrace(traceId.trim()) }}>
+          <Field label="Trace ID"><input value={traceId} maxLength={32} pattern="[0-9a-fA-F]{32}" title="Enter exactly 32 hexadecimal characters"
+            onChange={event => setTraceId(event.target.value)} placeholder="32 hexadecimal characters" /></Field>
+          <Button type="submit">Apply trace filter</Button>
+          {appliedTraceId && <Button variant="ghost" onClick={() => filterTrace('')}>Clear trace filter</Button>}
+        </form>
       </div>
     </div>
-      {rows.data?.items.length ? <div className="table-wrap"><table><thead><tr><th>Time</th><th>{kind === 'log' ? 'Severity' : 'Duration'}</th><th>{kind === 'log' ? 'Message' : 'Span'}</th><th>Trace</th></tr></thead>
+      {appliedTraceId && <p className="sample-time">Filtered to trace <code>{appliedTraceId}</code></p>}
+      {rows.data?.items.length ? <div className="table-wrap"><table><thead><tr><th>Time</th><th>{kind === 'log' ? 'Severity' : 'Span duration'}</th><th>{kind === 'log' ? 'Message' : 'Span'}</th><th>Trace</th></tr></thead>
         <tbody>{rows.data.items.map(item => <tr key={item.id}><td>{timestamp(item.timeMs)}</td>
-          <td>{item.level ? <Status value={item.level.toLowerCase()} /> : `${item.data.durationMs?.toFixed(2) ?? '—'} ms`}</td>
-          <td><button className="table-link" onClick={() => setDetail(item)}>{item.data.message ?? item.data.name}</button></td>
-          <td>{item.traceId && <button className="table-link mono" onClick={() => { setBefore(undefined); setTraceId(item.traceId!); setKind('trace') }}>{item.traceId}</button>}</td>
-        </tr>)}</tbody></table></div> : <Empty text={rows.loading ? 'Loading diagnostics…' : 'No diagnostic events match this view.'} />}
+          <td>{item.level ? <Status value={item.level.toLowerCase()} /> : item.data.durationMs == null ? '—' : `${number.format(item.data.durationMs)} ms`}</td>
+          <td><button className="table-link" onClick={() => setDetail(item)}>{item.data.message ?? item.data.name}</button>
+            {item.data.attributes?.['request.duration_ms'] != null && <small>Receive request {number.format(Number(item.data.attributes['request.duration_ms']))} ms including wait</small>}
+            {item.data.fields?.reason && <small>{item.data.fields.reason.replaceAll('_', ' ')}</small>}</td>
+          <td>{item.traceId && <button className="table-link mono" onClick={() => { filterTrace(item.traceId!); setKind('trace') }}>{item.traceId}</button>}</td>
+        </tr>)}</tbody></table></div> : !rows.error && <Empty text={rows.loading ? 'Loading diagnostics…' : 'No diagnostic events match this view.'} />}
       <div className="pager">{before && <Button onClick={() => setBefore(undefined)}>Latest</Button>}<Next cursor={rows.data?.nextBefore} move={setBefore} /></div>
     </section>
     {detail && <Modal title="Diagnostic details" close={() => setDetail(undefined)}>

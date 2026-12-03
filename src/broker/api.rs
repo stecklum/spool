@@ -58,7 +58,7 @@ const REQUEST_SLOTS: usize = 64;
 const BODY_LIMIT: usize = 512 * 1024;
 const CONSUMER_SLOTS: usize = 8;
 const AUTHENTICATION_SLOTS: usize = 16;
-const RECEIVE_HTTP_ROUTE: &str = "/v1/namespaces/{namespace}/receive";
+pub(super) const RECEIVE_HTTP_ROUTE: &str = "/v1/namespaces/{namespace}/receive";
 const SLOW_REQUEST_THRESHOLD: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]

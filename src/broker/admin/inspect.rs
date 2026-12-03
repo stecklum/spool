@@ -112,6 +112,26 @@ impl Scope {
         }
     }
 
+    pub(super) fn exists(&self, db: &Connection) -> rusqlite::Result<bool> {
+        let sql = match self.kind.as_deref() {
+            Some("queue") => "SELECT 1 FROM queues WHERE namespace=?1 AND name=?2",
+            Some("topic") => "SELECT 1 FROM topics WHERE namespace=?1 AND name=?2",
+            Some("subscription") => {
+                "SELECT 1 FROM subscriptions WHERE namespace=?1 AND topic_name=?2 AND name=?3"
+            }
+            _ if self.namespace.is_some() => "SELECT 1 FROM namespaces WHERE name=?1",
+            _ => return Ok(true),
+        };
+        let values = self
+            .namespace
+            .iter()
+            .chain(&self.name)
+            .chain(&self.subscription);
+        db.query_row(sql, rusqlite::params_from_iter(values), |_| Ok(()))
+            .optional()
+            .map(|found| found.is_some())
+    }
+
     fn conditions(&self, alias: &str, values: &mut Vec<rusqlite::types::Value>) -> String {
         let mut sql = String::new();
         if let Some(namespace) = &self.namespace {
@@ -187,6 +207,7 @@ impl MessageQuery {
                         | "delayed"
                         | "expired_lease"
                         | "ttl_due"
+                        | "attempts_exhausted"
                 )
             })
             || self.from_ms.is_some_and(|ms| ms < 0)
@@ -214,6 +235,7 @@ const _: () = assert!(crate::broker::retry::MAX_ATTEMPTS == 5);
 const EFFECTIVE: &str = "CASE
  WHEN d.state IN ('available','leased') AND d.message_expires_at_unix_ms<=?1 THEN 'ttl_due'
  WHEN d.state='leased' AND d.lease_expires_at_unix_ms<=?1 THEN 'expired_lease'
+ WHEN d.state='available' AND d.attempt_count>=5 THEN 'attempts_exhausted'
  WHEN d.state='available' AND d.available_at_unix_ms>?1 THEN 'delayed'
  WHEN d.state='available' AND d.attempt_count<5 THEN 'ready'
  ELSE d.state END";
@@ -229,7 +251,7 @@ pub(super) fn messages(
         (
             "m.id, m.subject, m.content_type, m.accepted_at_unix_ms, m.expires_at_unix_ms,
           length(m.payload), m.namespace, NULL, NULL, NULL, NULL, m.target_name, NULL, NULL,
-          (SELECT count(*) FROM deliveries WHERE message_id=m.id)",
+          (SELECT count(*) FROM deliveries WHERE message_id=m.id), NULL, NULL, NULL, NULL",
             "messages m",
             "m",
             "m.id",
@@ -237,8 +259,10 @@ pub(super) fn messages(
     } else {
         ("m.id, m.subject, m.content_type, m.accepted_at_unix_ms, m.expires_at_unix_ms,
           length(m.payload), m.namespace, d.id, d.attempt_count, d.state, d.lease_expires_at_unix_ms,
-          d.target_name, d.subscription_name, d.dead_letter_reason, NULL",
-        "deliveries d JOIN messages m ON m.id=d.message_id", "d", "d.id")
+          d.target_name, d.subscription_name, d.dead_letter_reason, NULL,
+          d.available_at_unix_ms,d.dead_lettered_at_unix_ms,r.message_id,r.delivery_id",
+        "deliveries d JOIN messages m ON m.id=d.message_id
+          LEFT JOIN admin_redrives r ON r.source_delivery=d.id", "d", "d.id")
     };
     let display = if topics { "'published'" } else { EFFECTIVE };
     let cursor = push(&mut values, query.before.unwrap_or(i64::MAX));
@@ -248,7 +272,7 @@ pub(super) fn messages(
         SELECT 1 FROM admin_redrives r WHERE r.source_delivery=d.id AND r.removed_at_ms IS NOT NULL
     )";
     if !topics {
-        sql.push_str(&format!(" AND ({VISIBLE_DELIVERY})"));
+        sql.push_str(" AND (d.state<>'dead_lettered' OR r.removed_at_ms IS NULL)");
     }
     sql.push_str(&query.scope.conditions(table, &mut values));
     if let Some(allowed) = allowed_namespaces {
@@ -313,7 +337,12 @@ pub(super) fn messages(
             "attempt":row.get::<_,Option<i64>>(8)?, "state":row.get::<_,Option<String>>(9)?,
             "leaseExpiresAtMs":row.get::<_,Option<i64>>(10)?, "target":row.get::<_,String>(11)?,
             "subscription":row.get::<_,Option<String>>(12)?, "reason":row.get::<_,Option<String>>(13)?,
-            "deliveryCount":row.get::<_,Option<i64>>(14)?, "status":row.get::<_,String>(15)?
+            "deliveryCount":row.get::<_,Option<i64>>(14)?,
+            "availableAtMs":row.get::<_,Option<i64>>(15)?,
+            "deadLetteredAtMs":row.get::<_,Option<i64>>(16)?,
+            "redriveMessageId":row.get::<_,Option<i64>>(17)?.map(|id| id.to_string()),
+            "redriveDeliveryId":row.get::<_,Option<i64>>(18)?.map(|id| id.to_string()),
+            "status":row.get::<_,String>(19)?
         })))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let next = if items.len() > limit {
@@ -358,21 +387,21 @@ pub(super) fn message(
         return Ok(None);
     };
     {
-        let mut statement = tx.prepare(
+        let mut statement = tx.prepare(&format!(
             "SELECT d.id,d.target_kind,d.target_name,d.subscription_name,d.state,d.attempt_count,
             d.available_at_unix_ms,d.lease_expires_at_unix_ms,d.completed_at_unix_ms,d.dead_letter_reason,
-            d.dead_lettered_at_unix_ms,d.lease_owner_application,r.removed_at_ms
+            d.dead_lettered_at_unix_ms,d.lease_owner_application,r.removed_at_ms,({EFFECTIVE})
             FROM deliveries d LEFT JOIN admin_redrives r ON r.source_delivery=d.id
-            WHERE d.message_id=?1 AND d.id<?2 ORDER BY d.id DESC LIMIT 101",
-        )?;
-        let mut items = statement.query_map(params![id,before], |row| {
+            WHERE d.message_id=?2 AND d.id<?3 ORDER BY d.id DESC LIMIT 101",
+        ))?;
+        let mut items = statement.query_map(params![now_ms(),id,before], |row| {
             Ok(json!({"id":row.get::<_,i64>(0)?.to_string(),"kind":row.get::<_,String>(1)?,
                 "target":row.get::<_,String>(2)?,"subscription":row.get::<_,Option<String>>(3)?,
                 "state":row.get::<_,String>(4)?,"attempt":row.get::<_,i64>(5)?,
                 "availableAtMs":row.get::<_,i64>(6)?,"leaseExpiresAtMs":row.get::<_,Option<i64>>(7)?,
                 "completedAtMs":row.get::<_,Option<i64>>(8)?,"reason":row.get::<_,Option<String>>(9)?,
                 "deadLetteredAtMs":row.get::<_,Option<i64>>(10)?,"leaseOwner":row.get::<_,Option<String>>(11)?,
-                "removedAtMs":row.get::<_,Option<i64>>(12)?}))
+                "removedAtMs":row.get::<_,Option<i64>>(12)?,"status":row.get::<_,String>(13)?}))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         let next = if items.len() == 101 {
             items.pop();
@@ -408,4 +437,21 @@ pub(super) fn counts(db: &Connection, scope: &Scope) -> rusqlite::Result<Value> 
           "ready":row.get::<_,i64>(5)?,"delayed":row.get::<_,i64>(6)?,
           "expiredLeases":row.get::<_,i64>(7)?,"ttlDue":row.get::<_,i64>(8)?}))
       })
+}
+
+pub(super) fn catalog_counts(db: &Connection, scope: &Scope) -> rusqlite::Result<Value> {
+    let mut values = Vec::new();
+    let conditions = scope.conditions("d", &mut values);
+    db.query_row(
+        &format!(
+            "SELECT
+            (SELECT count(*) FROM deliveries d WHERE d.state='available'{conditions}) +
+            (SELECT count(*) FROM deliveries d WHERE d.state='leased'{conditions}),
+            (SELECT count(*) FROM deliveries d WHERE d.state='dead_lettered'{conditions}
+             AND NOT EXISTS (SELECT 1 FROM admin_redrives r
+              WHERE r.source_delivery=d.id AND r.removed_at_ms IS NOT NULL))"
+        ),
+        rusqlite::params_from_iter(values),
+        |row| Ok(json!({"pending": row.get::<_, i64>(0)?, "deadLettered": row.get::<_, i64>(1)?})),
+    )
 }

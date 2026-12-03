@@ -6,18 +6,26 @@ export const throughput = [
 ]
 export const activity = [
   { key: 'deliveries.retries_scheduled/s', label: 'Retries' }, { key: 'deliveries.dead_lettered/s', label: 'Dead letters' },
-  { key: 'deliveries.lease_lost/s', label: 'Lease losses' }, { key: 'http.requests.rejected/s', label: 'HTTP rejections' },
+  { key: 'deliveries.lease_lost/s', label: 'Lease losses' }, { key: 'http.operation.rejected/s', label: 'API rejections' },
+  { key: 'http.receive.rejected/s', label: 'Receive rejections' },
 ]
 export const latency = [
-  { key: 'http.request.duration.p95Ms', label: 'HTTP p95' },
+  { key: 'http.operation.duration.p95Ms', label: 'API p95' },
   { key: 'storage.command.duration.p95Ms', label: 'Storage p95' },
   { key: 'storage.command.queue_wait.p95Ms', label: 'Queue wait p95' },
 ]
 export const backlog = [{ key: 'pending', label: 'Pending' }, { key: 'ready', label: 'Ready' },
   { key: 'leased', label: 'Leased' }, { key: 'deadLettered', label: 'Dead letters' }]
 
-export const httpTraffic = [{ key: 'http.requests/s', label: 'Requests' },
-  { key: 'http.requests.rejected/s', label: 'Rejections' }, { key: 'webhook.attempts/s', label: 'Webhook attempts' }]
+export const httpTraffic = [
+  { key: 'http.operation.requests/s', label: 'API requests' }, { key: 'http.receive.requests/s', label: 'Receive requests' },
+  { key: 'http.probe.requests/s', label: 'Health probes' }, { key: 'http.other.requests/s', label: 'Other HTTP' },
+  { key: 'webhook.attempts/s', label: 'Webhook attempts' },
+]
+export const waitLatency = [
+  { key: 'http.receive.duration.p95Ms', label: 'Receive p95' },
+  { key: 'http.probe.duration.p95Ms', label: 'Health probe p95' },
+]
 
 export const settlements = [{ key: 'deliveries.renewed/s', label: 'Lease renewals' },
   { key: 'deliveries.abandoned/s', label: 'Abandons' }, { key: 'messages.deduplicated/s', label: 'Deduplicated publishes' }]

@@ -24,16 +24,17 @@ Assign a role to an exact OIDC issuer and subject at broker or namespace scope. 
 
 ## Work with resources and deliveries
 
-- **Queues** list persisted deliveries. **Topics** list published messages and their persisted fan-out. **Subscriptions** list deliveries for that subscription. Filter by state, subject prefix, ID or acceptance time. The first page can refresh automatically.
-- The broker distinguishes stored delivery state from time-based views such as ready, delayed, expired lease or TTL due. Inspection uses read-only SQL and does not trigger recovery. Lease tokens stay out of responses. Payloads are displayed as text or downloaded as bytes.
-- Editing a subscription filter affects future publications. A resource must be empty and unreferenced before deletion. API-key secrets are returned once when issued. Revocation retains the key record and its audit history.
+- The resource catalogs show sampled pending and visible dead-letter counts. **Queues** list persisted deliveries. **Topics** list published messages and their persisted fan-out. **Subscriptions** list deliveries for that subscription. Filter by state, subject prefix, ID or acceptance time. The first page can refresh automatically.
+- The broker distinguishes stored delivery state from time-based views such as ready, delayed, expired lease or TTL due. Pending includes everything stored as available or leased. The delivery drawer shows the retry availability, lease end or terminal timestamp when present. Inspection uses read-only SQL and does not trigger recovery. Lease tokens stay out of responses. Payloads are displayed as text or downloaded as bytes.
+- Editing a subscription filter affects future publications. A resource must be empty and unreferenced before deletion. Access shows key status checked against the broker clock and application policy. The issuance dialog shows the configured lifetime and the new key's expiration. API-key secrets are returned once when issued. Revocation retains the key record and its audit history.
 - In **Dead letters**, select individual rows or all dead letters on a page. You can accumulate up to 100 selections across pages, then choose **Redrive selected**. Each new copy gets a fresh delivery and attempt budget at its original queue or exact subscription, with the original payload and TTL duration.
 - **Redrive and keep** leaves the originals in the delivery lists. **Redrive and remove** sends the copies and removes the originals from their queue or subscription, the dead-letter list, and current dead-letter counts in the same transaction. The audit log and message history record the removal. Repeating the operation returns the existing copy. Choosing **Redrive and remove** later can remove a previously kept original without sending another copy.
+- The dead-letter list shows when each delivery failed and links to its redrive copy when present. Redrive receipts identify each source and copy, including originals removed from the list. Search the audit log by actor, action or target.
 - **Retention** supports a dry run and explicit application. The [retention rules](operations.md#retention) protect open and deduplicated messages. The store checks eligibility again when the operator applies a preview.
 
 ## Apply and restore configuration
 
-SPOOL imports its initial webhook binding on first startup and stores configuration revisions in the broker database. Manage webhook settings, monitoring and telemetry history in the console. If `SPOOL_MONITORING_CONFIG` is set, the console shows the active monitoring file as read-only. The file takes precedence at every start. Manage authentication and authorization policy with `spoolctl`.
+SPOOL imports its initial webhook binding on first startup and stores configuration revisions in the broker database. Manage webhook settings, monitoring and telemetry history in the console. Statistics monitoring shows the sampler state and the last successful sample. If `SPOOL_MONITORING_CONFIG` is set, the console shows the active monitoring file as read-only. The file takes precedence at every start. Manage authentication and authorization policy with `spoolctl`.
 
 Validate changes before applying them to check syntax and resource references. Applying changes commits a new revision. Restoring one of the last 50 revisions creates another revision. Concurrent edits produce a revision conflict and can be reloaded. A changed webhook or monitoring sampler switches after the previous instance has shut down.
 
@@ -41,7 +42,9 @@ Configure listener addresses, volume paths, OIDC credentials, the outbound allow
 
 ## Read the charts
 
-The browser streams samples over server-sent events. Global signals are collected on a five-second interval. The opened resource is sampled from SQLite without using the StorageActor. Configure up to 32 targets under **Telemetry history** for historical resource charts. Use references such as `demo queue:jobs`, `demo topic:events` or `demo subscription:events/notifications`, one per line. Historical target samples run every 15 seconds. Live inspection works without a target history entry. Displays leave gaps if samples are missing.
+The browser streams samples over server-sent events. The live badge indicates stream connectivity. Metric cards also show when the underlying sample was taken. Global signals are collected on a five-second interval. API throughput and latency exclude Receive long polls and health probes, which have separate series. Receive request latency includes time waiting for a delivery.
+
+The opened resource is sampled from SQLite without using the StorageActor. Configure up to 32 targets under **Telemetry history** for historical resource charts. Use references such as `demo queue:jobs`, `demo topic:events` or `demo subscription:events/notifications`, one per line. Historical target samples run every 15 seconds. Live inspection works without a target history entry. Displays leave gaps if samples are missing.
 
 The console retains up to 24 hours of recent metrics and diagnostics in a separate SQLite file named `<broker-db>.telemetry.sqlite`. It bounds storage and the diagnostic queue, keeps an approximate 10% trace sample by trace ID, and retains roughly 50,000 recent diagnostic rows at most. Signals are for troubleshooting. The administrative audit log lives in the primary database. If you back up the primary database alone, local chart and diagnostic history stays on the original instance.
 

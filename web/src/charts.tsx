@@ -45,14 +45,19 @@ export default function Chart({ title, description, series, points, cadence = 50
         splitLine: { lineStyle: { color: '#e5ecea', type: 'dashed' } } },
       series: series.flatMap((item, index) => {
         if (hidden.includes(item.key)) return []
-        const data: (number | null)[][] = []
+        const data: { value: (number | null)[]; symbol: 'circle' | 'none' }[] = []
         points.forEach((point, position) => {
           const prior = points[position - 1]
-          if (prior && point.timeMs - prior.timeMs > cadence * 2.5) data.push([point.timeMs - 1, null])
-          data.push([point.timeMs, point.values[item.key] ?? null])
+          const next = points[position + 1]
+          const gapBefore = !prior || point.timeMs - prior.timeMs > cadence * 2.5
+          const gapAfter = !next || next.timeMs - point.timeMs > cadence * 2.5
+          if (prior && gapBefore) data.push({ value: [point.timeMs - 1, null], symbol: 'none' })
+          const isolated = (gapBefore || prior?.values[item.key] == null) && (gapAfter || next?.values[item.key] == null)
+          data.push({ value: [point.timeMs, point.values[item.key] ?? null],
+            symbol: isolated || points.length < 5 ? 'circle' : 'none' })
         })
-        return [{ id: item.key, name: item.label, type: 'line', data, connectNulls: false, symbol: 'circle',
-          showSymbol: data.length < 5, symbolSize: 5, lineStyle: { width: 2, color: colors[index] },
+        return [{ id: item.key, name: item.label, type: 'line', data, connectNulls: false,
+          showSymbol: true, showAllSymbol: true, symbolSize: 5, lineStyle: { width: 2, color: colors[index] },
           itemStyle: { color: colors[index] }, areaStyle: index === 0 ? { opacity: 0.08 } : undefined }]
       }),
     }, { replaceMerge: ['series'] })
