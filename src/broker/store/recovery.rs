@@ -108,11 +108,12 @@ pub(super) fn recover_expired_on(
     namespace: &EntityName,
     target: &DeliveryTarget,
     now_ms: i64,
+    budget: usize,
 ) -> Result<RecoveryDelta, StoreError> {
     let (sql, bindings) = match target {
         DeliveryTarget::Queue(queue) => (
             SELECT_EXPIRED_QUEUE,
-            params![namespace.as_str(), queue.as_str(), now_ms],
+            params![namespace.as_str(), queue.as_str(), now_ms, budget as i64],
         ),
         DeliveryTarget::Subscription {
             topic,
@@ -123,7 +124,8 @@ pub(super) fn recover_expired_on(
                 namespace.as_str(),
                 topic.as_str(),
                 now_ms,
-                subscription.as_str()
+                subscription.as_str(),
+                budget as i64
             ],
         ),
     };
@@ -153,11 +155,19 @@ pub(super) fn expire_deliveries_on(
     namespace: &EntityName,
     target: &DeliveryTarget,
     now_ms: i64,
+    budget: usize,
 ) -> Result<usize, StoreError> {
     let (kind, name, subscription) = delivery_target_params(target);
     tx.execute(
         EXPIRE_DELIVERIES,
-        params![namespace.as_str(), kind, name, subscription, now_ms],
+        params![
+            namespace.as_str(),
+            kind,
+            name,
+            subscription,
+            now_ms,
+            budget as i64
+        ],
     )
     .map_err(StoreError::Receive)
 }
@@ -167,11 +177,19 @@ pub(super) fn dead_letter_exhausted_on(
     namespace: &EntityName,
     target: &DeliveryTarget,
     now_ms: i64,
+    budget: usize,
 ) -> Result<usize, StoreError> {
     let (kind, name, subscription) = delivery_target_params(target);
     tx.execute(
         DEAD_LETTER_EXHAUSTED,
-        params![namespace.as_str(), kind, name, subscription, now_ms],
+        params![
+            namespace.as_str(),
+            kind,
+            name,
+            subscription,
+            now_ms,
+            budget as i64
+        ],
     )
     .map_err(StoreError::Receive)
 }

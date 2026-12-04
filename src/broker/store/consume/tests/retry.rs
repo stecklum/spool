@@ -866,9 +866,17 @@ fn optimized_recovery_preserves_delivery_semantics() {
             let plan = conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap()
-                .query_map(params!["demo", kind, name, subscription, 101_000], |row| {
-                    row.get::<_, String>(3)
-                })
+                .query_map(
+                    params![
+                        "demo",
+                        kind,
+                        name,
+                        subscription,
+                        101_000,
+                        RECOVERY_BUDGET as i64
+                    ],
+                    |row| row.get::<_, String>(3),
+                )
                 .unwrap()
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap();
@@ -896,4 +904,58 @@ fn optimized_recovery_preserves_delivery_semantics() {
         )
         .unwrap();
     assert_eq!(owners, 0);
+}
+
+#[test]
+fn bounded_recovery_shares_budget_and_preserves_ttl_priority() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&dir.path().join("spool.db")).unwrap();
+    let ns: EntityName = "demo".parse().unwrap();
+    store.create_namespace(&ns).unwrap();
+    let target = create_topic(&mut store, &ns, &["audit", "sibling"]);
+    let audit = subscription_target("audit");
+    for index in 0..3 * RECOVERY_BUDGET + 1 {
+        let ttl = if index <= RECOVERY_BUDGET {
+            1000
+        } else {
+            60_000
+        };
+        let (id, _) = publish_ttl_at(&mut store, &ns, &target, b"job", 100_000, ttl);
+        let id = delivery_id_to_sql(find_delivery(&store.connection, id, Some("audit"))).unwrap();
+        if index < 2 * RECOVERY_BUDGET {
+            store
+                .connection
+                .execute(
+                    "UPDATE deliveries SET state='leased', lease_token=zeroblob(16),
+                 lease_expires_at_unix_ms=101000, lease_owner_application='worker',
+                 attempt_count=5 WHERE id=?1",
+                    [id],
+                )
+                .unwrap();
+        } else {
+            store
+                .connection
+                .execute("UPDATE deliveries SET attempt_count=5 WHERE id=?1", [id])
+                .unwrap();
+        }
+    }
+    let budget = RECOVERY_BUDGET as i64;
+    for block in 1..=4 {
+        let batch = store
+            .receive_batch_with_clock(&ConsumerAccess::Trusted, &ns, &audit, 1, || time(101_000))
+            .unwrap();
+        assert!(batch.deliveries.is_empty());
+        assert_eq!(batch.continue_recovery, block < 4);
+        let (total, ttl, owners): (i64, i64, i64) = store.connection.query_row(
+            "SELECT count(*), count(*) FILTER (WHERE dead_letter_reason='ttl_expired'),
+             count(lease_owner_application) FROM deliveries WHERE state='dead_lettered' AND subscription_name='audit'",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(total, (block * budget).min(3 * budget + 1));
+        assert_eq!(ttl, total.min(budget + 1));
+        assert_eq!(owners, 0);
+    }
+    let untouched: i64 = store.connection.query_row(
+        "SELECT count(*) FROM deliveries WHERE subscription_name='sibling' AND state='available'",
+        [], |r| r.get(0)).unwrap();
+    assert_eq!(untouched, (3 * RECOVERY_BUDGET + 1) as i64);
 }

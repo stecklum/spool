@@ -414,6 +414,7 @@ pub(crate) struct SqliteMessageStore {
 pub(super) struct ReceiveBatchResult {
     pub deliveries: Vec<LeasedDelivery>,
     pub next_wakeup_at_unix_ms: Option<i64>,
+    pub continue_recovery: bool,
 }
 
 impl std::fmt::Debug for ReceiveBatchResult {
