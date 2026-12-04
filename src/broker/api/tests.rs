@@ -1003,3 +1003,40 @@ async fn broker_api_wakes_waiting_consumers_and_releases_capacity() {
     .await;
     broker.stop().await;
 }
+
+#[tokio::test]
+async fn bounded_recovery_resumes_http_long_poll_without_a_notification() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("spool.db");
+    let broker = HttpBroker::start(&db).await;
+    broker.namespace("demo").await;
+    broker.queue("demo", "jobs").await;
+    for _ in 0..65 {
+        assert_eq!(
+            broker.post(DEMO_PUBLISH, valid_publish()).await.status(),
+            StatusCode::CREATED
+        );
+    }
+    // Expired final leases followed by one retry whose original backoff is already over.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE deliveries SET state='leased', lease_token=zeroblob(16),
+        lease_owner_application='old-worker', available_at_unix_ms=1, lease_expires_at_unix_ms=2,
+        attempt_count=CASE WHEN id=(SELECT max(id) FROM deliveries) THEN 1 ELSE 5 END",
+        [],
+    )
+    .unwrap();
+    let mut query = queue_query();
+    query["waitMs"] = json!(30_000);
+    let batch = timeout(TEST_TIMEOUT, async {
+        ok_json(broker.post(DEMO_RECEIVE, query).await, StatusCode::OK).await
+    })
+    .await
+    .unwrap();
+    let deliveries = batch["deliveries"].as_array().unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0]["attemptCount"], 2);
+    let dead: i64 = conn.query_row("SELECT count(*) FROM deliveries WHERE state='dead_lettered' AND dead_letter_reason='max_attempts'", [], |r| r.get(0)).unwrap();
+    assert_eq!(dead, 64);
+    broker.stop().await;
+}

@@ -4,4 +4,5 @@ WHERE namespace = ?1
   AND target_kind = 'queue'
   AND target_name = ?2
   AND state = 'leased'
-  AND lease_expires_at_unix_ms <= ?3;
+  AND lease_expires_at_unix_ms <= ?3
+LIMIT ?4;

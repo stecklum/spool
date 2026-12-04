@@ -417,9 +417,8 @@ impl MessageStoreHandle {
             limit,
             guard: None,
         };
-        self.request(|response| request.command(response))
+        self.wait_for_deliveries(request, Duration::ZERO, || ready(()))
             .await
-            .map(|batch| batch.deliveries)
     }
 
     pub(crate) async fn receive_wait(
@@ -491,10 +490,14 @@ impl MessageStoreHandle {
             return Err(StoreError::InvalidReceiveWait);
         }
         if max_wait.is_zero() {
-            return self
-                .request(|response| request.command(response))
-                .await
-                .map(|batch| batch.deliveries);
+            loop {
+                let batch = self
+                    .request(|response| request.clone().command(response))
+                    .await?;
+                if !batch.continue_recovery {
+                    return Ok(batch.deliveries);
+                }
+            }
         }
 
         let deadline = Instant::now() + max_wait;
@@ -531,6 +534,9 @@ impl MessageStoreHandle {
             if now >= deadline {
                 request.check()?;
                 return Ok(Vec::new());
+            }
+            if batch.continue_recovery {
+                continue;
             }
             let wake_at = match batch.next_wakeup_at_unix_ms {
                 Some(wakeup_ms) => {

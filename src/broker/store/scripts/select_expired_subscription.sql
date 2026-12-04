@@ -5,4 +5,5 @@ WHERE namespace = ?1
   AND target_name = ?2
   AND state = 'leased'
   AND lease_expires_at_unix_ms <= ?3
-  AND subscription_name = ?4;
+  AND subscription_name = ?4
+LIMIT ?5;
