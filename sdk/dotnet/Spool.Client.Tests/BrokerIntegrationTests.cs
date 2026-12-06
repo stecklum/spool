@@ -7,7 +7,7 @@ using static Spool.Client.Tests.TestSupport;
 
 namespace Spool.Client.Tests;
 
-public sealed class BrokerIntegrationTests
+public sealed partial class BrokerIntegrationTests
 {
     [BrokerFact]
     [Trait("Category", "Integration")]
@@ -163,9 +163,11 @@ public sealed class BrokerIntegrationTests
     {
         internal Uri Address { get; } = address;
 
-        internal static async Task<BrokerProcess> StartAsync(string directory, string bootstrap, string? policy = null)
+        internal static async Task<BrokerProcess> StartAsync(
+            string directory, string? bootstrap = null, string? policy = null, string? access = null)
         {
-            var binary = System.IO.Path.GetFullPath(Environment.GetEnvironmentVariable("SPOOL_INTEGRATION_BINARY")!);
+            var binaryVariable = access is null ? "SPOOL_INTEGRATION_BINARY" : "SPOOL_AMQP_INTEGRATION_BINARY";
+            var binary = System.IO.Path.GetFullPath(Environment.GetEnvironmentVariable(binaryVariable)!);
             var start = new ProcessStartInfo(binary)
             {
                 WorkingDirectory = directory,
@@ -178,7 +180,10 @@ public sealed class BrokerIntegrationTests
                 start.Environment.Remove(name);
             start.Environment["SPOOL_BIND_ADDR"] = "127.0.0.1:0";
             start.Environment["SPOOL_BROKER_DB"] = System.IO.Path.Combine(directory, "broker.db");
-            start.Environment["SPOOL_API_TOKEN"] = bootstrap;
+            if (bootstrap is not null)
+                start.Environment["SPOOL_API_TOKEN"] = bootstrap;
+            if (access is not null)
+                start.Environment["SPOOL_AUTH_CONFIG"] = access;
             start.Environment["SPOOL_TELEMETRY"] = "off";
             start.Environment["RUST_LOG"] = "spool=info";
             start.Environment["NO_COLOR"] = "1";

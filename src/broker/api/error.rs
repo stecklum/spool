@@ -17,7 +17,7 @@ use crate::broker::{
 };
 
 #[derive(Debug)]
-pub(super) enum ApiError {
+pub(in crate::broker) enum ApiError {
     AccessChanged,
     ApiKeyNotFound,
     AuthenticationCapacityExhausted,

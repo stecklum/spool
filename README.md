@@ -30,7 +30,7 @@ Use the [federated profile](docs/auth-profiles.md#federated-setup) to connect an
 Install the prerelease in a .NET 10 project.
 
 ```sh
-dotnet add package Spool.Client --version 1.0.0-rc.3
+dotnet add package Spool.Client --version 1.0.0-rc.4
 ```
 
 With the quickstart queue and `SPOOL_CLIENT_API_KEY` set, this example publishes a job, receives it, and completes its lease. It uses a fresh key for each run. A real producer should persist and reuse the same key when retrying the same business request.
@@ -64,6 +64,8 @@ foreach (var delivery in batch)
 ```
 
 For a long-running worker, the SDK offers typed handlers, automatic lease renewal, and a hosted consumer for .NET dependency injection. Other languages can use the [HTTP API](docs/http-api.md). [SDK guide](docs/dotnet-sdk.md)
+
+[Experimental AMQP 1.0](docs/amqp.md) adds an opt-in TLS listener for AMQP clients using the same queues and application permissions.
 
 ## See your broker in action
 

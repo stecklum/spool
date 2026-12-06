@@ -8,12 +8,15 @@
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="AMQPNetLite.Core" Version="2.5.5" PrivateAssets="all" />
     <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" Version="10.11.0" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" PrivateAssets="all" />
     <ProjectReference Include="../Spool.Client/Spool.Client.csproj" Condition="'$(SpoolPackageVersion)' == ''" />
     <PackageReference Include="Spool.Client" Version="[$(SpoolPackageVersion)]" Condition="'$(SpoolPackageVersion)' != ''" />
+    <ProjectReference Include="../Spool.Client.Amqp/Spool.Client.Amqp.csproj" Condition="'$(SpoolPackageVersion)' == ''" />
+    <PackageReference Include="Spool.Client.Amqp" Version="[$(SpoolPackageVersion)]" Condition="'$(SpoolPackageVersion)' != ''" />
     <Using Include="Xunit" />
     <EmbeddedResource Include="../../../tests/fixtures/broker_v1_errors.json" LogicalName="broker_v1_errors.json" />
   </ItemGroup>

@@ -4,7 +4,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PackageId>Spool.Client</PackageId>
-    <Version>1.0.0-rc.3</Version>
+    <Version>1.0.0-rc.4</Version>
     <Authors>Spool contributors</Authors>
     <Description>Typed .NET client for the SPOOL persistent messaging broker.</Description>
     <RepositoryUrl>https://github.com/stecklum/spool.git</RepositoryUrl>

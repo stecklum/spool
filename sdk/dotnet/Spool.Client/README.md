@@ -5,7 +5,7 @@
 Spool.Client is the .NET 10 SDK for SPOOL, a self-hosted HTTP message broker for queues and topic subscriptions. Use the typed client to publish binary or JSON messages, reserve deliveries in batches, and complete them after processing. A hosted consumer can manage long polling and lease renewal for you.
 
 ```sh
-dotnet add package Spool.Client --version 1.0.0-rc.3
+dotnet add package Spool.Client --version 1.0.0-rc.4
 ```
 
 ## Publish, receive and complete

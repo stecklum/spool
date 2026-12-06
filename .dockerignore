@@ -7,6 +7,9 @@
 !rust-toolchain.toml
 !src/
 !src/**
+!vendor/
+!vendor/ntex-amqp/
+!vendor/ntex-amqp/**
 !web/
 !web/package.json
 !web/package-lock.json

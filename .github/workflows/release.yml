@@ -128,11 +128,13 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
           version=$(cargo metadata --locked --no-deps --format-version 1 |
             jq -er '.packages[] | select(.name == "spool") | .version')
-          sdk_version=$(dotnet msbuild sdk/dotnet/Spool.Client/Spool.Client.csproj -getProperty:Version)
-          if [[ "$version" != "$sdk_version" ]]; then
-            printf 'Broker version %s differs from SDK version %s.\n' "$version" "$sdk_version" >&2
-            exit 1
-          fi
+          for sdk in Spool.Client Spool.Client.Amqp; do
+            sdk_version=$(dotnet msbuild "sdk/dotnet/$sdk/$sdk.csproj" -getProperty:Version)
+            if [[ "$version" != "$sdk_version" ]]; then
+              printf 'Broker version %s differs from %s version %s.\n' "$version" "$sdk" "$sdk_version" >&2
+              exit 1
+            fi
+          done
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]]; then
             printf 'Unsupported release version %s.\n' "$version" >&2
             exit 1
@@ -146,15 +148,18 @@ jobs:
           printf 'SPOOL_VERSION=%s\nSPOOL_IMAGE=spool:%s\n' "$version" "$version" >> "$GITHUB_ENV"
           mkdir -p artifacts/{reports,nuget}
       - name: Build the release broker for SDK integration
-        run: cargo build --release --locked 2>&1 | tee artifacts/reports/rust-release-build.log
-      - name: Pack the SDK
+        run: cargo build --release --locked --features experimental-amqp 2>&1 | tee artifacts/reports/rust-release-build.log
+      - name: Pack both SDKs
         run: |
-          dotnet pack sdk/dotnet/Spool.Client/Spool.Client.csproj \
-            --configuration Release --output artifacts/nuget -p:PackageVersion="$SPOOL_VERSION" \
-            -p:ContinuousIntegrationBuild=true \
-            2>&1 | tee artifacts/reports/nuget-pack.log
-          test -s "artifacts/nuget/Spool.Client.$SPOOL_VERSION.nupkg"
-      - name: Run integration tests against the packed SDK
+          {
+            for sdk in Spool.Client Spool.Client.Amqp; do
+              dotnet pack "sdk/dotnet/$sdk/$sdk.csproj" \
+                --configuration Release --output artifacts/nuget -p:PackageVersion="$SPOOL_VERSION" \
+                -p:ContinuousIntegrationBuild=true
+              test -s "artifacts/nuget/$sdk.$SPOOL_VERSION.nupkg"
+            done
+          } 2>&1 | tee artifacts/reports/nuget-pack.log
+      - name: Run integration tests against both packed SDKs
         run: |
           export NUGET_PACKAGES="$RUNNER_TEMP/spool-packages"
           project=sdk/dotnet/Spool.Client.Tests
@@ -166,16 +171,23 @@ jobs:
               <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
             </packageSources>
             <packageSourceMapping>
-              <packageSource key="candidate"><package pattern="Spool.Client" /></packageSource>
+              <packageSource key="candidate">
+                <package pattern="Spool.Client" />
+                <package pattern="Spool.Client.Amqp" />
+              </packageSource>
               <packageSource key="nuget.org"><package pattern="*" /></packageSource>
             </packageSourceMapping>
           </configuration>
           XML
           dotnet restore "$project" --configfile "$RUNNER_TEMP/spool.nuget.config" \
             -p:SpoolPackageVersion="$SPOOL_VERSION"
-          cmp "artifacts/nuget/Spool.Client.$SPOOL_VERSION.nupkg" \
-            "$NUGET_PACKAGES/spool.client/$SPOOL_VERSION/spool.client.$SPOOL_VERSION.nupkg"
+          for sdk in Spool.Client Spool.Client.Amqp; do
+            id=${sdk,,}
+            cmp "artifacts/nuget/$sdk.$SPOOL_VERSION.nupkg" \
+              "$NUGET_PACKAGES/$id/$SPOOL_VERSION/$id.$SPOOL_VERSION.nupkg"
+          done
           SPOOL_INTEGRATION_BINARY="$PWD/target/release/spool" \
+            SPOOL_AMQP_INTEGRATION_BINARY="$PWD/target/release/spool" \
             dotnet test "$project" --no-restore --configuration Release \
               -p:SpoolPackageVersion="$SPOOL_VERSION" \
               --filter Category=Integration --results-directory "$PWD/artifacts/reports" \
@@ -186,10 +198,13 @@ jobs:
 
           report = ET.parse("artifacts/reports/sdk-integration.trx")
           tests = report.findall(".//{*}UnitTestResult")
-          lifecycle = "Sdk_completes_messaging_lifecycle_against_real_broker"
-          results = [test for test in tests if test.get("testName", "").endswith(lifecycle)]
-          if len(results) != 1 or results[0].get("outcome") != "Passed":
-              sys.exit(f"SDK broker lifecycle test must execute and pass: {[test.attrib for test in results]}")
+          for lifecycle in (
+              "Sdk_completes_messaging_lifecycle_against_real_broker",
+              "Amqp_and_http_share_authorization_messages_and_lease_settlements",
+          ):
+              results = [test for test in tests if test.get("testName", "").endswith(lifecycle)]
+              if len(results) != 1 or results[0].get("outcome") != "Passed":
+                  sys.exit(f"{lifecycle} must execute and pass: {[test.attrib for test in results]}")
           if any(test.get("outcome") != "Passed" for test in tests):
               sys.exit("Every selected SDK integration test must execute and pass")
           PY
@@ -252,11 +267,12 @@ jobs:
           (
             cd artifacts
             package="nuget/Spool.Client.$SPOOL_VERSION.nupkg"
-            sha256sum spool-image.tar.gz "$package" > SHA256SUMS
+            amqp_package="nuget/Spool.Client.Amqp.$SPOOL_VERSION.nupkg"
+            sha256sum spool-image.tar.gz "$package" "$amqp_package" > SHA256SUMS
             {
               printf 'commit=%s\nbroker_version=%s\nsdk_version=%s\n' "$(git rev-parse HEAD)" "$SPOOL_VERSION" "$SPOOL_VERSION"
               printf 'platform=%s\nschema=%s\n' "$TARGET_PLATFORM" "$SPOOL_SCHEMA"
-              printf 'http_api=/v1\nimage=%s\nimage_id=%s\nnuget=%s\n' "$SPOOL_IMAGE" "$image_id" "$package"
+              printf 'http_api=/v1\nimage=%s\nimage_id=%s\nnuget=%s\nnuget_amqp=%s\n' "$SPOOL_IMAGE" "$image_id" "$package" "$amqp_package"
               printf 'rust=%s\ndotnet_sdk=%s\n' "$rust" "$dotnet"
               printf 'workflow_run=%s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
             } > release.txt
@@ -287,6 +303,7 @@ jobs:
     outputs:
       image_digest: ${{ steps.image.outputs.digest }}
       package_sha256: ${{ steps.artifacts.outputs.package_sha256 }}
+      amqp_package_sha256: ${{ steps.artifacts.outputs.amqp_package_sha256 }}
       schema: ${{ steps.artifacts.outputs.schema }}
       version: ${{ steps.artifacts.outputs.version }}
       commit: ${{ steps.artifacts.outputs.commit }}
@@ -323,13 +340,19 @@ jobs:
           [[ "$schema" =~ ^[1-9][0-9]*$ ]]
           grep -Fxq "schema=$schema" candidates/candidate-arm64/release.txt
           package="candidates/candidate-amd64/nuget/Spool.Client.$version.nupkg"
+          amqp_package="candidates/candidate-amd64/nuget/Spool.Client.Amqp.$version.nupkg"
           test -s "$package"
-          printf 'version=%s\ncommit=%s\nschema=%s\npackage=%s\npackage_sha256=%s\n' \
-            "$version" "$commit" "$schema" "$package" "$(sha256sum "$package" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
-      - name: Check for an existing NuGet version
+          test -s "$amqp_package"
+          {
+            printf 'version=%s\ncommit=%s\nschema=%s\n' "$version" "$commit" "$schema"
+            printf 'package=%s\npackage_sha256=%s\n' "$package" "$(sha256sum "$package" | cut -d ' ' -f 1)"
+            printf 'amqp_package=%s\namqp_package_sha256=%s\n' "$amqp_package" "$(sha256sum "$amqp_package" | cut -d ' ' -f 1)"
+          } >> "$GITHUB_OUTPUT"
+      - name: Check for existing NuGet versions
         id: nuget-status
         env:
           PACKAGE: ${{ steps.artifacts.outputs.package }}
+          AMQP_PACKAGE: ${{ steps.artifacts.outputs.amqp_package }}
           VERSION: ${{ steps.artifacts.outputs.version }}
         run: |
           python3 - <<'PY'
@@ -339,32 +362,36 @@ jobs:
           from urllib.error import HTTPError
           from urllib.request import urlopen
 
-          version = os.environ["VERSION"].lower()
-          url = f"https://api.nuget.org/v3-flatcontainer/spool.client/{version}/spool.client.{version}.nupkg"
-          try:
-              with urlopen(url, timeout=30) as response:
-                  published = response.read()
-          except HTTPError as error:
-              if error.code != 404:
-                  raise
-              exists = False
-          else:
-              exists = True
+          def package_entries(package):
+              return {name: package.read(name) for name in package.namelist()
+                      if name != ".signature.p7s"}
 
-              def package_entries(package):
-                  return {name: package.read(name) for name in package.namelist()
-                          if name != ".signature.p7s"}
+          def check_published(package_id, path):
+              url = f"https://api.nuget.org/v3-flatcontainer/{package_id}/{version}/{package_id}.{version}.nupkg"
+              try:
+                  with urlopen(url, timeout=30) as response:
+                      published = response.read()
+              except HTTPError as error:
+                  if error.code == 404:
+                      return False
+                  raise
 
               # NuGet.org can add a repository signature to the published archive.
-              with zipfile.ZipFile(os.environ["PACKAGE"]) as candidate, zipfile.ZipFile(io.BytesIO(published)) as release:
+              with zipfile.ZipFile(path) as candidate, zipfile.ZipFile(io.BytesIO(published)) as release:
                   if package_entries(candidate) != package_entries(release):
-                      raise SystemExit("The NuGet version already exists with different contents.")
+                      raise SystemExit(f"{package_id} {version} already exists with different contents.")
+              return True
 
+          version = os.environ["VERSION"].lower()
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              output.write(f"exists={str(exists).lower()}\n")
+              for name, package_id, path in (
+                  ("exists", "spool.client", os.environ["PACKAGE"]),
+                  ("amqp_exists", "spool.client.amqp", os.environ["AMQP_PACKAGE"]),
+              ):
+                  output.write(f"{name}={str(check_published(package_id, path)).lower()}\n")
           PY
       - name: Authenticate to NuGet.org
-        if: steps.nuget-status.outputs.exists == 'false'
+        if: steps.nuget-status.outputs.exists == 'false' || steps.nuget-status.outputs.amqp_exists == 'false'
         id: nuget
         uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
         with:
@@ -456,11 +483,17 @@ jobs:
           digest=$(manifest_digest)
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
-      - name: Publish the NuGet package
+      - name: Publish the HTTP SDK
         if: steps.nuget-status.outputs.exists == 'false'
         env:
           NUGET_API_KEY: ${{ steps.nuget.outputs.NUGET_API_KEY }}
           PACKAGE: ${{ steps.artifacts.outputs.package }}
+        run: dotnet nuget push "$PACKAGE" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
+      - name: Publish the AMQP SDK
+        if: steps.nuget-status.outputs.amqp_exists == 'false'
+        env:
+          NUGET_API_KEY: ${{ steps.nuget.outputs.NUGET_API_KEY }}
+          PACKAGE: ${{ steps.artifacts.outputs.amqp_package }}
         run: dotnet nuget push "$PACKAGE" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
 
   verify-public:
@@ -512,9 +545,11 @@ jobs:
       - name: Restore and test the SDK from NuGet.org
         run: |
           # A successful push can precede public package availability by several minutes.
-          curl --retry 90 --retry-all-errors --retry-delay 10 --retry-max-time 900 --max-time 10 \
-            --fail --silent --show-error --output /dev/null \
-            "https://api.nuget.org/v3-flatcontainer/spool.client/$VERSION/spool.client.$VERSION.nupkg"
+          for id in spool.client spool.client.amqp; do
+            curl --retry 90 --retry-all-errors --retry-delay 10 --retry-max-time 900 --max-time 10 \
+              --fail --silent --show-error --output /dev/null \
+              "https://api.nuget.org/v3-flatcontainer/$id/$VERSION/$id.$VERSION.nupkg"
+          done
           export NUGET_PACKAGES="$RUNNER_TEMP/spool-packages"
           project=sdk/dotnet/Spool.Client.Tests
           dotnet restore "$project" --source https://api.nuget.org/v3/index.json --no-http-cache \
@@ -536,6 +571,7 @@ jobs:
       COMMIT: ${{ needs.publish.outputs.commit }}
       IMAGE_DIGEST: ${{ needs.publish.outputs.image_digest }}
       PACKAGE_SHA256: ${{ needs.publish.outputs.package_sha256 }}
+      AMQP_PACKAGE_SHA256: ${{ needs.publish.outputs.amqp_package_sha256 }}
       SCHEMA: ${{ needs.publish.outputs.schema }}
     steps:
       - name: Append artifact details to release notes
@@ -553,11 +589,13 @@ jobs:
           - Docker Hub image: $DOCKERHUB_REPOSITORY:$VERSION
           - Multi-platform image digest: $IMAGE_DIGEST
           - NuGet package: [Spool.Client $VERSION](https://www.nuget.org/packages/Spool.Client/$VERSION)
-          - Candidate package SHA-256 before NuGet repository signing: $PACKAGE_SHA256
+          - Experimental AMQP SDK: [Spool.Client.Amqp $VERSION](https://www.nuget.org/packages/Spool.Client.Amqp/$VERSION)
+          - Candidate package SHA-256 before NuGet repository signing: $PACKAGE_SHA256 (HTTP), $AMQP_PACKAGE_SHA256 (AMQP)
 
           MARKDOWN
           printf '%s\n' '```sh' "docker pull $DOCKERHUB_REPOSITORY@$IMAGE_DIGEST" \
-            "dotnet add package Spool.Client --version $VERSION" '```' >> "$notes"
+            "dotnet add package Spool.Client --version $VERSION" \
+            "dotnet add package Spool.Client.Amqp --version $VERSION" '```' >> "$notes"
           body=$(jq -r '.body // ""' <<< "$existing")
           generated=$(cat "$notes")
           prerelease=false

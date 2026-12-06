@@ -5,6 +5,7 @@
 | Task | Guide |
 | --- | --- |
 | Run a local broker and process a job | [Quickstart](quickstart.md) |
+| Connect an AMQP 1.0 client | [Experimental AMQP](amqp.md) |
 | Set up a volume, credentials, or a reverse proxy | [Configuration](configuration.md) |
 | Configure separate workload, operator and local control access | [Authentication profiles](auth-profiles.md) |
 | Integrate a service over HTTP | [HTTP API v1](http-api.md) |
@@ -35,6 +36,7 @@ The HTTP layer owns request validation and admission. The store owns transitions
 | --- | --- |
 | [`main`](../src/main.rs), [`lib`](../src/lib.rs), [`broker`](../src/broker/mod.rs) | [Process entry points and module boundaries](runtime.md#process-entry-points) |
 | [`config`](../src/config.rs), [`config::broker`](../src/config/broker.rs) | [Environment variables and startup validation](configuration.md#broker-settings) |
+| [`broker::amqp`](../src/broker/amqp.rs) | [TLS listener, link permissions and settlement](amqp.md) |
 | [`broker::runtime`](../src/broker/runtime.rs) | [Startup, task supervision and shutdown](runtime.md) |
 | [`broker::health`](../src/broker/health.rs) | [Storage-backed readiness](runtime.md#health-and-readiness) |
 | [`broker::api`](../src/broker/api.rs) | [Routes, admission limits and HTTP contract](http-api.md) |

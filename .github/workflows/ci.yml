@@ -22,9 +22,13 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Check lints
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --features experimental-amqp -- -D warnings
       - name: Run Rust tests
-        run: cargo test --locked
+        run: |
+          cargo test --locked
+          cargo test --locked --features experimental-amqp
       - name: Run crash and backup regression tests
         shell: bash
         run: |
@@ -42,7 +46,7 @@ jobs:
   dotnet:
     name: .NET SDK
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -50,8 +54,12 @@ jobs:
       - uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7 # v5.2.0
         with:
           global-json-file: global.json
-      - name: Run SDK tests
-        run: dotnet test sdk/dotnet/Spool.Client.Tests --configuration Release
+      - name: Build broker with experimental AMQP
+        run: cargo build --locked --features experimental-amqp
+      - name: Run SDK and AMQP interoperability tests
+        run: |
+          SPOOL_AMQP_INTEGRATION_BINARY="$PWD/target/debug/spool" \
+            dotnet test sdk/dotnet/Spool.Client.Tests --configuration Release
 
   console:
     name: Broker console

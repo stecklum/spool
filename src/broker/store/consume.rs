@@ -192,6 +192,45 @@ impl SqliteMessageStore {
         Ok(())
     }
 
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    pub(crate) fn release(
+        &mut self,
+        access: &ConsumerAccess,
+        settlement: &LeaseSettlement,
+    ) -> Result<(), StoreError> {
+        let result = self.release_with_clock(access, settlement, SystemTime::now);
+        if matches!(result, Err(StoreError::LeaseLost)) {
+            self.metrics.lease_lost.add(1, &[]);
+        }
+        result
+    }
+
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    fn release_with_clock(
+        &mut self,
+        access: &ConsumerAccess,
+        settlement: &LeaseSettlement,
+        now: impl FnOnce() -> SystemTime,
+    ) -> Result<(), StoreError> {
+        let (tx, now_ms) = self.begin_settlement(now, StoreError::Release)?;
+        let id = authorized_settlement_id(&tx, settlement, now_ms, access, StoreError::Release)?;
+        let changed = tx
+            .execute(
+                include_str!("scripts/release_delivery.sql"),
+                params![
+                    now_ms,
+                    settlement.namespace.as_str(),
+                    id,
+                    settlement.token.as_bytes().as_slice(),
+                ],
+            )
+            .map_err(StoreError::Release)?;
+        if changed != 1 {
+            return Err(StoreError::LeaseLost);
+        }
+        tx.commit().map_err(StoreError::Release)
+    }
+
     fn record_settlement<T>(
         &self,
         result: &Result<T, StoreError>,
@@ -276,6 +315,18 @@ impl SqliteMessageStore {
         limit: usize,
         now: impl FnOnce() -> SystemTime,
     ) -> Result<ReceiveBatchResult, StoreError> {
+        self.receive_batch_checked(access, namespace, target, limit, now, |_| Ok(()))
+    }
+
+    pub(super) fn receive_batch_checked(
+        &mut self,
+        access: &ConsumerAccess,
+        namespace: &EntityName,
+        target: &DeliveryTarget,
+        limit: usize,
+        now: impl FnOnce() -> SystemTime,
+        check: impl Fn(&LeasedDelivery) -> Result<(), StoreError>,
+    ) -> Result<ReceiveBatchResult, StoreError> {
         access
             .authorize(namespace, target)
             .map_err(|_| StoreError::Forbidden)?;
@@ -314,6 +365,7 @@ impl SqliteMessageStore {
                     candidate,
                     now_ms,
                     access.lease_owner(),
+                    &check,
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -435,6 +487,7 @@ fn reserve_delivery(
     candidate: ReceiveCandidate,
     now_ms: i64,
     owner_application: Option<&str>,
+    check: &impl Fn(&LeasedDelivery) -> Result<(), StoreError>,
 ) -> Result<LeasedDelivery, StoreError> {
     let id = delivery_id_from_sql(candidate.id)?;
     let message = candidate
@@ -467,6 +520,15 @@ fn reserve_delivery(
         LeaseToken::generate(),
         unix_ms_to_system_time(expires_at_ms)?,
     );
+    let delivery = LeasedDelivery::new(
+        id,
+        namespace.clone(),
+        target.clone(),
+        message?.try_into()?,
+        lease,
+        attempt_count,
+    );
+    check(&delivery)?;
     let token = lease.token();
     let token_bytes: &[u8] = token.as_bytes();
     let affected = tx
@@ -490,15 +552,7 @@ fn reserve_delivery(
         ));
     }
 
-    let message = message?.try_into()?;
-    Ok(LeasedDelivery::new(
-        id,
-        namespace.clone(),
-        target.clone(),
-        message,
-        lease,
-        attempt_count,
-    ))
+    Ok(delivery)
 }
 
 fn delivery_id_to_sql(id: DeliveryId) -> rusqlite::Result<i64> {

@@ -2,6 +2,8 @@
 
 Spool.Client targets .NET 10 and wraps [SPOOL HTTP API v1](http-api.md). It offers low-level broker operations, binary and JSON publishing, and a hosted consumer that coordinates leases for typed handlers. Follow the [quickstart](quickstart.md) for a runnable queue and application key.
 
+To use the experimental AMQP data listener, install the optional [Spool.Client.Amqp package](../sdk/dotnet/Spool.Client.Amqp/README.md).
+
 ## SDK module index
 
 | Module | Responsibility |

@@ -83,6 +83,8 @@ pub(crate) enum StoreError {
     #[cfg(test)]
     PublishGroup(std::sync::Arc<StoreError>),
     Receive(Error),
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    DeliveryTooLarge,
     InvalidReceiveLimit,
     InvalidCompleteBatch,
     StatisticsInterrupted,
@@ -96,6 +98,8 @@ pub(crate) enum StoreError {
     Complete(Error),
     Renew(Error),
     Abandon(Error),
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    Release(Error),
     Retry(RetryError),
     ReadDeadLetters(Error),
     InvalidDeadLetterLimit,
@@ -172,6 +176,8 @@ impl Display for StoreError {
             #[cfg(test)]
             Self::PublishGroup(error) => write!(f, "publish group failed: {error}"),
             Self::Publish(error) => write!(f, "failed to publish message in SQLite: {error}"),
+            #[cfg(all(unix, feature = "experimental-amqp"))]
+            Self::DeliveryTooLarge => f.write_str("delivery exceeds the peer message size limit"),
             Self::Receive(error) => write!(f, "failed to reserve delivery in SQLite: {error}"),
             Self::Forbidden => f.write_str("consumer access is forbidden"),
             Self::ReadLeaseScope(error) => {
@@ -191,6 +197,8 @@ impl Display for StoreError {
             Self::InvalidReceiveWait => f.write_str("receive wait must be at most 30 seconds"),
             Self::Complete(error) => write!(f, "failed to complete delivery in SQLite: {error}"),
             Self::Renew(error) => write!(f, "failed to renew delivery lease in SQLite: {error}"),
+            #[cfg(all(unix, feature = "experimental-amqp"))]
+            Self::Release(error) => write!(f, "release delivery failed: {error}"),
             Self::Abandon(error) => {
                 write!(f, "failed to abandon delivery lease in SQLite: {error}")
             }
@@ -222,6 +230,8 @@ impl Display for StoreError {
 impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            #[cfg(all(unix, feature = "experimental-amqp"))]
+            Self::DeliveryTooLarge => None,
             Self::Open { source, .. } | Self::Configure { source, .. } => Some(source),
             Self::Migration(error) | Self::Insert(error) | Self::Read(error) => Some(error),
             Self::WriteResource(error) | Self::ReadResource(error) => Some(error),
@@ -234,6 +244,8 @@ impl std::error::Error for StoreError {
             #[cfg(test)]
             Self::PublishGroup(error) => Some(error.as_ref()),
             Self::Publish(error) | Self::Receive(error) | Self::Complete(error) => Some(error),
+            #[cfg(all(unix, feature = "experimental-amqp"))]
+            Self::Release(error) => Some(error),
             Self::Renew(error) | Self::Abandon(error) | Self::ReadDeadLetters(error) => Some(error),
             Self::Retry(error) => Some(error),
             Self::Resource(error) => Some(error),
@@ -374,7 +386,7 @@ fn system_time_to_unix_ms(time: SystemTime) -> Result<i64, StoreError> {
     i64::try_from(duration.as_millis()).map_err(|_| StoreError::TimestampOutOfRange)
 }
 
-fn unix_ms_to_system_time(millis: i64) -> Result<SystemTime, StoreError> {
+pub(super) fn unix_ms_to_system_time(millis: i64) -> Result<SystemTime, StoreError> {
     let millis = u64::try_from(millis).map_err(|_| StoreError::TimestampOutOfRange)?;
     UNIX_EPOCH
         .checked_add(Duration::from_millis(millis))
