@@ -690,3 +690,72 @@ async fn receive_rejects_invalid_parameters() {
     .unwrap();
     join(handle, worker).await;
 }
+
+#[tokio::test]
+async fn bounded_recovery_allows_other_targets_and_competing_receives_between_blocks() {
+    use crate::broker::store::consume::RECOVERY_BUDGET;
+
+    let (dir, handle, worker, ns, target, queue) = start().await;
+    let other = PublishTarget::Queue("other".parse().unwrap());
+    handle
+        .create_entity(EntityKey::new(ns.clone(), other.clone()))
+        .await
+        .unwrap();
+    for _ in 0..2 * RECOVERY_BUDGET {
+        publish(&handle, &ns, &target).await;
+    }
+    let db = Connection::open(dir.path().join("spool.db")).unwrap();
+    db.execute("UPDATE deliveries SET attempt_count=5", [])
+        .unwrap();
+    let first = publish(&handle, &ns, &target).await;
+    let second = publish(&handle, &ns, &target).await;
+
+    let (paused, reached_block) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    let mut gate = Some((paused, resume));
+    let waiting = handle.receive_wait_with(
+        ConsumerAccess::Trusted,
+        ns.clone(),
+        queue.clone(),
+        1,
+        LONG_WAIT,
+        || {
+            let gate = gate.take();
+            async move {
+                if let Some((paused, resume)) = gate {
+                    paused.send(()).unwrap();
+                    resume.await.unwrap();
+                }
+            }
+        },
+    );
+    let intervening = async {
+        reached_block.await.unwrap();
+        publish(&handle, &ns, &other).await;
+        let count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM deliveries WHERE state='dead_lettered'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, RECOVERY_BUDGET as i64);
+        let batch = handle
+            .receive_wait(
+                ConsumerAccess::Trusted,
+                ns.clone(),
+                queue.clone(),
+                1,
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch[0].message().id(), first);
+        release.send(()).unwrap();
+    };
+    let (batch, ()) = timeout(TEST_TIMEOUT, async { tokio::join!(waiting, intervening) })
+        .await
+        .unwrap();
+    assert_eq!(batch.unwrap()[0].message().id(), second);
+    join(handle, worker).await;
+}

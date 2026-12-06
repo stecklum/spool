@@ -23,6 +23,8 @@ WHERE d.namespace = ?1
   AND d.target_kind = 'queue'
   AND d.target_name = ?2
   AND d.state = 'available'
+  AND d.attempt_count < 5
+  AND (d.message_expires_at_unix_ms IS NULL OR d.message_expires_at_unix_ms > ?3)
   AND d.available_at_unix_ms <= ?3
 ORDER BY d.available_at_unix_ms ASC, d.id ASC
 LIMIT ?4;
