@@ -1,0 +1,23 @@
+name: Feature request
+description: Propose an improvement and explain the workflow it would support.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: use-case
+    attributes:
+      label: Use case
+      description: Describe what you are trying to do and what makes it difficult today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the outcome you would expect.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Current workarounds
+      description: Share workarounds or alternatives you have tried, if applicable.

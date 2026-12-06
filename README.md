@@ -78,6 +78,8 @@ Open the [broker console](docs/admin.md) to watch throughput and backlog, follow
 | `tstecklum/spool` | Linux containers on amd64 and arm64 |
 | `Spool.Client` | .NET 10 |
 
-Run one broker per SQLite database. Configure application permissions per namespace with API keys or OAuth2 access tokens. Use the health endpoints to probe the process and storage, and enable OpenTelemetry exports if you operate a compatible backend. [Security](docs/security.md) · [Operations](docs/operations.md) · [Architecture and module index](docs/README.md)
+Run one broker per SQLite database. Configure application permissions per namespace with API keys or OAuth2 access tokens. Use the health endpoints to probe the process and storage, and enable OpenTelemetry exports if you operate a compatible backend. [Authentication and authorization](docs/security.md) · [Operations](docs/operations.md) · [Architecture and module index](docs/README.md)
 
 [Release versions and image digests](https://github.com/stecklum/spool/releases) · [MIT license](LICENSE)
+
+[Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Report a vulnerability](SECURITY.md) · [Accessibility](ACCESSIBILITY.md)
