@@ -28,6 +28,7 @@ pub(super) mod crash_tests;
 #[cfg(test)]
 mod tests;
 
+pub(super) const RECOVERY_BUDGET: usize = 32;
 const LEASE_DURATION_MS: i64 = 30_000;
 const MAX_RECEIVE_BATCH_SIZE: usize = 100;
 const SELECT_AVAILABLE_QUEUE: &str = include_str!("scripts/select_available_queue_delivery.sql");
@@ -288,9 +289,12 @@ impl SqliteMessageStore {
         target: &DeliveryTarget,
         limit: usize,
     ) -> Result<Vec<LeasedDelivery>, StoreError> {
-        Ok(self
-            .receive_batch_with_wakeup(access, namespace, target, limit)?
-            .deliveries)
+        loop {
+            let batch = self.receive_batch_with_wakeup(access, namespace, target, limit)?;
+            if !batch.continue_recovery {
+                return Ok(batch.deliveries);
+            }
+        }
     }
 
     pub(super) fn receive_batch_with_wakeup(
@@ -333,10 +337,24 @@ impl SqliteMessageStore {
             .map_err(StoreError::Receive)?;
         let now_ms = system_time_to_unix_ms(now())?;
         require_delivery_target(&tx, namespace, target)?;
-        let ttl_expired = expire_deliveries_on(&tx, namespace, target, now_ms)?;
-        let mut delta = recover_expired_on(&tx, namespace, target, now_ms)?;
+        let ttl_expired = expire_deliveries_on(&tx, namespace, target, now_ms, RECOVERY_BUDGET)?;
+        let remaining = RECOVERY_BUDGET - ttl_expired;
+        let mut delta = recover_expired_on(&tx, namespace, target, now_ms, remaining)?;
         delta.ttl_expired = ttl_expired;
-        delta.max_attempts += dead_letter_exhausted_on(&tx, namespace, target, now_ms)?;
+        let remaining = remaining - delta.max_attempts - delta.retries_scheduled;
+        let exhausted = dead_letter_exhausted_on(&tx, namespace, target, now_ms, remaining)?;
+        delta.max_attempts += exhausted;
+        // Finish the due transitions before choosing deliveries in retry-time order.
+        // An exactly full final block costs one extra trip through the mailbox.
+        if exhausted == remaining {
+            tx.commit().map_err(StoreError::Receive)?;
+            delta.emit(&self.metrics);
+            return Ok(ReceiveBatchResult {
+                deliveries: Vec::new(),
+                next_wakeup_at_unix_ms: None,
+                continue_recovery: true,
+            });
+        }
         let deliveries = available_candidates(&tx, namespace, target, now_ms, limit as i64)?
             .into_iter()
             .map(|candidate| {
