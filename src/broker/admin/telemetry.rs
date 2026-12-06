@@ -31,6 +31,14 @@ use super::{
 
 const HISTORY_MS: i64 = 86_400_000;
 pub(crate) const INTERVAL: Duration = Duration::from_secs(5);
+const MAX_SAMPLE_GAP_MS: i64 = 7_500;
+const OVERVIEW_COUNTERS: [&str; 5] = [
+    "messages.created",
+    "deliveries.completed",
+    "deliveries.retries_scheduled",
+    "deliveries.dead_lettered",
+    "deliveries.lease_lost",
+];
 const MAX_PENDING: usize = 2048;
 const TRACE_RATE: f64 = 0.1;
 
@@ -147,19 +155,24 @@ impl PushMetricExporter for MetricTap {
                         .duration_since(sum.start_time())
                         .unwrap_or_default()
                         .as_secs_f64();
-                    if seconds > 0.0 {
-                        for point in sum.data_points() {
-                            let key = match name {
-                                "http.requests" => {
-                                    format!("{}.requests/s", http_group(point.attributes()))
-                                }
-                                "http.requests.rejected" => {
-                                    format!("{}.rejected/s", http_group(point.attributes()))
-                                }
-                                _ => format!("{name}/s"),
-                            };
-                            *values.entry(key).or_default() += point.value() as f64 / seconds;
+                    for point in sum.data_points() {
+                        if OVERVIEW_COUNTERS.contains(&name) {
+                            *values.entry(format!("{name}/count")).or_default() +=
+                                point.value() as f64;
                         }
+                        if seconds <= 0.0 {
+                            continue;
+                        }
+                        let key = match name {
+                            "http.requests" => {
+                                format!("{}.requests/s", http_group(point.attributes()))
+                            }
+                            "http.requests.rejected" => {
+                                format!("{}.rejected/s", http_group(point.attributes()))
+                            }
+                            _ => format!("{name}/s"),
+                        };
+                        *values.entry(key).or_default() += point.value() as f64 / seconds;
                     }
                 }
                 AggregatedMetrics::U64(MetricData::Gauge(gauge))
@@ -210,6 +223,9 @@ impl PushMetricExporter for MetricTap {
             "webhook.attempts/s",
         ] {
             values.entry(rate.to_owned()).or_insert(0.0);
+        }
+        for name in OVERVIEW_COUNTERS {
+            values.entry(format!("{name}/count")).or_insert(0.0);
         }
         if let Ok(mut last) = signals().metrics.write() {
             *last = Some(Sample {
@@ -540,6 +556,14 @@ impl Telemetry {
         }).await
     }
 
+    pub(super) async fn overview_history(&self, minutes: i64) -> Result<Value, AdminError> {
+        let bucket_ms = overview_bucket_ms(minutes)
+            .ok_or(AdminError::Invalid("Unsupported overview time range."))?;
+        let as_of_ms = now_ms();
+        self.query(move |db| overview_history_on(&db, as_of_ms, minutes, bucket_ms))
+            .await
+    }
+
     pub(super) async fn diagnostics(
         &self,
         kind: String,
@@ -560,6 +584,76 @@ impl Telemetry {
             Ok(json!({"items":items,"nextBefore":next}))
         }).await
     }
+}
+
+fn overview_bucket_ms(minutes: i64) -> Option<i64> {
+    match minutes {
+        15 => Some(30_000),
+        60 => Some(60_000),
+        360 => Some(120_000),
+        1440 => Some(300_000),
+        _ => None,
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OverviewBucket {
+    time_ms: i64,
+    first_sample_at_ms: i64,
+    last_sample_at_ms: i64,
+    has_gaps: bool,
+    values: BTreeMap<String, f64>,
+}
+
+fn overview_history_on(
+    db: &Connection,
+    as_of_ms: i64,
+    minutes: i64,
+    bucket_ms: i64,
+) -> rusqlite::Result<Value> {
+    let from = as_of_ms.div_euclid(bucket_ms) * bucket_ms + bucket_ms - minutes * 60_000;
+    let mut statement = db.prepare(
+        "SELECT time_ms,data FROM samples WHERE scope='broker' AND time_ms>=?1 AND time_ms<=?2
+         ORDER BY time_ms",
+    )?;
+    let mut rows = statement.query(params![from, as_of_ms])?;
+    let mut buckets = BTreeMap::new();
+    let mut latest_sample_at_ms = None;
+    let count_keys = OVERVIEW_COUNTERS.map(|name| format!("{name}/count"));
+    while let Some(row) = rows.next()? {
+        let sample_at_ms: i64 = row.get(0)?;
+        latest_sample_at_ms = Some(sample_at_ms);
+        let time_ms = sample_at_ms.div_euclid(bucket_ms) * bucket_ms;
+        let bucket = buckets.entry(time_ms).or_insert_with(|| OverviewBucket {
+            time_ms,
+            first_sample_at_ms: sample_at_ms,
+            last_sample_at_ms: sample_at_ms,
+            has_gaps: false,
+            values: BTreeMap::new(),
+        });
+        bucket.has_gaps |= sample_at_ms - bucket.last_sample_at_ms > MAX_SAMPLE_GAP_MS;
+        bucket.last_sample_at_ms = sample_at_ms;
+        let data = value(row.get(1)?);
+        for key in &count_keys {
+            if let Some(count) = data[key].as_f64() {
+                if let Some(total) = bucket.values.get_mut(key) {
+                    *total += count;
+                } else {
+                    bucket.values.insert(key.clone(), count);
+                }
+            } else {
+                bucket.has_gaps = true;
+            }
+        }
+    }
+    Ok(json!({
+        "scope": "broker",
+        "bucketMs": bucket_ms,
+        "asOfMs": as_of_ms,
+        "latestSampleAtMs": latest_sample_at_ms,
+        "points": buckets.into_values().collect::<Vec<_>>(),
+    }))
 }
 
 fn value(text: String) -> Value {
@@ -615,4 +709,61 @@ fn persist(
         )?;
     }
     tx.commit()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overview_history_sums_events_inside_every_bucket_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = now_ms().div_euclid(600_000) * 600_000 - 600_000;
+        let count = |publishes| {
+            let mut values = json!({});
+            for name in OVERVIEW_COUNTERS {
+                values[format!("{name}/count")] = json!(0);
+            }
+            values["messages.created/count"] = json!(publishes);
+            values
+        };
+        for (minutes, bucket_ms) in [(15, 30_000), (60, 60_000), (360, 120_000), (1440, 300_000)] {
+            assert_eq!(overview_bucket_ms(minutes), Some(bucket_ms));
+            let path = dir.path().join(format!("{minutes}.sqlite"));
+            let broker = "broker".to_owned();
+            let as_of_ms = start + 2 * bucket_ms + 15_000;
+            persist(
+                &path,
+                vec![
+                    (broker.clone(), start - 86_400_000, count(100)),
+                    (broker.clone(), start + 5_000, count(3)),
+                    (broker.clone(), start + 10_000, count(2)),
+                    (broker.clone(), start + 15_000, count(0)),
+                    ("demo/queue/jobs".into(), start + 20_000, count(100)),
+                    (
+                        broker.clone(),
+                        start + 2 * bucket_ms + 5_000,
+                        json!({"messages.created/s": 0.4}),
+                    ),
+                    (broker.clone(), start + 2 * bucket_ms + 10_000, count(0)),
+                    (broker, as_of_ms + 1, count(100)),
+                ],
+                vec![],
+            )
+            .unwrap();
+            let db = Connection::open(path).unwrap();
+            let history = overview_history_on(&db, as_of_ms, minutes, bucket_ms).unwrap();
+            assert_eq!(history["bucketMs"], bucket_ms);
+            assert_eq!(history["latestSampleAtMs"], as_of_ms - 5_000);
+            let points = history["points"].as_array().unwrap();
+            assert_eq!(points.len(), 2);
+            assert_eq!(points[0]["timeMs"], start);
+            assert_eq!(points[0]["values"]["messages.created/count"], 5.0);
+            assert_eq!(points[0]["hasGaps"], false);
+            assert_eq!(points[1]["timeMs"], start + 2 * bucket_ms);
+            assert_eq!(points[1]["values"]["messages.created/count"], 0.0);
+            assert_eq!(points[1]["hasGaps"], true);
+        }
+        assert_eq!(overview_bucket_ms(30), None);
+    }
 }

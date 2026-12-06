@@ -92,11 +92,24 @@ code, .mono { font-family: var(--mono); overflow-wrap: anywhere; }
 .metric strong { display: block; margin-top: .6rem; font-size: clamp(1.55rem,2.4vw,2.1rem); letter-spacing: -.035em; font-variant-numeric: tabular-nums; }
 .metric small { margin-left: .3rem; font-size: .72rem; color: var(--muted); letter-spacing: 0; }
 .chart-grid, .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
-.dashboard-charts, .resource-charts { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); }
+.resource-charts { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); }
 .telemetry-area > * + * { margin-top: .75rem; }
 .section-toolbar { display: flex; align-items: center; justify-content: space-between; gap: .55rem; flex-wrap: wrap; }
 .section-toolbar h2 { font-size: 1.18rem; }
+.overview-telemetry { margin-top: 1rem; }
+.overview-toolbar .sample-time { margin: 0; }
+.coverage-note { font-size: .82rem; color: var(--muted); }
+.delivery-problems { padding: 1rem; }
+.delivery-problems dl { display: flex; flex-wrap: wrap; gap: .65rem 2rem; margin: .55rem 0 0; }
+.delivery-problems dl > div { display: flex; align-items: baseline; gap: .45rem; }
+.delivery-problems dt, .problem-status { color: var(--muted); font-size: .83rem; }
+.delivery-problems dd { margin: 0; font-weight: 650; font-variant-numeric: tabular-nums; }
+.problem-status { margin-top: .65rem; }
+.overview-diagnostics > summary { cursor: pointer; color: var(--accent); padding-block: .6rem; font-weight: 620; }
+.diagnostic-content { display: grid; gap: .75rem; }
+.diagnostic-content > .segmented { justify-self: start; }
 .chart { padding: 1rem; }
+.chart-embedded { padding: .5rem 0 0; }
 .chart p { font-size: .83rem; margin-top: .3rem; }
 .chart-surface { width: 100%; height: clamp(200px, 22vw, 268px); margin-top: .55rem; }
 .chart-surface.empty { display: grid; place-items: center; font-size: .86rem; padding: .6rem; }
@@ -108,6 +121,10 @@ code, .mono { font-family: var(--mono); overflow-wrap: anywhere; }
 .chart-legend button:disabled { opacity: 1; }
 .chart-legend strong { color: #172633; font-variant-numeric: tabular-nums; }
 .chart-swatch { display: inline-block; flex: 0 0 .66rem; width: .66rem; height: .14rem; background: currentColor; }
+.chart-coverage { padding: 0 20px 0 48px; color: var(--muted); font-size: .75rem; }
+.coverage-track { display: flex; height: .25rem; margin-bottom: .28rem; }
+.coverage-track > span { flex: 1; }
+.coverage-gap { background: #adbbb9; }
 .chart details { margin-top: .5rem; font-size: .8rem; }
 .chart details summary { color: var(--accent); cursor: pointer; }
 .chart details .table-wrap { max-height: 220px; overflow: auto; }
