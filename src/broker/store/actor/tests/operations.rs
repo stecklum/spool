@@ -335,6 +335,10 @@ async fn broker_records_receive_outcomes_without_tracing_the_poll_wait() {
         tracing_subscriber::registry()
             .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("spool"))),
     );
+    // Keep a second dispatcher registered so parallel tests without a subscriber
+    // cannot cache these span callsites as disabled for this dispatcher.
+    // https://github.com/tokio-rs/tracing/issues/3611
+    let _unused_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let dir = tempfile::tempdir().unwrap();
     let (store, worker) = start_message_store(dir.path().join("spool.db"))
         .await
