@@ -414,6 +414,7 @@ pub(crate) struct SqliteMessageStore {
 pub(super) struct ReceiveBatchResult {
     pub deliveries: Vec<LeasedDelivery>,
     pub next_wakeup_at_unix_ms: Option<i64>,
+    // The target needs another storage command before it can be considered empty.
     pub continue_recovery: bool,
 }
 
@@ -422,6 +423,7 @@ impl std::fmt::Debug for ReceiveBatchResult {
         f.debug_struct("ReceiveBatchResult")
             .field("delivery_count", &self.deliveries.len())
             .field("next_wakeup_at_unix_ms", &self.next_wakeup_at_unix_ms)
+            .field("continue_recovery", &self.continue_recovery)
             .finish()
     }
 }

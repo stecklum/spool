@@ -939,13 +939,20 @@ fn bounded_recovery_shares_budget_and_preserves_ttl_priority() {
                 .unwrap();
         }
     }
+    let (ready, _) = publish_ttl_at(&mut store, &ns, &target, b"ready", 100_000, 60_000);
     let budget = RECOVERY_BUDGET as i64;
     for block in 1..=4 {
         let batch = store
             .receive_batch_with_clock(&ConsumerAccess::Trusted, &ns, &audit, 1, || time(101_000))
             .unwrap();
-        assert!(batch.deliveries.is_empty());
         assert_eq!(batch.continue_recovery, block < 4);
+        assert!(batch.next_wakeup_at_unix_ms.is_none());
+        if batch.continue_recovery {
+            assert!(batch.deliveries.is_empty());
+        } else {
+            assert_eq!(batch.deliveries.len(), 1);
+            assert_eq!(batch.deliveries[0].message().id(), ready);
+        }
         let (total, ttl, owners): (i64, i64, i64) = store.connection.query_row(
             "SELECT count(*), count(*) FILTER (WHERE dead_letter_reason='ttl_expired'),
              count(lease_owner_application) FROM deliveries WHERE state='dead_lettered' AND subscription_name='audit'",
@@ -957,5 +964,5 @@ fn bounded_recovery_shares_budget_and_preserves_ttl_priority() {
     let untouched: i64 = store.connection.query_row(
         "SELECT count(*) FROM deliveries WHERE subscription_name='sibling' AND state='available'",
         [], |r| r.get(0)).unwrap();
-    assert_eq!(untouched, (3 * RECOVERY_BUDGET + 1) as i64);
+    assert_eq!(untouched, (3 * RECOVERY_BUDGET + 2) as i64);
 }
