@@ -1,4 +1,5 @@
 <Solution>
   <Project Path="sdk/dotnet/Spool.Client/Spool.Client.csproj" />
+  <Project Path="sdk/dotnet/Spool.Client.Amqp/Spool.Client.Amqp.csproj" />
   <Project Path="sdk/dotnet/Spool.Client.Tests/Spool.Client.Tests.csproj" />
 </Solution>

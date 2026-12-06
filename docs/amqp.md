@@ -32,6 +32,10 @@ Provide credentials through client options instead of embedding them in the URL.
 
 Issuing an API key or adding an OAuth2 binding works the same as for HTTP. Changing the access policy closes active AMQP connections. Credential expiry also closes the connection, and the broker checks for API key revocation on every storage operation. For OAuth2, obtain a fresh access token before reconnecting. Management credentials are scoped to the management listener.
 
+## .NET client
+
+In a .NET 10 project, install the experimental `Spool.Client.Amqp` package to publish and consume over AMQP. It shares the message models and credential providers from `Spool.Client`. The [package guide](../sdk/dotnet/Spool.Client.Amqp/README.md) includes runnable publisher and consumer examples.
+
 ## Publish and consume
 
 1. Attach a sender link to `queue:jobs` and send an unsettled message with a binary AMQP `Data` body. Wait for the broker's `Accepted` disposition before treating the publish as durable.

@@ -15,6 +15,8 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" PrivateAssets="all" />
     <ProjectReference Include="../Spool.Client/Spool.Client.csproj" Condition="'$(SpoolPackageVersion)' == ''" />
     <PackageReference Include="Spool.Client" Version="[$(SpoolPackageVersion)]" Condition="'$(SpoolPackageVersion)' != ''" />
+    <ProjectReference Include="../Spool.Client.Amqp/Spool.Client.Amqp.csproj" Condition="'$(SpoolPackageVersion)' == ''" />
+    <PackageReference Include="Spool.Client.Amqp" Version="[$(SpoolPackageVersion)]" Condition="'$(SpoolPackageVersion)' != ''" />
     <Using Include="Xunit" />
     <EmbeddedResource Include="../../../tests/fixtures/broker_v1_errors.json" LogicalName="broker_v1_errors.json" />
   </ItemGroup>
