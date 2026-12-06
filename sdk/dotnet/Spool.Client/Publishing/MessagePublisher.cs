@@ -10,13 +10,24 @@ public sealed class PublishOptions
     public TimeSpan? TimeToLive { get; init; }
 }
 
-public sealed class MessagePublisher(ISpoolClient client)
+public sealed class MessagePublisher
 {
+    private readonly Func<PublishMessage, CancellationToken, Task<PublishReceipt>> _publish;
+
+    public MessagePublisher(ISpoolClient client)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        _publish = client.PublishAsync;
+    }
+
+    internal MessagePublisher(Func<PublishMessage, CancellationToken, Task<PublishReceipt>> publish) =>
+        _publish = publish;
+
     public Task<PublishReceipt> PublishAsync(PublishTarget target, string subject, string contentType, ReadOnlyMemory<byte> payload,
         PublishOptions? options = null, CancellationToken cancellationToken = default)
     {
         options ??= new();
-        return client.PublishAsync(new PublishMessage
+        return _publish(new PublishMessage
         {
             Target = target,
             Subject = subject,

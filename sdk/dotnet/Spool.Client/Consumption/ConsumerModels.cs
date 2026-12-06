@@ -9,11 +9,14 @@ public sealed class ConsumerOptions
     public TimeSpan MaxProcessingDuration { get; set; } = TimeSpan.FromMinutes(2);
     public TimeSpan DrainTimeout { get; set; } = TimeSpan.FromSeconds(45);
 
-    internal ConsumerOptions ValidatedCopy()
+    /// <summary>A named worker credential registered with SpoolBuilder. Omit to use the default credential.</summary>
+    public string? CredentialName { get; set; }
+
+    internal ConsumerOptions ValidatedCopy(bool renewal = true)
     {
         BrokerValue.Limit(MaxConcurrency, 16, nameof(MaxConcurrency));
         BrokerValue.Milliseconds(LongPollWait, 0, 30_000, nameof(LongPollWait));
-        if (LeaseRenewalInterval < TimeSpan.FromSeconds(1)
+        if ((renewal ? LeaseRenewalInterval < TimeSpan.FromSeconds(1) : LeaseRenewalInterval != TimeSpan.Zero)
             || SettlementBuffer <= TimeSpan.Zero || SettlementBuffer >= TimeSpan.FromSeconds(30)
             || MaxProcessingDuration <= SettlementBuffer || DrainTimeout <= TimeSpan.Zero
             || MaxProcessingDuration > MaxTimer || DrainTimeout > MaxTimer)

@@ -2,6 +2,8 @@
 
 SPOOL can expose its queues and subscriptions to AMQP 1.0 clients over a dedicated TLS listener. HTTP and AMQP use the same persistent messages, policies, and delivery state. A worker can consume over AMQP a message published over HTTP, or the other way round.
 
+.NET applications can use the [shared SDK API](dotnet-sdk.md#switch-transports-by-configuration) for HTTP or AMQPS. Shared mode requires a broker that advertises its capability and uses the broker's HTTP data listener for authenticated receipt reads and lease settlement. Existing AMQP wire clients and the low-level .NET API use the native contract described below.
+
 ## Enable the listener
 
 Use a container image built with AMQP support, or build from source with `cargo build --release --locked --features experimental-amqp`. Set `SPOOL_AUTH_CONFIG` to an [access configuration](auth-profiles.md) and add the optional block below.

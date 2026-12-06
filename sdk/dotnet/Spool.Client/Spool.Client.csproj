@@ -20,5 +20,6 @@
     <None Update="README.md" Pack="true" PackagePath="/" />
     <None Include="../../../LICENSE" Pack="true" PackagePath="/" />
     <InternalsVisibleTo Include="Spool.Client.Tests" />
+    <InternalsVisibleTo Include="Spool.Client.Amqp" />
   </ItemGroup>
 </Project>

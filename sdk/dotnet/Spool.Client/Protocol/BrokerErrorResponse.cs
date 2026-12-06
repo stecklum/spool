@@ -38,7 +38,8 @@ internal static class BrokerErrorResponse
             or (HttpStatusCode.RequestTimeout, "request_body_timeout")
             or (HttpStatusCode.RequestEntityTooLarge, "payload_too_large")
             or (HttpStatusCode.NotFound, "namespace_not_found" or "target_not_found" or "topic_not_found" or "api_key_not_found")
-            or (HttpStatusCode.Conflict, "namespace_already_exists" or "resource_already_exists" or "no_matching_subscriptions")
+            or (HttpStatusCode.Conflict, "namespace_already_exists" or "resource_already_exists"
+                or "no_matching_subscriptions" or "amqp_instance_mismatch")
             or (HttpStatusCode.ServiceUnavailable, "access_changed" or "broker_shutting_down" or "identity_provider_unavailable") =>
                 new SpoolApiException(status, code, SpoolFailureOutcome.Rejected),
             (HttpStatusCode.ServiceUnavailable, "broker_unavailable") or (HttpStatusCode.InternalServerError, "internal_error") =>

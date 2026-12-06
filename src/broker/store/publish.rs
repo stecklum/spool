@@ -31,11 +31,36 @@ impl SqliteMessageStore {
         namespace: &EntityName,
         message: NewMessage,
     ) -> Result<PublishOutcome, StoreError> {
+        self.publish_transaction(namespace, message, None)
+    }
+
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    pub(in crate::broker) fn publish_with_amqp_receipt(
+        &mut self,
+        identity: &crate::broker::security::authorization::ApplicationIdentity,
+        message: NewMessage,
+        receipt_id: uuid::Uuid,
+    ) -> Result<PublishOutcome, StoreError> {
+        self.publish_transaction(identity.namespace(), message, Some((identity, receipt_id)))
+    }
+
+    fn publish_transaction(
+        &mut self,
+        namespace: &EntityName,
+        message: NewMessage,
+        receipt: Option<(
+            &crate::broker::security::authorization::ApplicationIdentity,
+            uuid::Uuid,
+        )>,
+    ) -> Result<PublishOutcome, StoreError> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(StoreError::Publish)?;
         let outcome = publish_on(&tx, namespace, &message)?;
+        if let Some((identity, receipt_id)) = receipt {
+            super::amqp_receipts::save(&tx, identity, message.target(), receipt_id, &outcome)?;
+        }
         #[cfg(test)]
         checkpoint(CrashPoint::BeforePublishCommit);
         tx.commit().map_err(StoreError::Publish)?;

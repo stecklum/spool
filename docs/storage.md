@@ -67,7 +67,7 @@ The active TTL index covers only available and leased deliveries with an expiry.
 
 ## Schema migrations
 
-The broker supports schema version **15**. All pending scripts, including the `PRAGMA user_version` update, run in one immediate transaction at startup. A version newer than the binary supports causes startup to fail.
+The broker supports schema version **16**. All pending scripts, including the `PRAGMA user_version` update, run in one immediate transaction at startup. A version newer than the binary supports causes startup to fail.
 
 | Migration | Schema change |
 | --- | --- |
@@ -86,6 +86,9 @@ The broker supports schema version **15**. All pending scripts, including the `P
 | 013 | Removal timestamps for redriven dead letters |
 | 014 | API key expiration timestamps, with existing keys retained for migration |
 | 015 | Active authentication policy and revisions |
+| 016 | Correlated shared-SDK AMQP publish receipts and expiry index |
+
+Shared AMQP publishes write their short-lived receipt in the same SQLite transaction as the publish. Receipts retain the original result, delivery count and publishing identity without storing payloads or credentials. Subsequent shared AMQP publishes remove expired rows in bounded batches.
 
 Keep verified backups for upgrades. Restore from a compatible backup when reverting to a binary that cannot open the upgraded schema. [Upgrade procedure](operations.md#upgrade)
 

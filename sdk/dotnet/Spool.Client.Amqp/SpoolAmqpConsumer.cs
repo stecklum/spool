@@ -88,7 +88,7 @@ public sealed class SpoolAmqpConsumer : ISpoolAmqpConsumer
                 using (message)
                 {
                     var started = Stopwatch.GetTimestamp();
-                    var delivery = Decode(message);
+                    var delivery = Decode(message, _target);
                     using var processing = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                     processing.CancelAfter(HandlerBudget);
                     SpoolAmqpDisposition disposition;
@@ -148,7 +148,7 @@ public sealed class SpoolAmqpConsumer : ISpoolAmqpConsumer
             new Source { Address = source }, attached), null, cancellationToken);
     }
 
-    private static async Task<Message> ReceiveAsync(AmqpLink<ReceiverLink> receiver, CancellationToken cancellationToken)
+    internal static async Task<Message> ReceiveAsync(AmqpLink<ReceiverLink> receiver, CancellationToken cancellationToken)
     {
         while (!receiver.Link.IsClosed)
         {
@@ -162,7 +162,7 @@ public sealed class SpoolAmqpConsumer : ISpoolAmqpConsumer
         throw new AmqpException(receiver.Link.Error ?? new Error(ErrorCode.DetachForced));
     }
 
-    private SpoolAmqpDelivery Decode(Message message)
+    internal static SpoolAmqpDelivery Decode(Message message, DeliveryTarget target)
     {
         if (message.Properties is not { Subject: { } subject, ContentType: { } contentType } properties
             || properties.GetMessageId() is not ulong { } id || id == 0
@@ -180,7 +180,7 @@ public sealed class SpoolAmqpConsumer : ISpoolAmqpConsumer
             }
         }
 
-        return new SpoolAmqpDelivery(_target, id.ToString(System.Globalization.CultureInfo.InvariantCulture), subject,
+        return new SpoolAmqpDelivery(target, id.ToString(System.Globalization.CultureInfo.InvariantCulture), subject,
             contentType, body.ToArray(), headers.AsReadOnly(), properties.GetCorrelationId() as string,
             (ulong)(message.Header?.DeliveryCount ?? 0) + 1);
     }
@@ -202,7 +202,7 @@ public sealed class SpoolAmqpConsumer : ISpoolAmqpConsumer
     private static SpoolAmqpException HandlerTimedOut() =>
         new("The AMQP handler exceeded its settlement budget.", SpoolFailureOutcome.NotSubmitted);
 
-    private static bool IsTransient(Exception error) =>
+    internal static bool IsTransient(Exception error) =>
         error is IOException or TimeoutException or SocketException or ObjectDisposedException
         || error is AmqpException amqp && SpoolAmqpException.ErrorCondition(amqp) is
             "amqp:connection:forced" or "amqp:link:detach-forced" or "amqp:resource-limit-exceeded" or "amqp:internal-error";

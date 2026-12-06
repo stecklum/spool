@@ -22,6 +22,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/013_removed_dead_letters.sql"),
     include_str!("migrations/014_api_key_expiry.sql"),
     include_str!("migrations/015_auth_policy.sql"),
+    include_str!("migrations/016_amqp_publish_receipts.sql"),
 ];
 
 #[cfg(test)]

@@ -1,8 +1,54 @@
 # Spool.Client for .NET
 
-Spool.Client targets .NET 10 and wraps [SPOOL HTTP API v1](http-api.md). It offers low-level broker operations, binary and JSON publishing, and a hosted consumer that coordinates leases for typed handlers. Follow the [quickstart](quickstart.md) for a runnable queue and application key.
+Spool.Client targets .NET 10. Publish binary or typed JSON messages and register scoped handlers with the same API over HTTP or experimental AMQPS. Use [SPOOL HTTP API v1](http-api.md) directly for low-level operations. Follow the [quickstart](quickstart.md) for a runnable queue and application key.
 
 To use the experimental AMQP data listener, install the optional [Spool.Client.Amqp package](../sdk/dotnet/Spool.Client.Amqp/README.md).
+
+## Switch transports by configuration
+
+Applications that use HTTP only need `Spool.Client`. To switch by configuration, reference matching builds of `Spool.Client` and `Spool.Client.Amqp` once and register the optional provider before `AddSpool`. Existing `AddSpool(options => ...)` registrations default to HTTP. The shared AMQP mode requires a broker that advertises the shared-SDK capability. The RC.4 packages and broker predate that capability.
+
+```csharp
+services.AddSpoolAmqp();
+services.AddSpool(configuration.GetSection("Spool"))
+    .UsePublisherApiKey(publisherKey)
+    .UseConsumerApiKey("jobs", workerKey)
+    .AddConsumer<Job, JobHandler>(DeliveryTarget.Queue("jobs"),
+        options => options.CredentialName = "jobs");
+```
+
+Inject `MessagePublisher` for `PublishJsonAsync<T>` and byte-oriented `PublishAsync`. Implement `IMessageHandler<T>` once. The host resolves a fresh async DI scope per delivery. Register more named credentials and handlers for additional queues or subscriptions. `UseApiKey`, `UseOAuth2` and `UseCredentials` supply the default identity. `UsePublisherCredentials` and `UseConsumerCredentials` accept custom providers when a role uses OAuth2 or another credential source.
+
+| Setting | HTTP | AMQP |
+| --- | --- | --- |
+| `Spool:Transport` | `Http` or omitted | `Amqp` |
+| `Spool:BaseAddress` | `https://spool.example.org` | `amqps://spool.example.org:5671` |
+| `Spool:AmqpControlAddress` | Omit | `https://spool.example.org` |
+| `Spool:Namespace` | Same namespace | Same namespace |
+| Handler processing budget | 2 minutes by default, with lease renewal | At most 25 seconds, with a 30-second broker lease and no renewal |
+| Concurrency per hosted consumer | 4 by default | 1 |
+
+Set both AMQP origins to the same broker instance. The control address is the HTTP **data** listener and uses the same role credentials and resource permissions. Use HTTPS for deployed HTTP endpoints and normal certificate trust for AMQPS. Explicit settings for incompatible consumer concurrency, processing duration, lease renewal, or HTTP polling fail during registration. For longer AMQP jobs, persist the work in a durable job system before returning from the handler. Broker limits remain shared by application identity.
+
+The [shared host example](../sdk/dotnet/examples/SharedTransport) uses one publisher and handler with two configuration files. Provision `demo/jobs`, then provide `Spool__PublisherApiKey` and `Spool__WorkerApiKey` through your local secret mechanism with publish and consume permission respectively. Start a broker from this checkout for the AMQP profile and follow the [AMQP listener setup](amqp.md). Use a trusted certificate for the AMQP hostname in the profile.
+
+```sh
+dotnet run --project sdk/dotnet/examples/SharedTransport -- http
+dotnet run --project sdk/dotnet/examples/SharedTransport -- amqp
+```
+
+Run either command, check the receipt and handler output, then stop it with Ctrl+C before starting the other profile. Use `Spool__BaseAddress`, `Spool__AmqpControlAddress` and `Spool__Namespace` to override the corresponding profile settings.
+
+### Shared AMQP receipts and settlement
+
+- Before a publish transfer or consumer credit, the SDK pairs the AMQP link with the authenticated control endpoint. Capability version, broker instance, namespace and application must match. Forward the `Spool-Amqp-Instance` header if the control endpoint runs behind a reverse proxy. A broker without the capability fails before exchanging messages through the shared API.
+- An AMQP publish persists its receipt in the same transaction as the message and deliveries. After receiving AMQP `Accepted`, the SDK reads that receipt to return the actual `Created` or `Existing` outcome and delivery count. The receipt is readable for five minutes by the matching publishing identity with current permission on the target. A topic with no matching subscription rejects the publish.
+- The worker completes or abandons its lease through the authenticated control endpoint before retiring the AMQP transfer. An unconfirmed settlement closes the link and leaves any unresolved work to broker recovery. Handler failures count toward the broker's retry and dead-letter policy. A transport switch can pick up existing available work, subject to existing leases and retry delays.
+- One publisher reuses a connection and up to four target links. Each hosted consumer has its own receiver link. Receipt reads, settlement and the link pairing check consume HTTP request budget in addition to the data operations. Size, rate and capacity limits remain in effect.
+- A submitted publish without a definitive disposition has an `Unknown` outcome. Given a deduplication key, the SDK can make up to three transfer attempts using the same snapshot within a 20-second operation budget. It retries an ambiguous transfer or broker rate-limit rejection. With no deduplication key the SDK makes one transfer attempt. Once the broker accepts it, retry is limited to the receipt read. `SpoolPublishReceiptUnavailableException` means acceptance was confirmed, but the SDK could not read the full receipt. Keep the same target, key, payload bytes and metadata for caller-initiated retry. If the caller cancels an uncertain operation, `SpoolOperationCanceledException.Outcome` remains `Unknown`.
+- Consumers resume after transient failures with backoff and drain active handlers at shutdown within their remaining lease and processing budget. Handlers should observe cancellation and make their effects idempotent because work can be delivered again.
+
+Use `SpoolClient` or `SpoolAdministrationClient` for explicit HTTP operations. Use [the low-level AMQP SDK](../sdk/dotnet/Spool.Client.Amqp/README.md) for wire dispositions or RC.4 compatibility. The low-level AMQP publisher reports acceptance and its API has no fan-out receipt.
 
 ## SDK module index
 

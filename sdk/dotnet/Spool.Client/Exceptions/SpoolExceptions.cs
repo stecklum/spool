@@ -97,3 +97,11 @@ public sealed class SpoolOperationCanceledException : OperationCanceledException
 
     public SpoolFailureOutcome Outcome { get; }
 }
+
+/// <summary>The broker accepted the AMQP publication, but its persisted receipt could not be read.</summary>
+public sealed class SpoolPublishReceiptUnavailableException : SpoolException
+{
+    internal SpoolPublishReceiptUnavailableException()
+        : base("The broker accepted the AMQP publication, but its receipt could not be read.",
+            SpoolFailureOutcome.Unknown) { }
+}

@@ -6,9 +6,12 @@ using System.Text.Json;
 namespace Spool.Client.Protocol;
 
 internal sealed class SpoolHttpTransport(
-    Uri address, IHttpClientFactory clients, ICredentialProvider credentials, TimeProvider timeProvider)
+    Uri address, IHttpClientFactory clients, ICredentialProvider credentials, TimeProvider timeProvider,
+    Guid? amqpInstance = null)
 {
     internal static readonly TimeSpan StandardBudget = TimeSpan.FromSeconds(15);
+
+    internal SpoolHttpTransport ForAmqpInstance(Guid instance) => new(address, clients, credentials, timeProvider, instance);
 
     internal async Task<TResult> ExecuteAsync<TResult>(
         HttpMethod method, string path, byte[]? body, BrokerOperation operation, TimeSpan budget,
@@ -34,6 +37,8 @@ internal sealed class SpoolHttpTransport(
                 using var client = clients.CreateClient(longPoll ? HttpResources.PollClient : HttpResources.BrokerClient);
                 using var request = new HttpRequestMessage(method, new Uri(address, path));
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", credential);
+                if (amqpInstance is { } instance)
+                    request.Headers.Add("Spool-Amqp-Instance", instance.ToString("D"));
                 if (body is not null)
                 {
                     request.Content = new ByteArrayContent(body);

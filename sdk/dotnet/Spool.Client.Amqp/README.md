@@ -8,6 +8,8 @@ dotnet add package Spool.Client.Amqp --version 1.0.0-rc.4
 
 [Enable the broker's AMQP listener](https://github.com/stecklum/spool/blob/master/docs/amqp.md), create the `jobs` queue, and grant the two applications publish and consume access. Use an `amqps://` origin with a certificate trusted by your application. SPOOL derives the namespace from the credential.
 
+For typed handlers, a common registration and full publish receipts, see the [shared .NET transport API](https://github.com/stecklum/spool/blob/master/docs/dotnet-sdk.md#switch-transports-by-configuration). It requires a broker with the shared-SDK AMQP capability. The low-level API below also works with RC.4.
+
 ## Publish
 
 Set `SPOOL_AMQP_URL` to an origin such as `amqps://broker.example.net:5671` and supply the producer's API key in `SPOOL_PUBLISHER_KEY`.

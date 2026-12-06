@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="../../Spool.Client/Spool.Client.csproj" />
+    <ProjectReference Include="../../Spool.Client.Amqp/Spool.Client.Amqp.csproj" />
+    <None Update="appsettings.*.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

@@ -2,4 +2,5 @@
   <Project Path="sdk/dotnet/Spool.Client/Spool.Client.csproj" />
   <Project Path="sdk/dotnet/Spool.Client.Amqp/Spool.Client.Amqp.csproj" />
   <Project Path="sdk/dotnet/Spool.Client.Tests/Spool.Client.Tests.csproj" />
+  <Project Path="sdk/dotnet/examples/SharedTransport/SharedTransport.csproj" />
 </Solution>
