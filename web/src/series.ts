@@ -4,6 +4,15 @@ export const throughput = [
   { key: 'messages.created/s', label: 'Published' }, { key: 'deliveries.received/s', label: 'Received' },
   { key: 'deliveries.completed/s', label: 'Completed' },
 ]
+export const messageActivity = [
+  { key: 'messages.created/count', label: 'Messages published' },
+  { key: 'deliveries.completed/count', label: 'Deliveries completed' },
+]
+export const deliveryProblems = [
+  { key: 'deliveries.retries_scheduled/count', label: 'Retries scheduled' },
+  { key: 'deliveries.dead_lettered/count', label: 'New dead letters' },
+  { key: 'deliveries.lease_lost/count', label: 'Lease losses' },
+]
 export const activity = [
   { key: 'deliveries.retries_scheduled/s', label: 'Retries' }, { key: 'deliveries.dead_lettered/s', label: 'Dead letters' },
   { key: 'deliveries.lease_lost/s', label: 'Lease losses' }, { key: 'http.operation.rejected/s', label: 'API rejections' },
@@ -18,9 +27,12 @@ export const backlog = [{ key: 'pending', label: 'Pending' }, { key: 'ready', la
   { key: 'leased', label: 'Leased' }, { key: 'deadLettered', label: 'Dead letters' }]
 
 export const httpTraffic = [
-  { key: 'http.operation.requests/s', label: 'API requests' }, { key: 'http.receive.requests/s', label: 'Receive requests' },
-  { key: 'http.probe.requests/s', label: 'Health probes' }, { key: 'http.other.requests/s', label: 'Other HTTP' },
+  { key: 'http.operation.requests/s', label: 'API requests' }, { key: 'http.other.requests/s', label: 'Other HTTP' },
   { key: 'webhook.attempts/s', label: 'Webhook attempts' },
+]
+export const pollingTraffic = [
+  { key: 'http.receive.requests/s', label: 'Receive requests' },
+  { key: 'http.probe.requests/s', label: 'Health probes' },
 ]
 export const waitLatency = [
   { key: 'http.receive.duration.p95Ms', label: 'Receive p95' },
