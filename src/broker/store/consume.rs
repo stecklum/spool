@@ -368,6 +368,7 @@ impl SqliteMessageStore {
         Ok(ReceiveBatchResult {
             deliveries,
             next_wakeup_at_unix_ms,
+            continue_recovery: false,
         })
     }
 }

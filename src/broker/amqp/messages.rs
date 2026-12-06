@@ -58,6 +58,10 @@ pub(super) fn decode(transfer: &Transfer, target: PublishTarget) -> Result<NewMe
     }
     let payload: Bytes = payload.ok_or_else(unsupported)?;
     let properties = properties.unwrap_or_default();
+    if properties.absolute_expiry_time().is_some() {
+        return Err(AmqpError::not_implemented()
+            .text("absolute-expiry-time is unsupported; use header.ttl"));
+    }
     let subject = match properties.subject() {
         Some(subject) => subject.as_ref(),
         None if matches!(target, PublishTarget::Queue(_)) => "message",

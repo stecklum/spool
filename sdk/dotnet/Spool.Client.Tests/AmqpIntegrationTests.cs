@@ -122,6 +122,13 @@ public sealed partial class BrokerIntegrationTests
             await worker.CompleteAsync(leased.Lease);
             Assert.Empty(await worker.ReceiveAsync(Queue, new()));
 
+            var absoluteExpiry = BinaryMessage();
+            absoluteExpiry.Properties.AbsoluteExpiryTime = DateTime.UtcNow.AddMinutes(1);
+            var unsupportedExpiry = await Assert.ThrowsAsync<AmqpException>(() =>
+                sender.SendAsync(absoluteExpiry, AmqpTimeout));
+            Assert.Equal(ErrorCode.NotImplemented, unsupportedExpiry.Error.Condition);
+            Assert.Empty(await worker.ReceiveAsync(Queue, new()));
+
             var malformed = new Message("unsupported AMQP value");
             await Assert.ThrowsAsync<AmqpException>(() => sender.SendAsync(malformed, AmqpTimeout));
             await Assert.ThrowsAsync<AmqpException>(() =>
@@ -164,6 +171,24 @@ public sealed partial class BrokerIntegrationTests
             await worker.CompleteAsync(retried.Lease);
             await receiver.CloseAsync().WaitAsync(AmqpTimeout);
 
+            // Fill one recovery block before draining a queue that already has a ready delivery.
+            await RunCommandAsync("sqlite3", database, """
+                BEGIN IMMEDIATE;
+                WITH RECURSIVE recovery(sequence) AS (
+                    VALUES(1) UNION ALL SELECT sequence + 1 FROM recovery WHERE sequence < 32
+                )
+                INSERT INTO messages(namespace, target_kind, target_name, subject, content_type,
+                    payload, headers_json, accepted_at_unix_ms)
+                SELECT 'demo', 'queue', 'jobs', 'job.exhausted', 'application/octet-stream',
+                    X'00', '{}', 1 FROM recovery;
+                INSERT INTO deliveries(namespace, message_id, target_kind, target_name, state,
+                    attempt_count, available_at_unix_ms)
+                SELECT namespace, id, target_kind, target_name, 'available', 5, 1
+                FROM messages
+                WHERE namespace = 'demo' AND target_kind = 'queue' AND target_name = 'jobs'
+                    AND subject = 'job.exhausted';
+                COMMIT;
+                """);
             httpReceipt = await producer.PublishAsync(Publication());
             var drain = new ReceiverLink(consumer, "drain-jobs", "queue:jobs");
             drain.SetCredit(2, CreditMode.Drain);

@@ -19,7 +19,7 @@ use crate::broker::{
     delivery::{DeliveryTarget, LeaseSettlement},
     message::PublishTarget,
     security::authorization::ConsumerAccess,
-    store::StoreError,
+    store::{StoreError, unix_ms_to_system_time},
 };
 
 const BUDGET_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -248,18 +248,26 @@ async fn consume(
         // concurrent with an empty read is still observed.
         let available = context.store.availability_changed();
         let credit_updated = link.on_credit_update();
-        let (item, next_wakeup) = tokio::select! {
+        let mut batch = tokio::select! {
             biased;
             _ = link.on_close() => return Ok(()),
             result = context.store.receive_amqp(
                 access.clone(), namespace.clone(), target.clone(), link.max_message_size(),
             ) => result.map_err(attach_error)?,
         };
-        let Some(item) = item else {
+        if batch.continue_recovery {
+            continue;
+        }
+        let Some(item) = batch.deliveries.pop() else {
             drop(settlement_budget);
             if link.drain_requested() {
                 link.finish_drain();
             } else {
+                let next_wakeup = batch
+                    .next_wakeup_at_unix_ms
+                    .map(unix_ms_to_system_time)
+                    .transpose()
+                    .map_err(attach_error)?;
                 tokio::select! {
                     _ = link.on_close() => return Ok(()),
                     _ = available => {}

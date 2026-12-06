@@ -46,7 +46,7 @@ Issuing an API key or adding an OAuth2 binding works the same as for HTTP. Chang
 | String `properties.correlation-id` | Correlation ID |
 | String application properties | SPOOL message headers |
 | String `spool-deduplication-key` application property | Optional publish deduplication key |
-| `header.ttl` | TTL in milliseconds, between 1 second and 7 days |
+| `header.ttl` | TTL in milliseconds, between 1 second and 7 days. Publishes with `properties.absolute-expiry-time` are rejected. |
 
 The sender link determines the destination. Receive transfers include the SPOOL message ID as an AMQP unsigned long, the payload, subject, content type, correlation ID, and application headers. The delivery header marks the message as durable and reports prior attempts in `delivery-count`. Use a stable deduplication key and the same publish contents when retrying after an unknown publish outcome.
 

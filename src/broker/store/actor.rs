@@ -505,21 +505,15 @@ impl MessageStoreHandle {
         namespace: EntityName,
         target: DeliveryTarget,
         max_message_size: Option<u32>,
-    ) -> Result<(Option<LeasedDelivery>, Option<SystemTime>), StoreError> {
-        let mut batch = self
-            .request(|response| MessageStoreCommand::ReceiveAmqp {
-                access,
-                namespace,
-                target,
-                max_message_size,
-                response,
-            })
-            .await?;
-        let next_wakeup = batch
-            .next_wakeup_at_unix_ms
-            .map(super::unix_ms_to_system_time)
-            .transpose()?;
-        Ok((batch.deliveries.pop(), next_wakeup))
+    ) -> Result<ReceiveBatchResult, StoreError> {
+        self.request(|response| MessageStoreCommand::ReceiveAmqp {
+            access,
+            namespace,
+            target,
+            max_message_size,
+            response,
+        })
+        .await
     }
 
     #[cfg(all(unix, feature = "experimental-amqp"))]
