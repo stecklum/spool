@@ -44,11 +44,11 @@ Each run publishes a demo job, prints its receipt and confirms that the handler 
 
 ## Publishing and retry
 
-`MessagePublisher.PublishJsonAsync<T>` serializes typed values with .NET JSON web defaults. To supply bytes or use your own serialization, call `PublishAsync` with the content type and payload. `PublishOptions` carries headers, a correlation ID, a deduplication key and a TTL.
+`MessagePublisher.PublishJsonAsync<T>` serializes typed values with .NET JSON web defaults. To supply bytes or use your own serialization, call `PublishAsync` with the content type and payload. `PublishOptions` carries headers, a correlation ID, a deduplication key and a TTL. Set `PublishOptions.DeduplicationKey` for deduplication. The reserved `spool-deduplication-key` header is rejected on both transports, regardless of letter case.
 
 A successful publish returns a `PublishReceipt` with the actual outcome, the original message ID and accepted time, and the number of deliveries created for that message. A topic with no matching subscription rejects the publish. AMQP persists its receipt in the same transaction as the message and deliveries. After wire acceptance, the SDK retrieves the receipt through the authenticated control endpoint. The publishing identity can read the receipt for five minutes while it has access to the target.
 
-The SDK snapshots the envelope for retries. A submitted publish without a definitive result has an `Unknown` outcome. On AMQP the SDK can make up to three transfer attempts within 20 seconds when a deduplication key makes retry safe. After acceptance, retry is limited to reading the receipt. `SpoolPublishReceiptUnavailableException` means acceptance was confirmed and the full receipt could not be retrieved. `SpoolOperationCanceledException.Outcome` preserves uncertainty if the caller cancels an already submitted operation. For caller-initiated retry, keep the target, key, payload bytes and metadata together, for example in an outbox entry.
+The SDK snapshots the envelope for retries. A submitted publish without a definitive result has an `Unknown` outcome. On AMQP the SDK can make up to three transfer attempts within 20 seconds when a deduplication key makes retry safe. After acceptance, retry is limited to reading the receipt. `SpoolPublishReceiptUnavailableException` carries `Outcome = Accepted` and a `ReceiptId`. After the control endpoint recovers, call `MessagePublisher.RecoverPublishReceiptAsync(receiptId)` within the five-minute retention window with the same publishing identity. The SDK reads the stored receipt over HTTP, including after a broker restart on the same database. Recovery also works for messages published without a deduplication key. After cancellation, `SpoolOperationCanceledException` reports `Accepted` with a `ReceiptId` when the AMQP acceptance was already confirmed and `Unknown` when a submitted transfer still had no confirmed outcome. For caller-initiated retry, keep the target, key, payload bytes and metadata together, for example in an outbox entry.
 
 ## Handler processing and settlement
 
@@ -65,7 +65,7 @@ Implement `IMessageHandler<T>` with a JSON payload type or use `IMessageHandler<
 
 An incompatible AMQP option fails at registration. For longer jobs, hand off work durably before returning from the handler. AMQP uses authenticated HTTP settlement to confirm the broker outcome before retiring an in-flight transfer. Each hosted consumer uses one receiver link. A publisher reuses a connection and up to four target links. Link pairing, receipt reads and settlements also consume HTTP request budget. Broker quotas apply per application identity.
 
-The SDK backs off after transient receive failures and drains active handlers on shutdown. Observe the cancellation token so work can exit at the processing or drain deadline. HTTP long polling retains request latency metrics and keeps idle polls out of distributed traces.
+The SDK backs off after transient receive or credential-provider failures and drains active handlers on shutdown. Broker authentication and authorization rejections remain terminal. Observe the cancellation token so work can exit at the processing or drain deadline. HTTP long polling retains request latency metrics and keeps idle polls out of distributed traces.
 
 ## Authentication
 

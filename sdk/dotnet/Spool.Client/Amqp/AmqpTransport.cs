@@ -72,7 +72,7 @@ internal static class AmqpCapability
 
     internal static Guid Instance(Attach reply) => Guid.ParseExact(Read(reply.Properties, "spool-instance")!, "D");
 
-    internal static bool IsTemporary(Exception error) => error is SpoolRateLimitedException
+    internal static bool IsTemporary(Exception error) => error is SpoolRateLimitedException or SpoolCredentialException
         || error is SpoolException spool && RetryPolicy.IsTemporary(spool);
 
     private static string? Read(Fields? fields, string name)
@@ -85,6 +85,7 @@ internal static class AmqpCapability
 internal sealed class AmqpPublisher(
     Func<PublishMessage, Guid, CancellationToken, Task<Guid>> submit,
     Func<Guid, Guid, CancellationToken, Task<PublishReceipt>> readReceipt,
+    Func<CancellationToken, Task<Guid>> resolveInstance,
     Func<ValueTask> close,
     TimeProvider time,
     ILogger logger) : IAsyncDisposable
@@ -93,7 +94,7 @@ internal sealed class AmqpPublisher(
         : this(async (message, id, ct) => AmqpCapability.Instance(
                 await publisher.PublishAsync(message, id, ct).ConfigureAwait(false)),
             (instance, id, ct) => control.ForAmqpInstance(instance).ReadAmqpReceiptAsync(id, ct),
-            publisher.DisposeAsync, time, logger) { }
+            control.GetAmqpInstanceAsync, publisher.DisposeAsync, time, logger) { }
 
     private static readonly TimeSpan PublishBudget = TimeSpan.FromSeconds(20);
 
@@ -113,6 +114,7 @@ internal sealed class AmqpPublisher(
             TimeToLive = message.TimeToLive
         };
         bool uncertain = false;
+        Guid? acceptedReceipt = null;
         using var budget = new CancellationTokenSource(PublishBudget, time);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, budget.Token);
         var token = linked.Token;
@@ -152,33 +154,37 @@ internal sealed class AmqpPublisher(
                 }
 
                 // Wire acceptance is already confirmed. Only the read can be retried now.
+                acceptedReceipt = receiptId;
                 try
                 {
                     return await readReceipt(instance, receiptId, token).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    uncertain = true;
-                    throw;
-                }
-                catch (Exception error) when (error is SpoolException or OperationCanceledException)
+                catch (Exception error) when (error is SpoolException
+                    || error is OperationCanceledException && !cancellationToken.IsCancellationRequested)
                 {
                     logger.LogWarning("The broker accepted an AMQP publish but its receipt could not be read. Failure {FailureType}.",
                         error.GetType().Name);
-                    throw new SpoolPublishReceiptUnavailableException();
+                    throw new SpoolPublishReceiptUnavailableException(receiptId);
                 }
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            throw new SpoolOperationCanceledException(
-                uncertain ? SpoolFailureOutcome.Unknown : SpoolFailureOutcome.NotSubmitted, cancellationToken);
+            var outcome = acceptedReceipt.HasValue ? SpoolFailureOutcome.Accepted
+                : uncertain ? SpoolFailureOutcome.Unknown : SpoolFailureOutcome.NotSubmitted;
+            throw new SpoolOperationCanceledException(outcome, cancellationToken, acceptedReceipt);
         }
         catch (OperationCanceledException)
         {
             throw new SpoolTransportException(timedOut: true,
                 uncertain ? SpoolFailureOutcome.Unknown : SpoolFailureOutcome.NotSubmitted);
         }
+    }
+
+    internal async Task<PublishReceipt> RecoverReceiptAsync(Guid receiptId, CancellationToken token)
+    {
+        var instance = await resolveInstance(token).ConfigureAwait(false);
+        return await readReceipt(instance, receiptId, token).ConfigureAwait(false);
     }
 
     private static SpoolException PublishFailure(AmqpTransferException error, bool uncertain) =>

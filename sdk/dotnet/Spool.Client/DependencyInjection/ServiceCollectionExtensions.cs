@@ -76,7 +76,11 @@ public static class ServiceCollectionExtensions
             services.TryAddSingleton<AmqpTransport>(_ => new());
             services.AddSingleton(provider => provider.GetRequiredService<AmqpTransport>()
                 .CreatePublisher(settings, SpoolBuilder.PublisherCredential(provider), provider));
-            services.AddSingleton(provider => new MessagePublisher(provider.GetRequiredService<AmqpPublisher>().PublishAsync));
+            services.AddSingleton(provider =>
+            {
+                var publisher = provider.GetRequiredService<AmqpPublisher>();
+                return new MessagePublisher(publisher.PublishAsync, publisher.RecoverReceiptAsync);
+            });
         }
         return new SpoolBuilder(services, settings);
     }

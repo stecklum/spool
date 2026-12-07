@@ -12,7 +12,10 @@ public sealed class PublishOptions
 
 public sealed class MessagePublisher
 {
+    internal const string DeduplicationProperty = "spool-deduplication-key";
+
     private readonly Func<PublishMessage, CancellationToken, Task<PublishReceipt>> _publish;
+    private readonly Func<Guid, CancellationToken, Task<PublishReceipt>>? _recoverReceipt;
 
     internal MessagePublisher(ISpoolClient client)
     {
@@ -20,13 +23,27 @@ public sealed class MessagePublisher
         _publish = client.PublishAsync;
     }
 
-    internal MessagePublisher(Func<PublishMessage, CancellationToken, Task<PublishReceipt>> publish) =>
-        _publish = publish;
+    internal MessagePublisher(Func<PublishMessage, CancellationToken, Task<PublishReceipt>> publish,
+        Func<Guid, CancellationToken, Task<PublishReceipt>> recoverReceipt) =>
+        (_publish, _recoverReceipt) = (publish, recoverReceipt);
+
+    /// <summary>Reads an accepted AMQP publish's stored receipt using the configured publisher credential.</summary>
+    public Task<PublishReceipt> RecoverPublishReceiptAsync(Guid receiptId, CancellationToken cancellationToken = default)
+    {
+        if (receiptId == Guid.Empty)
+            throw new ArgumentException("Supply a broker publish receipt ID.", nameof(receiptId));
+        if (_recoverReceipt is null)
+            throw new NotSupportedException("Publish receipt recovery requires the AMQP transport.");
+        return _recoverReceipt(receiptId, cancellationToken);
+    }
 
     public Task<PublishReceipt> PublishAsync(PublishTarget target, string subject, string contentType, ReadOnlyMemory<byte> payload,
         PublishOptions? options = null, CancellationToken cancellationToken = default)
     {
         options ??= new();
+        ArgumentNullException.ThrowIfNull(options.Headers);
+        if (options.Headers.Any(header => string.Equals(header?.Name, DeduplicationProperty, StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException($"The {DeduplicationProperty} header is reserved. Use PublishOptions.DeduplicationKey.", nameof(options));
         return _publish(new PublishMessage
         {
             Target = target,

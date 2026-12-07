@@ -7,7 +7,9 @@ public enum SpoolFailureOutcome
     NotSubmitted,
     Rejected,
     Unknown,
-    ReadFailed
+    ReadFailed,
+    /// <summary>The broker accepted the publish before an error prevented reading its receipt.</summary>
+    Accepted
 }
 
 public abstract class SpoolException : Exception
@@ -92,16 +94,22 @@ public sealed class SpoolLeaseExpiredException : SpoolException
 /// <summary>Caller cancellation. An already submitted mutation may have succeeded.</summary>
 public sealed class SpoolOperationCanceledException : OperationCanceledException
 {
-    internal SpoolOperationCanceledException(SpoolFailureOutcome outcome, CancellationToken token)
-        : base("The caller canceled the broker operation.", token) => Outcome = outcome;
+    internal SpoolOperationCanceledException(SpoolFailureOutcome outcome, CancellationToken token, Guid? receiptId = null)
+        : base("The caller canceled the broker operation.", token) => (Outcome, ReceiptId) = (outcome, receiptId);
 
     public SpoolFailureOutcome Outcome { get; }
+
+    /// <summary>The receipt ID when cancellation occurred after broker acceptance.</summary>
+    public Guid? ReceiptId { get; }
 }
 
 /// <summary>The broker accepted the AMQP publication, but its persisted receipt could not be read.</summary>
 public sealed class SpoolPublishReceiptUnavailableException : SpoolException
 {
-    internal SpoolPublishReceiptUnavailableException()
+    internal SpoolPublishReceiptUnavailableException(Guid receiptId)
         : base("The broker accepted the AMQP publication, but its receipt could not be read.",
-            SpoolFailureOutcome.Unknown) { }
+            SpoolFailureOutcome.Accepted) => ReceiptId = receiptId;
+
+    /// <summary>Pass this ID to MessagePublisher.RecoverPublishReceiptAsync.</summary>
+    public Guid ReceiptId { get; }
 }

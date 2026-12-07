@@ -10,11 +10,12 @@ use ntex_bytes::Bytes;
 
 use crate::broker::{
     delivery::LeasedDelivery,
-    message::{MessageHeaders, MessageMetadata, MessageTtl, NewMessage, PublishTarget},
+    message::{
+        DEDUPLICATION_PROPERTY, MessageHeaders, MessageMetadata, MessageTtl, NewMessage,
+        PublishTarget,
+    },
     store::{StoreError, system_time_to_unix_ms},
 };
-
-const DEDUPLICATION_KEY: &str = "spool-deduplication-key";
 
 pub(super) fn decode(
     transfer: &Transfer,
@@ -120,7 +121,7 @@ fn metadata(
         let Variant::String(value) = value else {
             return Err(invalid_metadata());
         };
-        if name.as_str() == DEDUPLICATION_KEY {
+        if name.as_str() == DEDUPLICATION_PROPERTY {
             if deduplication.replace(value.as_str().to_owned()).is_some() {
                 return Err(invalid_metadata());
             }
@@ -129,7 +130,7 @@ fn metadata(
         }
     }
     MessageMetadata::try_new(
-        MessageHeaders::try_from_entries(headers).map_err(|_| invalid_metadata())?,
+        MessageHeaders::try_from_publish_entries(headers).map_err(|_| invalid_metadata())?,
         correlation,
         deduplication,
     )

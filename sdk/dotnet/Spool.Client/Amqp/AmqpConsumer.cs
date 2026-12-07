@@ -54,7 +54,7 @@ internal sealed class AmqpConsumer(AmqpConnection connection, SpoolTransportSett
                     receiver = null;
                 }
                 catch (Exception error) when (!stopping.IsCancellationRequested
-                    && (IsTransient(error) || AmqpCapability.IsTemporary(error)))
+                    && IsTransient(error))
                 {
                     await AmqpConnection.CloseAsync(receiver?.Connection).ConfigureAwait(false);
                     receiver = null;
@@ -113,6 +113,7 @@ internal sealed class AmqpConsumer(AmqpConnection connection, SpoolTransportSett
 
     private static bool IsTransient(Exception error) =>
         error is IOException or TimeoutException or SocketException or ObjectDisposedException
+        || AmqpCapability.IsTemporary(error)
         || error is AmqpException amqp && AmqpTransferException.ErrorCondition(amqp) is
             "amqp:connection:forced" or "amqp:link:detach-forced" or "amqp:resource-limit-exceeded" or "amqp:internal-error";
 

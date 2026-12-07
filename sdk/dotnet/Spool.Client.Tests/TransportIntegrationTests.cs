@@ -3,9 +3,9 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Spool.Client.Amqp;
+using Spool.Client.Protocol;
 using AmqpFactory = Amqp.ConnectionFactory;
 using static Spool.Client.Tests.TestSupport;
-
 
 namespace Spool.Client.Tests;
 
@@ -44,6 +44,13 @@ public sealed partial class BrokerIntegrationTests
 
         foreach (var publisher in new[] { httpPublisher, amqpPublisher })
         {
+            foreach (var reserved in new[] { "spool-deduplication-key", "Spool-Deduplication-Key" })
+            {
+                var error = await Assert.ThrowsAsync<ArgumentException>(() => publisher.PublishJsonAsync(
+                    topic, "job.reserved", new TestJob(3), new PublishOptions { Headers = [new(reserved, "caller-key")] }));
+                Assert.Contains(nameof(PublishOptions.DeduplicationKey), error.Message);
+            }
+
             var fanout = await publisher.PublishJsonAsync(topic, "job.queued", new TestJob(3));
             Assert.Equal(PublishOutcome.Created, fanout.Outcome);
             Assert.Equal(2, fanout.DeliveryCount);
@@ -100,6 +107,17 @@ public sealed partial class BrokerIntegrationTests
         await Task.WhenAll(httpServices.Select(service => service.StopAsync(deadline.Token)));
 
         var producerControl = new SpoolClient(http, "demo", new ApiKeyCredentialProvider(producer.Secret));
+        var invalidHeader = await Assert.ThrowsAsync<SpoolApiException>(() => producerControl.PublishAsync(new PublishMessage
+        {
+            Target = topic,
+            Subject = "job.reserved",
+            ContentType = "application/json",
+            Payload = "{}"u8.ToArray(),
+            Headers = [new("spool-deduplication-key", "caller-key")]
+        }, deadline.Token));
+        Assert.Equal(System.Net.HttpStatusCode.BadRequest, invalidHeader.StatusCode);
+        Assert.Equal("0", (await RunCommandAsync("sqlite3", "-readonly", db,
+            "SELECT count(*) FROM messages WHERE subject = 'job.reserved'")).Trim());
         var workerControl = new SpoolClient(http, "demo", new ApiKeyCredentialProvider(worker.Secret));
         var brokerId = Guid.Parse((await producerControl.GetAmqpCapabilitiesAsync(deadline.Token)).Instance);
         var receiptId = Guid.Parse((await RunCommandAsync("sqlite3", "-readonly", db,
@@ -150,6 +168,121 @@ public sealed partial class BrokerIntegrationTests
         Assert.Equal(SpoolFailureOutcome.Unknown, rolledBack.Outcome);
         Assert.Equal("0", (await RunCommandAsync("sqlite3", "-readonly", db,
             "SELECT count(*) FROM messages WHERE subject = 'job.receipt-failure'")).Trim());
+    }
+
+    [AmqpFact]
+    [Trait("Category", "Integration")]
+    public async Task Amqp_worker_recovers_from_a_transient_credential_failure()
+    {
+        await using var environment = await StartAmqpBrokerAsync();
+        var (broker, scratch, certificate, port, _, _) = environment;
+        var (producer, worker, _, factory) = await ConfigureAmqpBrokerAsync(scratch, environment.Control, certificate);
+        var credentials = new FailOnceCredentialProvider(worker.Secret);
+        var builder = Host.CreateApplicationBuilder();
+        builder.Services.AddSingleton<Observations>();
+        builder.Services.AddSingleton(new AmqpTransport(() => factory));
+        builder.Services.AddSpool(settings =>
+        {
+            settings.Transport = SpoolTransport.Amqp;
+            settings.BaseAddress = new Uri($"amqps://127.0.0.1:{port}");
+            settings.AmqpControlAddress = broker.Address;
+        }).UseConsumerCredentials("worker", credentials)
+            .AddConsumer<TestJob, TestHandler>(Queue, options => options.CredentialName = "worker");
+
+        var httpPublisher = new MessagePublisher(new SpoolClient(broker.Address, "demo", new ApiKeyCredentialProvider(producer.Secret)));
+        var receipt = await httpPublisher.PublishJsonAsync(PublishTarget.Queue("jobs"), "job.credentials", new TestJob(13));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var host = builder.Build();
+        await host.StartAsync(deadline.Token);
+        try
+        {
+            var delivery = await ReadJobAsync(host.Services.GetRequiredService<Observations>(), 13, 1, deadline.Token);
+            Assert.Equal(receipt.MessageId, delivery.MessageId);
+            Assert.True(credentials.Attempts > 1);
+            Assert.False(host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping.IsCancellationRequested);
+            await WaitForCompletionAsync(Path.Combine(scratch.Path, "broker.db"), delivery.DeliveryId, deadline.Token);
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [AmqpFact]
+    [Trait("Category", "Integration")]
+    public async Task Amqp_receipt_is_recoverable_after_a_read_failure_without_republishing()
+    {
+        await using var environment = await StartAmqpBrokerAsync();
+        var (broker, scratch, certificate, port, _, _) = environment;
+        var (producer, worker, _, factory) = await ConfigureAmqpBrokerAsync(scratch, environment.Control, certificate);
+        var amqp = new Uri($"amqps://127.0.0.1:{port}");
+        var fault = new ReceiptReadFault();
+        await using var app = BuildApplication("Amqp", amqp, broker.Address, factory, producer.Secret, worker.Secret,
+            configure: services => services.AddHttpClient(HttpResources.BrokerClient)
+                .AddHttpMessageHandler(() => new ReceiptFaultHandler(fault)));
+        var publisher = app.GetRequiredService<MessagePublisher>();
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var error = await Assert.ThrowsAsync<SpoolPublishReceiptUnavailableException>(() =>
+            publisher.PublishJsonAsync(PublishTarget.Topic("events"), "job.recover-receipt", new TestJob(14),
+                cancellationToken: deadline.Token));
+        Assert.Equal(SpoolFailureOutcome.Accepted, error.Outcome);
+        Assert.NotEqual(Guid.Empty, error.ReceiptId);
+
+        await using var anotherIdentity = BuildApplication("Amqp", amqp, broker.Address, factory, worker.Secret, worker.Secret);
+        var forbidden = await Assert.ThrowsAsync<SpoolApiException>(() => anotherIdentity
+            .GetRequiredService<MessagePublisher>().RecoverPublishReceiptAsync(error.ReceiptId, deadline.Token));
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, forbidden.StatusCode);
+
+        fault.Enabled = false;
+        var receipt = await publisher.RecoverPublishReceiptAsync(error.ReceiptId, deadline.Token);
+        Assert.Equal(PublishOutcome.Created, receipt.Outcome);
+        Assert.Equal(2, receipt.DeliveryCount);
+        Assert.Equal(receipt, await publisher.RecoverPublishReceiptAsync(error.ReceiptId, deadline.Token));
+
+        // A new broker instance can look up the same persisted receipt.
+        await broker.StopAsync();
+        await using var restarted = await BrokerProcess.StartAsync(scratch.Path, access: Path.Combine(scratch.Path, "access.toml"));
+        await using var newApp = BuildApplication("Amqp", amqp, restarted.Address, factory, producer.Secret, worker.Secret);
+        Assert.Equal(receipt, await newApp.GetRequiredService<MessagePublisher>()
+            .RecoverPublishReceiptAsync(error.ReceiptId, deadline.Token));
+
+        var database = Path.Combine(scratch.Path, "broker.db");
+        Assert.Equal($"{receipt.MessageId}|1", (await RunCommandAsync("sqlite3", "-readonly", database, """
+            SELECT min(id), count(*) FROM messages WHERE subject = 'job.recover-receipt' AND deduplication_key IS NULL
+            """)).Trim());
+        Assert.Equal("2", (await RunCommandAsync("sqlite3", "-readonly", database,
+            "SELECT count(*) FROM deliveries")).Trim());
+    }
+
+    private sealed class FailOnceCredentialProvider(string key) : ICredentialProvider
+    {
+        private int _attempts;
+
+        internal int Attempts => Volatile.Read(ref _attempts);
+
+        public ValueTask<string> GetTokenAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Interlocked.Increment(ref _attempts) == 1
+                ? ValueTask.FromException<string>(new HttpRequestException("Temporary credential failure."))
+                : ValueTask.FromResult(key);
+        }
+    }
+
+    private sealed class ReceiptReadFault
+    {
+        internal volatile bool Enabled = true;
+    }
+
+    private sealed class ReceiptFaultHandler(ReceiptReadFault fault) : DelegatingHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (fault.Enabled && request.RequestUri!.AbsolutePath.Contains("/publish-receipts/", StringComparison.Ordinal))
+                throw new HttpRequestException("Temporary receipt endpoint failure.");
+            return base.SendAsync(request, cancellationToken);
+        }
     }
 
     [Rc4Fact]
@@ -226,7 +359,7 @@ public sealed partial class BrokerIntegrationTests
     }
 
     private static ServiceProvider BuildApplication(string transport, Uri address, Uri? control, AmqpFactory? factory,
-        string publisherKey, string workerKey, string scope = "demo")
+        string publisherKey, string workerKey, string scope = "demo", Action<IServiceCollection>? configure = null)
     {
         var configuration = new ConfigurationManager();
         configuration["Transport"] = transport;
@@ -243,6 +376,7 @@ public sealed partial class BrokerIntegrationTests
             .AddConsumer<TestJob, TestHandler>(DeliveryTarget.Queue("jobs"), options => options.CredentialName = "worker")
             .AddConsumer<TestJob, TestHandler>(DeliveryTarget.Subscription("events", "audit"),
                 options => options.CredentialName = "worker");
+        configure?.Invoke(services);
         return services.BuildServiceProvider();
     }
 

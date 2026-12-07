@@ -5,6 +5,7 @@ pub(super) mod tests;
 
 pub(crate) const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_HEADER_BYTES: usize = 8 * 1024;
+pub(crate) const DEDUPLICATION_PROPERTY: &str = "spool-deduplication-key";
 pub(crate) const BLOCKED_HEADER_NAMES: &[&str] = &[
     "authorization",
     "cookie",
@@ -188,6 +189,16 @@ pub(crate) struct MessageHeaders {
 }
 
 impl MessageHeaders {
+    pub(crate) fn try_from_publish_entries(
+        entries: Vec<(String, String)>,
+    ) -> Result<Self, MessageError> {
+        let headers = Self::try_from_entries(entries)?;
+        if headers.values.contains_key(DEDUPLICATION_PROPERTY) {
+            return Err(MessageError::InvalidHeaderName);
+        }
+        Ok(headers)
+    }
+
     pub(crate) fn try_from_entries(entries: Vec<(String, String)>) -> Result<Self, MessageError> {
         if entries.iter().len() > 32 {
             return Err(MessageError::TooManyHeaders);

@@ -52,21 +52,7 @@ internal sealed class AmqpConnection
 
     internal async Task<Connection> ConnectAsync(IHandler? observer, CancellationToken token)
     {
-        string credential;
-        try
-        {
-            credential = await _credentials.GetTokenAsync(token).AsTask().WaitAsync(token).ConfigureAwait(false);
-        }
-        catch (Exception) when (!token.IsCancellationRequested)
-        {
-            throw new AmqpTransferException("AMQP credential acquisition failed.", SpoolFailureOutcome.NotSubmitted);
-        }
-
-        if (credential is not { Length: >= 1 and <= 16 * 1024 }
-            || !credential.All(c => c is >= '!' and <= '~' && c != ','))
-            throw new AmqpTransferException("The AMQP credential provider returned an invalid token.",
-                SpoolFailureOutcome.NotSubmitted);
-
+        var credential = await BearerCredentials.ReadAsync(_credentials, token).ConfigureAwait(false);
         var address = new Address(_address.IdnHost, _address.Port < 0 ? 5671 : _address.Port,
             "spool", credential, "/", "amqps");
         return await _factory.CreateAsync(address, token, observer).ConfigureAwait(false);

@@ -81,6 +81,16 @@ internal sealed class SpoolClient : ISpoolClient
             SpoolHttpTransport.StandardBudget,
             (status, body) => Expect.Json<AmqpCapabilitiesDto>(status, HttpStatusCode.OK, body), cancellationToken);
 
+    internal async Task<Guid> GetAmqpInstanceAsync(CancellationToken cancellationToken)
+    {
+        var capability = await GetAmqpCapabilitiesAsync(cancellationToken).ConfigureAwait(false);
+        if (capability.Version != 1 || capability.Namespace != Namespace
+            || !Guid.TryParseExact(capability.Instance, "D", out var instance) || instance == Guid.Empty)
+            throw new SpoolProtocolException("The control endpoint does not support AMQP publish receipt recovery.",
+                SpoolFailureOutcome.ReadFailed);
+        return instance;
+    }
+
     internal Task<PublishReceipt> ReadAmqpReceiptAsync(Guid id, CancellationToken cancellationToken) =>
         _transport.ExecuteAsync(HttpMethod.Get, $"{_scope}/publish-receipts/{id:D}", null, BrokerOperation.Read,
             SpoolHttpTransport.StandardBudget, (status, body) =>

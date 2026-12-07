@@ -61,15 +61,47 @@ public sealed class AmqpPublishRetryTests
     [Fact]
     public async Task Accepted_publish_never_replays_when_the_receipt_read_fails()
     {
-        int sends = 0;
-        await using var publisher = Adapter((_, _, _) =>
+        var sendIds = new List<Guid>();
+        var receipt = new PublishReceipt(PublishOutcome.Created, "1", DateTimeOffset.UtcNow, 2);
+        var originalInstance = Guid.NewGuid();
+        var currentInstance = Guid.NewGuid();
+        await using var publisher = Adapter((_, id, _) =>
         {
-            sends++;
+            sendIds.Add(id);
+            return Task.FromResult(originalInstance);
+        }, (instance, id, _) =>
+        {
+            Assert.Equal(Assert.Single(sendIds), id);
+            return instance == currentInstance ? Task.FromResult(receipt)
+                : throw new SpoolTransportException(timedOut: true, SpoolFailureOutcome.ReadFailed);
+        }, () => currentInstance);
+        var error = await Assert.ThrowsAsync<SpoolPublishReceiptUnavailableException>(() =>
+            publisher.PublishAsync(Publication(), default));
+        Assert.Equal(SpoolFailureOutcome.Accepted, error.Outcome);
+        Assert.Equal(Assert.Single(sendIds), error.ReceiptId);
+        Assert.Equal(receipt, await publisher.RecoverReceiptAsync(error.ReceiptId, default));
+        Assert.Single(sendIds);
+    }
+
+    [Fact]
+    public async Task Cancellation_after_acceptance_preserves_the_receipt_id()
+    {
+        using var cancel = new CancellationTokenSource();
+        Guid acceptedReceipt = Guid.Empty;
+        await using var publisher = Adapter((_, id, _) =>
+        {
+            acceptedReceipt = id;
             return Task.FromResult(Guid.NewGuid());
-        }, (_, _, _) => throw new SpoolTransportException(timedOut: true, SpoolFailureOutcome.ReadFailed));
-        await Assert.ThrowsAsync<SpoolPublishReceiptUnavailableException>(() =>
-            publisher.PublishAsync(Publication("retry-key"), default));
-        Assert.Equal(1, sends);
+        }, (_, _, token) =>
+        {
+            cancel.Cancel();
+            return Task.FromCanceled<PublishReceipt>(token);
+        });
+        var error = await Assert.ThrowsAsync<SpoolOperationCanceledException>(() =>
+            publisher.PublishAsync(Publication(), cancel.Token));
+        Assert.Equal(SpoolFailureOutcome.Accepted, error.Outcome);
+        Assert.NotEqual(Guid.Empty, acceptedReceipt);
+        Assert.Equal(acceptedReceipt, error.ReceiptId);
     }
 
     [Theory]
@@ -88,10 +120,11 @@ public sealed class AmqpPublishRetryTests
         var error = await Assert.ThrowsAsync<SpoolOperationCanceledException>(() =>
             publisher.PublishAsync(Publication("retry-key"), cancel.Token));
         Assert.Equal(outcome, error.Outcome);
+        Assert.Null(error.ReceiptId);
         Assert.Equal(1, sends);
     }
 
     private static AmqpPublisher Adapter(Func<PublishMessage, Guid, CancellationToken, Task<Guid>> send,
-        Func<Guid, Guid, CancellationToken, Task<PublishReceipt>> read) =>
-        new(send, read, () => ValueTask.CompletedTask, TimeProvider.System, NullLogger.Instance);
+        Func<Guid, Guid, CancellationToken, Task<PublishReceipt>> read, Func<Guid>? currentInstance = null) =>
+        new(send, read, _ => Task.FromResult(currentInstance?.Invoke() ?? throw new InvalidOperationException()), () => ValueTask.CompletedTask, TimeProvider.System, NullLogger.Instance);
 }

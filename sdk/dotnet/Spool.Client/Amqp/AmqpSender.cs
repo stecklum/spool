@@ -189,14 +189,13 @@ internal sealed class AmqpSender : IAsyncDisposable
         foreach (var header in input.Headers)
         {
             if (header is null || string.IsNullOrEmpty(header.Name) || header.Value is null
-                || header.Name.Equals("spool-deduplication-key", StringComparison.OrdinalIgnoreCase)
                 || properties.Map.ContainsKey(header.Name))
-                throw new ArgumentException("Invalid, duplicate or reserved AMQP header.", nameof(input));
+                throw new ArgumentException("Invalid or duplicate AMQP header.", nameof(input));
             properties[header.Name] = header.Value;
         }
 
         if (input.DeduplicationKey is not null)
-            properties["spool-deduplication-key"] = input.DeduplicationKey;
+            properties[MessagePublisher.DeduplicationProperty] = input.DeduplicationKey;
 
         Header? headerSection = null;
         if (input.TimeToLive is { } ttl)
