@@ -109,7 +109,7 @@ impl TryFrom<PublishRequest> for NewMessage {
             .content_type
             .parse()
             .map_err(|_| ApiError::InvalidRequest)?;
-        let headers = MessageHeaders::try_from_entries(request.headers)?;
+        let headers = MessageHeaders::try_from_publish_entries(request.headers)?;
         let metadata =
             MessageMetadata::try_new(headers, request.correlation_id, request.deduplication_key)?;
         let mut message =

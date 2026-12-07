@@ -6,7 +6,6 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Amqp;
 using Amqp.Framing;
-using Spool.Client.Amqp;
 using static Spool.Client.Tests.TestSupport;
 using HttpDeliveryTarget = Spool.Client.DeliveryTarget;
 
@@ -20,80 +19,13 @@ public sealed partial class BrokerIntegrationTests
     [Trait("Category", "Integration")]
     public async Task Amqp_and_http_share_authorization_messages_and_lease_settlements()
     {
-        using var scratch = new TempDirectory();
-        using var rsa = RSA.Create(2048);
-        var certificateRequest = new CertificateRequest("CN=spool-test", rsa, HashAlgorithmName.SHA256,
-            RSASignaturePadding.Pkcs1);
-        var names = new SubjectAlternativeNameBuilder();
-        names.AddIpAddress(IPAddress.Loopback);
-        certificateRequest.CertificateExtensions.Add(names.Build());
-        using var certificate = certificateRequest.CreateSelfSigned(
-            DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
-        string certPath = Path.Combine(scratch.Path, "tls.crt");
-        string keyPath = Path.Combine(scratch.Path, "tls.key");
-        string configPath = Path.Combine(scratch.Path, "access.toml");
-        string socket = Path.Combine(scratch.Path, "control.sock");
-        int port = GetLoopbackPort();
-        await File.WriteAllTextAsync(certPath, certificate.ExportCertificatePem());
-        await File.WriteAllTextAsync(keyPath, rsa.ExportPkcs8PrivateKeyPem());
-        string uid = (await RunCommandAsync("/usr/bin/id", "-u")).Trim();
-        await File.WriteAllTextAsync(configPath, $"""
-            version = 1
-
-            [data.api_keys]
-            enabled = true
-            max_ttl = "1h"
-
-            [control]
-            socket = "{socket}"
-            allowed_uids = [{uid}]
-
-            [amqp]
-            bind_addr = "127.0.0.1:{port}"
-            tls_cert_file = "{certPath}"
-            tls_key_file = "{keyPath}"
-            """);
-        await using var broker = await BrokerProcess.StartAsync(scratch.Path, access: configPath);
-        var executable = Environment.GetEnvironmentVariable("SPOOL_AMQP_INTEGRATION_BINARY")!;
-        string control = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(executable))!, "spoolctl");
-        Task<string> Ctl(params string[] args) => RunCommandAsync(control, ["--socket", socket, ..args]);
-        await Ctl("namespace", "create", "demo");
-        await Ctl("queue", "create", "--namespace", "demo", "jobs");
-        await Ctl("queue", "create", "--namespace", "demo", "private");
-        await Ctl("queue", "create", "--namespace", "demo", "sdk-amqp");
-        await Ctl("topic", "create", "--namespace", "demo", "events");
-        await Ctl("subscription", "create", "--namespace", "demo", "--topic", "events", "audit", "--filter", "job.*");
-        await Ctl("subscription", "create", "--namespace", "demo", "--topic", "events", "report", "--filter", "job.*");
-        string policy = Path.Combine(scratch.Path, "policy.toml");
-        await File.WriteAllTextAsync(policy, """
-            version = 1
-
-            [[applications]]
-            namespace = "demo"
-            application = "publisher"
-            publish = ["queue:jobs", "queue:sdk-amqp", "topic:events"]
-
-            [[applications]]
-            namespace = "demo"
-            application = "worker"
-            consume = ["queue:jobs", "queue:sdk-amqp", "subscription:events/audit", "subscription:events/report"]
-            """);
-        await Ctl("policy", "apply", "--file", policy);
-        async Task<(string Id, string Secret)> Issue(string application)
-        {
-            string path = Path.Combine(scratch.Path, application + ".key");
-            string id = await Ctl("api-key", "issue", "--namespace", "demo", "--application", application,
-                "--ttl", "30m", "--secret-out", path);
-            return (id.Trim(), (await File.ReadAllTextAsync(path)).Trim());
-        }
-        var publisherKey = await Issue("publisher");
-        var workerKey = await Issue("worker");
+        await using var environment = await StartAmqpBrokerAsync();
+        var (broker, scratch, certificate, port, _, _) = environment;
+        Task<string> Ctl(params string[] args) => environment.Control(args);
+        var (publisherKey, workerKey, _, factory) = await ConfigureAmqpBrokerAsync(
+            scratch, Ctl, certificate);
         var producer = new SpoolClient(broker.Address, "demo", new ApiKeyCredentialProvider(publisherKey.Secret));
         var worker = new SpoolClient(broker.Address, "demo", new ApiKeyCredentialProvider(workerKey.Secret));
-        var factory = new ConnectionFactory();
-        factory.SSL.RemoteCertificateValidationCallback = (_, peer, _, errors) =>
-            peer is not null && peer.GetCertHashString() == certificate.GetCertHashString()
-            && (errors & SslPolicyErrors.RemoteCertificateNameMismatch) == 0;
         Address Address(string? password) => new("127.0.0.1", port, password is null ? null : "spool", password,
             "/", "amqps");
         async Task<Connection> Connect(string? password)
@@ -105,7 +37,6 @@ public sealed partial class BrokerIntegrationTests
         await Assert.ThrowsAnyAsync<Exception>(() => Connect(null));
 
         string database = Path.Combine(scratch.Path, "broker.db");
-        await VerifyAmqpSdkAsync(port, factory, publisherKey.Secret, workerKey.Secret, database);
         var publication = await Connect(publisherKey.Secret);
         var consumption = await Connect(workerKey.Secret);
         try
@@ -243,62 +174,113 @@ public sealed partial class BrokerIntegrationTests
             "PRAGMA query_only = ON; SELECT lease_owner_application, attempt_count FROM deliveries WHERE state = 'leased'")).Trim());
     }
 
-    private static async Task VerifyAmqpSdkAsync(int port, ConnectionFactory factory,
-        string publisherKey, string workerKey, string database)
+    private static async Task<AmqpEnvironment> StartAmqpBrokerAsync(string? binary = null)
     {
-        var address = new Uri($"amqps://127.0.0.1:{port}");
-        await using var publisher = new SpoolAmqpPublisher(address, new ApiKeyCredentialProvider(publisherKey), factory);
-        var target = PublishTarget.Queue("sdk-amqp");
-        PublishMessage PublicationWith(byte[] bytes) => new()
-        {
-            Target = target,
-            Subject = "job.sdk",
-            ContentType = "application/octet-stream",
-            Payload = bytes,
-            DeduplicationKey = "sdk-amqp-publish",
-            CorrelationId = "sdk-correlation",
-            Headers = [new MessageHeader("x-origin", "sdk")],
-            TimeToLive = TimeSpan.FromMinutes(1)
-        };
-
-        await using var defaultTrust = new SpoolAmqpPublisher(address, new ApiKeyCredentialProvider(publisherKey));
-        var untrusted = await Assert.ThrowsAsync<SpoolAmqpException>(() => defaultTrust.PublishAsync(PublicationWith(Payload)));
-        Assert.Equal(SpoolFailureOutcome.NotSubmitted, untrusted.Outcome);
-
-        await publisher.PublishAsync(PublicationWith(Payload));
-        await publisher.PublishAsync(PublicationWith(Payload));
-        var rejected = await Assert.ThrowsAsync<SpoolAmqpException>(() => publisher.PublishAsync(PublicationWith([0])));
-        Assert.Equal(SpoolFailureOutcome.Rejected, rejected.Outcome);
-        Assert.Equal("amqp:precondition-failed", rejected.Condition);
-
-        using var stop = new CancellationTokenSource(AmqpTimeout);
-        var received = new TaskCompletionSource<SpoolAmqpDelivery>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var consumer = new SpoolAmqpConsumer(address, new ApiKeyCredentialProvider(workerKey),
-            HttpDeliveryTarget.Queue("sdk-amqp"), factory);
-        var run = consumer.RunAsync((delivery, _) =>
-        {
-            received.TrySetResult(delivery);
-            return ValueTask.FromResult(SpoolAmqpDisposition.Accept);
-        }, stop.Token);
+        var scratch = new TempDirectory();
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest("CN=spool-test", rsa, HashAlgorithmName.SHA256,
+            RSASignaturePadding.Pkcs1);
+        var names = new SubjectAlternativeNameBuilder();
+        names.AddIpAddress(IPAddress.Loopback);
+        request.CertificateExtensions.Add(names.Build());
+        var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
         try
         {
-            var delivery = await received.Task.WaitAsync(stop.Token);
-            Assert.Equal(Payload, delivery.Payload.ToArray());
-            Assert.Equal("job.sdk", delivery.Subject);
-            Assert.Equal("sdk-correlation", delivery.CorrelationId);
-            Assert.Equal(new MessageHeader("x-origin", "sdk"), Assert.Single(delivery.Headers));
-            Assert.Equal(1ul, delivery.AttemptCount);
+            string certPath = Path.Combine(scratch.Path, "tls.crt");
+            string keyPath = Path.Combine(scratch.Path, "tls.key");
+            string configPath = Path.Combine(scratch.Path, "access.toml");
+            string socket = Path.Combine(scratch.Path, "control.sock");
+            int port = GetLoopbackPort();
+            await File.WriteAllTextAsync(certPath, certificate.ExportCertificatePem());
+            await File.WriteAllTextAsync(keyPath, rsa.ExportPkcs8PrivateKeyPem());
+            string uid = (await RunCommandAsync("/usr/bin/id", "-u")).Trim();
+            await File.WriteAllTextAsync(configPath, $"""
+                version = 1
 
-            using var timeout = new CancellationTokenSource(AmqpTimeout);
-            while ((await RunCommandAsync("sqlite3", "-readonly", database,
-                "SELECT state FROM deliveries WHERE target_name = 'sdk-amqp'")).Trim() != "completed")
-                await Task.Delay(TimeSpan.FromMilliseconds(50), timeout.Token);
+                [data.api_keys]
+                enabled = true
+                max_ttl = "1h"
+
+                [control]
+                socket = "{socket}"
+                allowed_uids = [{uid}]
+
+                [amqp]
+                bind_addr = "127.0.0.1:{port}"
+                tls_cert_file = "{certPath}"
+                tls_key_file = "{keyPath}"
+                """);
+            binary ??= Environment.GetEnvironmentVariable("SPOOL_AMQP_INTEGRATION_BINARY")!;
+            string control = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(binary))!, "spoolctl");
+            var broker = await BrokerProcess.StartAsync(scratch.Path, access: configPath, binary: binary);
+            return new AmqpEnvironment(broker, scratch, certificate, port, control, socket);
         }
-        finally
+        catch
         {
-            await stop.CancelAsync();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+            certificate.Dispose();
+            scratch.Dispose();
+            throw;
         }
+    }
+
+    private sealed record AmqpEnvironment(BrokerProcess Broker, TempDirectory Directory, X509Certificate2 Certificate,
+        int Port, string ControlBinary, string Socket) : IAsyncDisposable
+    {
+        internal Task<string> Control(params string[] args) => RunCommandAsync(ControlBinary, ["--socket", Socket, ..args]);
+
+        public async ValueTask DisposeAsync()
+        {
+            try { await Broker.DisposeAsync(); }
+            finally
+            {
+                Certificate.Dispose();
+                Directory.Dispose();
+            }
+        }
+    }
+
+    private static async Task<((string Id, string Secret) Publisher, (string Id, string Secret) Worker,
+        string Policy, ConnectionFactory Factory)> ConfigureAmqpBrokerAsync(TempDirectory scratch,
+        Func<string[], Task<string>> ctl, X509Certificate2 certificate)
+    {
+        Task<string> Ctl(params string[] args) => ctl(args);
+
+        await Ctl("namespace", "create", "demo");
+        await Ctl("queue", "create", "--namespace", "demo", "jobs");
+        await Ctl("queue", "create", "--namespace", "demo", "private");
+        await Ctl("queue", "create", "--namespace", "demo", "sdk-amqp");
+        await Ctl("topic", "create", "--namespace", "demo", "events");
+        await Ctl("topic", "create", "--namespace", "demo", "metrics");
+        await Ctl("subscription", "create", "--namespace", "demo", "--topic", "events", "audit", "--filter", "job.*");
+        await Ctl("subscription", "create", "--namespace", "demo", "--topic", "events", "report", "--filter", "job.*");
+        await Ctl("subscription", "create", "--namespace", "demo", "--topic", "metrics", "audit", "--filter", "job.*");
+        string policy = Path.Combine(scratch.Path, "policy.toml");
+        await File.WriteAllTextAsync(policy, """
+            version = 1
+
+            [[applications]]
+            namespace = "demo"
+            application = "publisher"
+            publish = ["queue:jobs", "queue:sdk-amqp", "topic:events", "topic:metrics"]
+
+            [[applications]]
+            namespace = "demo"
+            application = "worker"
+            consume = ["queue:jobs", "queue:sdk-amqp", "subscription:events/audit", "subscription:events/report", "subscription:metrics/audit"]
+            """);
+        await Ctl("policy", "apply", "--file", policy);
+        async Task<(string Id, string Secret)> Issue(string application)
+        {
+            string path = Path.Combine(scratch.Path, application + ".key");
+            string id = await Ctl("api-key", "issue", "--namespace", "demo", "--application", application,
+                "--ttl", "30m", "--secret-out", path);
+            return (id.Trim(), (await File.ReadAllTextAsync(path)).Trim());
+        }
+        var factory = new ConnectionFactory();
+        factory.SSL.RemoteCertificateValidationCallback = (_, peer, _, errors) =>
+            peer is not null && peer.GetCertHashString() == certificate.GetCertHashString()
+            && (errors & SslPolicyErrors.RemoteCertificateNameMismatch) == 0;
+        return (await Issue("publisher"), await Issue("worker"), policy, factory);
     }
 
     private static async Task WaitForAuditCompletionAsync(string database)

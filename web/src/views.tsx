@@ -1,6 +1,7 @@
 import { lazy, Suspense, useMemo, useState, type FormEvent } from 'react'
 import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Box, ChevronRight, Clock3, Copy, Gauge, GitBranch, Layers3, ListTodo, Plus, Radio, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Trash2, TriangleAlert } from 'lucide-react'
-import { activity, backlog, httpTraffic, latency, settlements, throughput, waitLatency } from './series'
+import { activity, backlog, deliveryProblems, httpTraffic, latency, messageActivity, pollingTraffic, settlements, throughput, waitLatency } from './series'
+import { overviewSeries, type OverviewHistory } from './overview-series'
 import { Button, Empty, Field, LiveStatus, Metric, Modal, Notice, Pager, Refresh, Status } from './components'
 import {
   type History, type Item, type Kind, type Message,
@@ -11,10 +12,11 @@ import {
 const Chart = lazy(() => import('./charts'))
 type Live = ReturnType<typeof useLive>
 const rangeChoices = [[15, '15 minutes'], [60, '1 hour'], [360, '6 hours'], [1440, '24 hours']] as const
-const chartGroups = {
+const diagnosticGroups = {
   Traffic: [
-    { title: 'Message throughput', description: 'Published, received and completed per second', series: throughput },
-    { title: 'HTTP & webhook traffic', description: 'Requests and delivery attempts per second. API excludes Receive and health probes.', series: httpTraffic },
+    { title: 'HTTP & webhook traffic', description: 'API requests, other HTTP requests and webhook attempts per second', series: httpTraffic },
+    { title: 'Polling & health checks', description: 'Receive requests and health probes per second', series: pollingTraffic },
+    { title: 'Message rates', description: 'Published messages, received deliveries and completed deliveries per second', series: throughput },
   ],
   Storage: [
     { title: 'API & storage latency', description: 'Estimated p95 in milliseconds, excluding Receive and health probes', series: latency },
@@ -51,8 +53,15 @@ function Range({ minutes, change }: { minutes: number; change: (minutes: number)
 }
 export function Dashboard({ live }: { live: Live }) {
   const [minutes, setMinutes] = useState(15)
-  const [group, setGroup] = useState<keyof typeof chartGroups>('Traffic')
-  const series = useSeries({}, live, minutes)
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
+  const [group, setGroup] = useState<keyof typeof diagnosticGroups>('Traffic')
+  const history = useLoad<OverviewHistory>(path('/telemetry/history', { minutes, aggregation: 'overview' }))
+  useRefreshInterval(history.refresh, history.error ? 15_000 : 300_000)
+  const end = live.sample?.timeMs
+  const series = useMemo(() => overviewSeries(minutes, end, history.data, live.points), [minutes, end, history.data, live.points])
+  const showProblems = deliveryProblems.some(({ key }) => (series.totals[key] ?? 0) > 0)
+  const hasCounts = Object.keys(series.totals).length > 0
+  const interval = series.bucketMs < 60_000 ? '30-second' : `${series.bucketMs / 60_000}-minute`
   const metric = live.status === 'live' ? live.sample?.global?.values : undefined
   const ready = live.status === 'live' ? live.sample?.ready : undefined
   const HealthIcon = ready === false ? TriangleAlert : Activity
@@ -66,30 +75,62 @@ export function Dashboard({ live }: { live: Live }) {
         <p>{live.sample ? `Last signal ${timestamp(live.sample.timeMs)}` : 'Waiting for the first telemetry sample.'}</p></div>
       <LiveStatus status={live.status} />
     </div>
-    <div className="metrics-grid metric-band" aria-label="Broker metrics">
-      <Metric label="Published" value={metric?.['messages.created/s']} unit="/s" icon={<ArrowUpRight size={17} />} />
-      <Metric label="Completed" value={metric?.['deliveries.completed/s']} unit="/s" icon={<ShieldCheck size={17} />} />
-      <Metric label="API p95" value={metric?.['http.operation.duration.p95Ms']} unit="ms" icon={<Clock3 size={17} />} />
-      <Metric label="Storage channel" value={metric?.['storage.channel.used']} unit="/ 32" icon={<Layers3 size={17} />} />
-    </div>
-    <p className="sample-time">{live.sample?.global ? `Metrics sampled ${timestamp(live.sample.global.timeMs)}`
-      : live.points.length ? `Metrics unavailable. Last sample ${timestamp(live.points.at(-1)?.timeMs)}.`
-        : 'Waiting for a broker metrics sample.'}{live.status === 'stale' && ' · Stream interrupted'}</p>
-    <section className="telemetry-area" aria-label="Broker telemetry">
-      <div className="section-toolbar">
-        <div className="segmented" role="group" aria-label="Telemetry category">
-          {(Object.keys(chartGroups) as (keyof typeof chartGroups)[]).map(label =>
-            <button type="button" className={group === label ? 'selected' : ''} aria-pressed={group === label}
-              key={label} onClick={() => setGroup(label)}>{label}</button>)}
-        </div>
+    <section className="telemetry-area overview-telemetry" aria-label="Broker telemetry">
+      <div className="section-toolbar overview-toolbar">
+        <p className="sample-time">{live.sample?.global ? `Metrics sampled ${timestamp(live.sample.global.timeMs)}`
+          : live.points.length ? `Metrics unavailable. Last sample ${timestamp(live.points.at(-1)?.timeMs)}.`
+            : 'Waiting for a broker metrics sample.'}{live.status === 'stale' && ' · Stream interrupted'}</p>
         <Range minutes={minutes} change={setMinutes} />
       </div>
-      {series.error && <Notice message="Historical samples are temporarily unavailable. Live samples may still be available." />}
-      <Suspense fallback={<Empty text="Loading diagrams…" />}><div className="chart-grid dashboard-charts">
-        {chartGroups[group].map(chart => <Chart key={chart.title} {...chart} {...series} />)}
-      </div></Suspense>
+      <div className="metrics-grid metric-band" aria-label="Broker metrics">
+        <Metric label="Messages published" value={series.totals['messages.created/count']} icon={<ArrowUpRight size={17} />} />
+        <Metric label="Deliveries completed" value={series.totals['deliveries.completed/count']} icon={<ShieldCheck size={17} />} />
+        <Metric label="New dead letters" value={series.totals['deliveries.dead_lettered/count']} icon={<TriangleAlert size={17} />} />
+        <Metric label="Storage channel now" value={metric?.['storage.channel.used']} unit="/ 32" icon={<Layers3 size={17} />} />
+      </div>
+      {history.error && <Notice message="Historical totals are unavailable. Live samples can still appear." />}
+      {!history.loading && !series.complete && <p className="coverage-note">
+        {hasCounts ? 'Totals cover the samples received. Parts of this time range are missing.'
+          : 'No event counts are available for this time range.'}
+      </p>}
+      <Suspense fallback={<Empty text="Loading charts…" />}>
+        <Chart title="Message activity" description={`Messages and deliveries counted in ${interval} intervals`}
+          series={messageActivity} points={series.points} bucketMs={series.bucketMs} loading={history.loading} />
+      </Suspense>
+      <section className="panel delivery-problems" aria-labelledby="delivery-problems-title">
+        <h2 id="delivery-problems-title">Delivery problems</h2>
+        <dl>{deliveryProblems.map(({ key, label }) => <div key={key}>
+          <dt>{label}</dt><dd>{series.totals[key] == null ? '—' : number.format(series.totals[key])}</dd>
+        </div>)}</dl>
+        {showProblems ? <Suspense fallback={<Empty text="Loading chart…" />}>
+          <Chart title="Delivery problems over time" description={`Events counted in ${interval} intervals`}
+            series={deliveryProblems} points={series.points} bucketMs={series.bucketMs} embedded />
+        </Suspense> : <p className="problem-status">{series.complete ? 'No delivery problems in this time range.'
+          : history.loading ? 'Loading delivery events…'
+            : hasCounts ? 'No delivery problems recorded in the available samples.' : 'Waiting for delivery metrics.'}</p>}
+      </section>
+      <details className="overview-diagnostics" onToggle={event => setDiagnosticsOpen(event.currentTarget.open)}>
+        <summary>Traffic and storage diagnostics</summary>
+        {diagnosticsOpen && <DashboardDiagnostics live={live} minutes={minutes} group={group} setGroup={setGroup} />}
+      </details>
     </section>
   </>
+}
+
+function DashboardDiagnostics({ live, minutes, group, setGroup }: { live: Live; minutes: number;
+  group: keyof typeof diagnosticGroups; setGroup: (group: keyof typeof diagnosticGroups) => void }) {
+  const series = useSeries({}, live, minutes)
+  return <div className="diagnostic-content">
+    <div className="segmented" role="group" aria-label="Telemetry category">
+      {(Object.keys(diagnosticGroups) as (keyof typeof diagnosticGroups)[]).map(label =>
+        <button type="button" className={group === label ? 'selected' : ''} aria-pressed={group === label}
+          key={label} onClick={() => setGroup(label)}>{label}</button>)}
+    </div>
+    {series.error && <Notice message="Historical samples are temporarily unavailable. Live samples may still be available." />}
+    <Suspense fallback={<Empty text="Loading charts…" />}><div className="chart-grid">
+      {diagnosticGroups[group].map(chart => <Chart key={chart.title} {...chart} {...series} />)}
+    </div></Suspense>
+  </div>
 }
 
 const groups: Record<Kind, [string,string]> = {

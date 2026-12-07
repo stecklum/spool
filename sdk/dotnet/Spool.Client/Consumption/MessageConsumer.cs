@@ -1,11 +1,10 @@
-using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Spool.Client.Protocol;
 
 namespace Spool.Client;
 
-public sealed class MessageConsumer
+internal sealed class MessageConsumer
 {
     private readonly ISpoolClient _client;
     private readonly DeliveryTarget _target;
@@ -25,17 +24,8 @@ public sealed class MessageConsumer
         _logger = logger ?? NullLogger<MessageConsumer>.Instance;
     }
 
-    public Task RunAsync<T>(Func<MessageContext<T>, CancellationToken, Task> handler,
-        CancellationToken stopAccepting = default, CancellationToken abort = default) =>
-        RunAsync(handler, delivery => JsonSerializer.Deserialize<T>(delivery.Message.Payload.Span, MessageJson.Options)
-            ?? throw new JsonException(), stopAccepting, abort);
-
-    public Task RunRawAsync(Func<MessageContext<ReadOnlyMemory<byte>>, CancellationToken, Task> handler,
-        CancellationToken stopAccepting = default, CancellationToken abort = default) =>
-        RunAsync(handler, delivery => delivery.Message.Payload, stopAccepting, abort);
-
-    private async Task RunAsync<T>(Func<MessageContext<T>, CancellationToken, Task> handler, Func<LeasedMessage, T> decode,
-        CancellationToken stopAccepting, CancellationToken abort)
+    internal async Task RunAsync<T>(Func<MessageContext<T>, CancellationToken, Task> handler,
+        CancellationToken stopAccepting = default, CancellationToken abort = default)
     {
         ArgumentNullException.ThrowIfNull(handler);
         using var processing = CancellationTokenSource.CreateLinkedTokenSource(abort);
@@ -84,7 +74,7 @@ public sealed class MessageConsumer
                 }
 
                 await Task.WhenAll(batch.Select(delivery => coordinator.ProcessAsync(delivery,
-                    ct => handler(new MessageContext<T>(delivery.Lease.Namespace, delivery, decode(delivery)), ct), token)))
+                    ct => handler(MessageContext<T>.Decode(delivery), ct), token)))
                     .ConfigureAwait(false);
             }
         }

@@ -3,36 +3,39 @@ using System.Security.Authentication;
 using global::Amqp;
 using global::Amqp.Framing;
 using global::Amqp.Handler;
+using global::Amqp.Types;
 
 namespace Spool.Client.Amqp;
 
-public interface ISpoolAmqpPublisher : IAsyncDisposable
-{
-    Task PublishAsync(PublishMessage message, CancellationToken cancellationToken = default);
-}
-
-public sealed class SpoolAmqpPublisher : ISpoolAmqpPublisher
+internal sealed class AmqpSender : IAsyncDisposable
 {
     private readonly AmqpConnection _connection;
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private AmqpLink<SenderLink>? _sender;
-    private PublishTarget? _target;
+    private const int LinkLimit = 4;
+    private readonly Dictionary<PublishTarget, (AmqpLink<SenderLink> Sender, long LastUsed)> _senders = [];
+    private readonly string _namespace;
+    private readonly Func<Attach, CancellationToken, Task> _verify;
+    private Connection? _active;
+    private Session? _session;
+    private long _sequence;
     private bool _disposed;
 
-    public SpoolAmqpPublisher(Uri address, ICredentialProvider credentials)
-        : this(address, credentials, new ConnectionFactory()) { }
+    internal AmqpSender(Uri address, ICredentialProvider credentials, ConnectionFactory factory,
+        string @namespace, Func<Attach, CancellationToken, Task> verify)
+    {
+        _connection = new AmqpConnection(address, credentials, factory);
+        _namespace = @namespace;
+        _verify = verify;
+    }
 
-    internal SpoolAmqpPublisher(Uri address, ICredentialProvider credentials, ConnectionFactory factory)
-        => _connection = new AmqpConnection(address, credentials, factory);
-
-    public async Task PublishAsync(PublishMessage message, CancellationToken cancellationToken = default)
+    internal async Task<Attach> PublishAsync(PublishMessage message, Guid receiptId, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(message);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            using var packet = Encode(message);
+            using var packet = Encode(message, receiptId);
             var sender = await GetSenderAsync(message.Target, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -48,7 +51,7 @@ public sealed class SpoolAmqpPublisher : ISpoolAmqpPublisher
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 await ResetAsync().ConfigureAwait(false);
-                throw new SpoolAmqpPublishCanceledException(cancellationToken);
+                throw new AmqpTransferCanceledException(cancellationToken);
             }
             catch (Exception error) when (error is AmqpException or IOException or SocketException
                 or TimeoutException or ObjectDisposedException)
@@ -60,10 +63,10 @@ public sealed class SpoolAmqpPublisher : ISpoolAmqpPublisher
             if (disposition.Task.IsCompletedSuccessfully)
             {
                 if (disposition.Task.Result is Accepted)
-                    return;
+                    return sender.Response;
                 if (disposition.Task.Result is Rejected rejected)
-                    throw new SpoolAmqpException("The broker rejected the AMQP publish.",
-                        SpoolFailureOutcome.Rejected, rejected.Error?.Condition?.ToString());
+                    throw new AmqpTransferException("The broker rejected the AMQP publish.",
+                        SpoolFailureOutcome.Rejected, rejected.Error?.Condition?.ToString(), rejected.Error?.Description);
             }
 
             await ResetAsync().ConfigureAwait(false);
@@ -91,44 +94,87 @@ public sealed class SpoolAmqpPublisher : ISpoolAmqpPublisher
 
     private async Task<AmqpLink<SenderLink>> GetSenderAsync(PublishTarget target, CancellationToken cancellationToken)
     {
-        if (_sender is { Link.IsClosed: false, Connection.IsClosed: false, Closed.IsCompleted: false } sender && _target == target)
-            return sender;
+        var use = ++_sequence;
+        if (_active is { IsClosed: false } && _session is { IsClosed: false })
+        {
+            if (_senders.TryGetValue(target, out var cached)
+                && cached.Sender is { Link.IsClosed: false, Closed.IsCompleted: false })
+            {
+                _senders[target] = (cached.Sender, use);
+                return cached.Sender;
+            }
+            _senders.Remove(target);
+        }
+        else
+        {
+            await ResetAsync().ConfigureAwait(false);
+        }
 
-        await ResetAsync().ConfigureAwait(false);
-        var address = (target.Kind == PublishTargetKind.Queue ? "queue:" : "topic:") + target.Name;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        budget.CancelAfter(AmqpConnection.OperationTimeout);
         try
         {
-            _sender = await _connection.OpenAsync((session, attached) => new SenderLink(session, "spool-publisher",
-                new Attach { Target = new Target { Address = address }, SndSettleMode = SenderSettleMode.Unsettled },
-                attached), WireDispositions.Instance, cancellationToken).ConfigureAwait(false);
-            _target = target;
-            return _sender;
+            if (_active is null)
+            {
+                _active = await _connection.ConnectAsync(WireDispositions.Instance, budget.Token).ConfigureAwait(false);
+                _session = new Session(_active);
+            }
+
+            if (_senders.Count == LinkLimit)
+            {
+                var oldest = _senders.MinBy(entry => entry.Value.LastUsed);
+                _senders.Remove(oldest.Key);
+                await oldest.Value.Sender.Link.CloseAsync(TimeSpan.FromSeconds(1)).WaitAsync(budget.Token)
+                    .ConfigureAwait(false);
+            }
+
+            var address = (target.Kind == PublishTargetKind.Queue ? "queue:" : "topic:") + target.Name;
+            var sender = await AmqpConnection.AttachAsync(_active, _session!,
+                (session, attached) => new SenderLink(session, $"spool-publisher-{use}", new Attach
+                {
+                    Target = new Target { Address = address },
+                    SndSettleMode = SenderSettleMode.Unsettled,
+                    Properties = AmqpCapability.Properties(_namespace)
+                }, attached), budget.Token).ConfigureAwait(false);
+            await _verify(sender.Response, budget.Token).ConfigureAwait(false);
+            _senders.Add(target, (sender, use));
+            return sender;
         }
         catch (AmqpException error)
         {
-            throw new SpoolAmqpException("The AMQP publisher could not attach.", SpoolFailureOutcome.NotSubmitted,
-                SpoolAmqpException.ErrorCondition(error));
+            await ResetAsync().ConfigureAwait(false);
+            throw new AmqpTransferException("The AMQP publisher could not attach.", SpoolFailureOutcome.NotSubmitted,
+                AmqpTransferException.ErrorCondition(error));
         }
-        catch (Exception error) when (error is IOException or TimeoutException or
-            SocketException or AuthenticationException)
+        catch (Exception error) when (error is IOException or TimeoutException or SocketException or AuthenticationException
+            || error is OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {
-            throw new SpoolAmqpException("The AMQP publisher could not connect.", SpoolFailureOutcome.NotSubmitted);
+            await ResetAsync().ConfigureAwait(false);
+            throw new AmqpTransferException(error is AuthenticationException
+                ? "The AMQP TLS handshake could not be authenticated."
+                : "The AMQP publisher could not connect or attach within its time budget.", SpoolFailureOutcome.NotSubmitted);
+        }
+        catch
+        {
+            await ResetAsync().ConfigureAwait(false);
+            throw;
         }
     }
 
     private async Task ResetAsync()
     {
-        var connection = _sender?.Connection;
-        _sender = null;
-        _target = null;
+        var connection = _active;
+        _active = null;
+        _session = null;
+        _senders.Clear();
         await AmqpConnection.CloseAsync(connection).ConfigureAwait(false);
     }
 
-    private static SpoolAmqpException UnknownPublish() =>
+    private static AmqpTransferException UnknownPublish() =>
         new("The connection ended or timed out before the broker confirmed the AMQP publish.",
             SpoolFailureOutcome.Unknown);
 
-    private static Message Encode(PublishMessage input)
+    private static Message Encode(PublishMessage input, Guid receiptId)
     {
         ArgumentNullException.ThrowIfNull(input.Target);
         if (input.Payload.Length > 256 * 1024)
@@ -143,14 +189,13 @@ public sealed class SpoolAmqpPublisher : ISpoolAmqpPublisher
         foreach (var header in input.Headers)
         {
             if (header is null || string.IsNullOrEmpty(header.Name) || header.Value is null
-                || header.Name.Equals("spool-deduplication-key", StringComparison.OrdinalIgnoreCase)
                 || properties.Map.ContainsKey(header.Name))
-                throw new ArgumentException("Invalid, duplicate or reserved AMQP header.", nameof(input));
+                throw new ArgumentException("Invalid or duplicate AMQP header.", nameof(input));
             properties[header.Name] = header.Value;
         }
 
         if (input.DeduplicationKey is not null)
-            properties["spool-deduplication-key"] = input.DeduplicationKey;
+            properties[MessagePublisher.DeduplicationProperty] = input.DeduplicationKey;
 
         Header? headerSection = null;
         if (input.TimeToLive is { } ttl)
@@ -171,6 +216,7 @@ public sealed class SpoolAmqpPublisher : ISpoolAmqpPublisher
                 CorrelationId = input.CorrelationId
             },
             ApplicationProperties = properties,
+            MessageAnnotations = new MessageAnnotations { [new Symbol("x-opt-spool-receipt-id")] = receiptId.ToString("D") },
             BodySection = new Data { Binary = input.Payload.ToArray() }
         };
     }

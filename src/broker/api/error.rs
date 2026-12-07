@@ -19,6 +19,7 @@ use crate::broker::{
 #[derive(Debug)]
 pub(in crate::broker) enum ApiError {
     AccessChanged,
+    AmqpInstanceMismatch,
     ApiKeyNotFound,
     AuthenticationCapacityExhausted,
     BrokerUnavailable,
@@ -56,6 +57,11 @@ struct ErrorResponse {
 impl ApiError {
     const fn definition(&self) -> (StatusCode, &'static str, &'static str) {
         match self {
+            Self::AmqpInstanceMismatch => (
+                StatusCode::CONFLICT,
+                "amqp_instance_mismatch",
+                "The HTTP request was routed to a different AMQP broker instance.",
+            ),
             Self::AccessChanged => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "access_changed",
