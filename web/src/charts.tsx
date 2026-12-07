@@ -1,24 +1,30 @@
 import { useEffect, useRef, useState } from 'react'
 import * as echarts from 'echarts/core'
-import { LineChart } from 'echarts/charts'
+import { BarChart, LineChart, type BarSeriesOption, type LineSeriesOption } from 'echarts/charts'
 import { AriaComponent, GridComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
+import type { TooltipComponentFormatterCallbackParams } from 'echarts'
 import type { Point } from './api'
-import { number } from './api'
+import { number, timestamp } from './api'
 import type { Series } from './series'
 
-echarts.use([LineChart, AriaComponent, GridComponent, TooltipComponent, CanvasRenderer])
+echarts.use([BarChart, LineChart, AriaComponent, GridComponent, TooltipComponent, CanvasRenderer])
 const colors = ['#007f70', '#4158bf', '#a76216', '#a83555', '#486474']
+const axisTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' })
+const intervalTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+const intervalLabel = (start: number, interval: number) => `${timestamp(start)} – ${intervalTime.format(start + interval)}`
 
-export default function Chart({ title, description, series, points, cadence = 5000, bounds, loading }: {
-  title: string; description: string; series: Series[]; points: Point[]; cadence?: number;
-  bounds?: readonly [number, number]; loading?: boolean;
+export default function Chart({ title, description, series, points, cadence = 5000, bounds, loading, bucketMs, embedded }: {
+  title: string; description: string; series: Series[]; points: (Point & { incomplete?: boolean })[]; cadence?: number;
+  bounds?: readonly [number, number]; loading?: boolean; bucketMs?: number; embedded?: boolean;
 }) {
   const element = useRef<HTMLDivElement>(null)
   const instance = useRef<echarts.EChartsType | null>(null)
   const [hidden, setHidden] = useState<string[]>([])
+  const [tableOpen, setTableOpen] = useState(false)
   const selectedCount = series.filter(item => !hidden.includes(item.key)).length
   const hasData = points.some(point => series.some(({ key }) => point.values[key] != null))
+  const showCoverage = hasData && bucketMs != null && points.some(point => point.incomplete)
   useEffect(() => {
     if (!hasData || !element.current) return
     const chart = echarts.init(element.current)
@@ -32,19 +38,37 @@ export default function Chart({ title, description, series, points, cadence = 50
     const first = points[0]?.timeMs
     const last = points.at(-1)?.timeMs
     const loneSample = first != null && first === last
+    const formatValue = (value: unknown) => typeof value === 'number' ? number.format(value) : 'No sample'
     instance.current.setOption({
       animation: false,
       aria: { enabled: true, label: { description: `${title}. ${description}` } },
       grid: { left: 48, top: 12, right: 20, bottom: 32, outerBoundsMode: 'same' },
-      tooltip: { trigger: 'axis', confine: true, valueFormatter: (value: unknown) =>
-        typeof value === 'number' ? number.format(value) : 'No sample' },
-      xAxis: { type: 'time', axisLabel: { color: '#627277', fontSize: 10 }, axisLine: { lineStyle: { color: '#d8e2df' } },
+      tooltip: bucketMs ? {
+        trigger: 'axis', confine: true, renderMode: 'richText', axisPointer: { type: 'shadow' },
+        formatter: (items: TooltipComponentFormatterCallbackParams) => {
+          const point = points[(Array.isArray(items) ? items[0] : items)?.dataIndex]
+          if (!point) return ''
+          const rows = series.filter(item => !hidden.includes(item.key))
+            .map(({ key, label }) => `${label}: ${formatValue(point.values[key])}`)
+          return [intervalLabel(point.timeMs, bucketMs), ...(point.incomplete ? ['Incomplete samples'] : []), ...rows].join('\n')
+        },
+      } : { trigger: 'axis', confine: true, valueFormatter: formatValue },
+      xAxis: bucketMs ? {
+        type: 'category', data: points.map(point => String(point.timeMs)),
+        axisLabel: { formatter: (value: string) => axisTime.format(Number(value)), hideOverlap: true, color: '#627277', fontSize: 10 },
+        axisTick: { alignWithLabel: true }, axisLine: { lineStyle: { color: '#d8e2df' } },
+      } : { type: 'time', axisLabel: { color: '#627277', fontSize: 10 }, axisLine: { lineStyle: { color: '#d8e2df' } },
         min: bounds?.[0] ?? (loneSample ? first - cadence : 'dataMin'),
         max: bounds?.[1] ?? (loneSample ? last + cadence : 'dataMax') },
-      yAxis: { type: 'value', min: 0, splitNumber: 4, axisLabel: { color: '#627277', fontSize: 10 },
+      yAxis: { type: 'value', min: 0, minInterval: bucketMs ? 1 : undefined, splitNumber: 4, axisLabel: { color: '#627277', fontSize: 10 },
         splitLine: { lineStyle: { color: '#e5ecea', type: 'dashed' } } },
-      series: series.flatMap((item, index) => {
+      series: series.flatMap<BarSeriesOption | LineSeriesOption>((item, index) => {
         if (hidden.includes(item.key)) return []
+        if (bucketMs) return [{
+          id: item.key, name: item.label, type: 'bar', barMaxWidth: 24,
+          data: points.map(point => point.values[item.key] ?? '-'),
+          itemStyle: { color: colors[index] },
+        }]
         const data: { value: (number | null)[]; symbol: 'circle' | 'none' }[] = []
         points.forEach((point, position) => {
           const prior = points[position - 1]
@@ -61,9 +85,9 @@ export default function Chart({ title, description, series, points, cadence = 50
           itemStyle: { color: colors[index] }, areaStyle: index === 0 ? { opacity: 0.08 } : undefined }]
       }),
     }, { replaceMerge: ['series'] })
-  }, [title, description, series, points, cadence, bounds, hasData, hidden])
-  return <section className="panel chart" aria-label={title}>
-    <header><h2>{title}</h2><p>{description}</p></header>
+  }, [title, description, series, points, cadence, bounds, hasData, hidden, bucketMs])
+  return <section className={embedded ? 'chart chart-embedded' : 'panel chart'} aria-label={title}>
+    <header>{!embedded && <h2>{title}</h2>}<p>{description}</p></header>
     {hasData && <div className="chart-legend" role="group" aria-label={`${title} series`}>
       {series.map((item, index) => {
         const visible = !hidden.includes(item.key)
@@ -72,18 +96,26 @@ export default function Chart({ title, description, series, points, cadence = 50
           style={{ color: colors[index] }} onClick={() => setHidden(previous => visible
             ? [...previous, item.key] : previous.filter(key => key !== item.key))}>
           <span className="chart-swatch" aria-hidden /><span>{item.label}</span>
-          {latest != null && <strong>{number.format(latest)}</strong>}
+          {!bucketMs && latest != null && <strong>{number.format(latest)}</strong>}
         </button>
       })}
     </div>}
     {hasData ? <div ref={element} className="chart-surface" role="img" aria-label={`${title} time series`} />
       : <div className="chart-surface empty">{loading ? 'Loading samples…' : 'No samples in this time range.'}</div>}
-    {hasData && <details className="sample-details"><summary>Recent samples</summary><div className="table-wrap">
-      <table><thead><tr><th>Time</th>{series.map(item => <th key={item.key}>{item.label}</th>)}</tr></thead>
-        <tbody>{points.slice(-8).reverse().map(point => <tr key={point.timeMs}>
-          <td>{new Date(point.timeMs).toLocaleTimeString()}</td>
+    {showCoverage && <div className="chart-coverage">
+      <div className="coverage-track" aria-hidden>{points.map(point =>
+        <span key={point.timeMs} className={point.incomplete ? 'coverage-gap' : undefined} />)}</div>
+      <span>Shaded intervals have incomplete samples.</span>
+    </div>}
+    {hasData && <details className="sample-details" onToggle={event => setTableOpen(event.currentTarget.open)}>
+      <summary>{bucketMs ? 'View interval data' : 'Recent samples'}</summary>{tableOpen && <div className="table-wrap">
+      <table><thead><tr><th>{bucketMs ? 'Interval' : 'Time'}</th>{series.map(item => <th key={item.key}>{item.label}</th>)}
+        {showCoverage && <th>Coverage</th>}</tr></thead>
+        <tbody>{(bucketMs ? points.slice() : points.slice(-8)).reverse().map(point => <tr key={point.timeMs}>
+          <td>{bucketMs ? intervalLabel(point.timeMs, bucketMs) : new Date(point.timeMs).toLocaleTimeString()}</td>
           {series.map(item => <td key={item.key}>{point.values[item.key] == null ? '—' : number.format(point.values[item.key]!)}</td>)}
-        </tr>)}</tbody></table></div>
+          {showCoverage && <td>{point.incomplete ? 'Incomplete' : 'Available'}</td>}
+        </tr>)}</tbody></table></div>}
     </details>}
   </section>
 }

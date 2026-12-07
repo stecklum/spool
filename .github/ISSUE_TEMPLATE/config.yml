@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/stecklum/spool/security/advisories/new
+    about: Submit a private report to the SPOOL maintainers.

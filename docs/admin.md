@@ -48,6 +48,8 @@ The opened resource is sampled from SQLite without using the StorageActor. Confi
 
 The console retains up to 24 hours of recent metrics and diagnostics in a separate SQLite file named `<broker-db>.telemetry.sqlite`. It bounds storage and the diagnostic queue, keeps an approximate 10% trace sample by trace ID, and retains roughly 50,000 recent diagnostic rows at most. Signals are for troubleshooting. The administrative audit log lives in the primary database. If you back up the primary database alone, local chart and diagnostic history stays on the original instance.
 
+The overview totals events across the selected chart intervals, including the current interval. Published messages and completed deliveries count different operations because a topic can create several deliveries from one publish. An incomplete interval may contain some events. The coverage indicator identifies these intervals, and the totals include only recorded samples. Earlier samples that contain rates remain available under **Traffic and storage diagnostics**, along with Receive polling, health probes and latency.
+
 Throughput shows counter rates. Percentiles shown in the console are estimates derived from histogram buckets. The console works with `SPOOL_TELEMETRY=off`. Set `SPOOL_TELEMETRY=otlp` to also send signals to your own collector.
 
 ## Source and verification

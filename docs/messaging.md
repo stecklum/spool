@@ -31,6 +31,8 @@ A subscription accepts 1–32 unique filters of up to 128 bytes each. An exact f
 | Deduplication key | Optional 1–128 ASCII letters, digits, dots, underscores or hyphens. Reuse it for retries of one logical publish. |
 | Time to live | Optional 1,000–604,800,000 milliseconds. The expiry is based on the broker's acceptance time. |
 
+The name `spool-deduplication-key` is reserved for AMQP protocol metadata. Use the dedicated deduplication field when publishing over HTTP or through an SDK.
+
 A received message has the original publish target, payload, headers and acceptance time. Identifiers are positive decimal strings in the HTTP API. The delivery ID is independent of the message ID.
 
 ## Publishing and deduplication

@@ -78,6 +78,7 @@ pub(crate) struct Access {
     store: MessageStoreHandle,
     config: Arc<AccessConfig>,
     active: watch::Sender<Arc<Snapshot>>,
+    amqp_instance: Option<uuid::Uuid>,
 }
 
 impl Access {
@@ -97,11 +98,17 @@ impl Access {
             None => Snapshot::empty(),
         };
         let (active, _) = watch::channel(Arc::new(initial));
+        let amqp_instance = config.amqp.as_ref().map(|_| uuid::Uuid::new_v4());
         Ok(Self {
             store,
             config,
             active,
+            amqp_instance,
         })
+    }
+
+    pub(in crate::broker) fn amqp_instance(&self) -> Option<uuid::Uuid> {
+        self.amqp_instance
     }
 
     pub(crate) fn snapshot(&self) -> Arc<Snapshot> {

@@ -164,7 +164,16 @@ pub(in crate::broker) fn data(
     let access = data.access.clone();
     let mut state = BrokerApiState::new(store, shutdown, AuthorizationPolicy::default());
     state.health = health;
+    state.amqp_instance = access.amqp_instance();
     let protected = operational_routes()
+        .route(
+            "/namespaces/{namespace}/amqp-capabilities",
+            get(amqp_capabilities),
+        )
+        .route(
+            "/namespaces/{namespace}/publish-receipts/{id}",
+            get(amqp_publish_receipt),
+        )
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(
             (state.clone(), data),
@@ -328,6 +337,7 @@ async fn data_request(
         return Err(ApiError::AccessChanged);
     }
 
+    check_amqp_instance(state, request.headers(), false)?;
     request.headers_mut().remove(AUTHORIZATION);
     let guard = data.guard(snapshot.clone(), &authenticated);
     request.extensions_mut().insert(authenticated.principal);
