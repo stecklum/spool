@@ -38,3 +38,6 @@ oauth2.toml.*
 /web/dist/
 /web/playwright-report/
 /web/test-results/
+
+# Personal notes
+NOTES.md
