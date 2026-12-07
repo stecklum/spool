@@ -46,12 +46,12 @@ opentelemetry-otlp = {
 opentelemetry-http = "0.33"
 tracing-opentelemetry = "0.34"
 opentelemetry-appender-tracing = "0.33"
-toml = "0.9"
+toml = "1.2"
 mime = "0.3"
 bytes = "1"
 rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
 uuid = { version = "1", features = ["v4"] }
-base64 = "0.22.1"
+base64 = "0.23.1"
 getrandom = "0.4.3"
 sha2 = "0.10.9"
 jsonwebtoken = { version = "11.1", features = ["aws_lc_rs"] }
