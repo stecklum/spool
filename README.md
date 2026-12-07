@@ -25,47 +25,28 @@ The example publishes the broker port to loopback. For remote clients, put an HT
 
 Use the [federated profile](docs/auth-profiles.md#federated-setup) to connect an identity provider and expose the web console on a separate management origin.
 
-## Publish and receive from .NET
-
-Install the prerelease in a .NET 10 project.
+## Publish and process messages from .NET
 
 ```sh
-dotnet add package Spool.Client --version 1.0.0-rc.4
+dotnet add package Spool.Client --version 1.0.0-rc.5
 ```
 
-With the quickstart queue and `SPOOL_CLIENT_API_KEY` set, this example publishes a job, receives it, and completes its lease. It uses a fresh key for each run. A real producer should persist and reuse the same key when retrying the same business request.
+Register a worker with your .NET 10 host. Supply the broker origin, namespace and an API key through the `Spool` configuration section.
 
 ```csharp
-using System.Text;
-using Spool.Client;
-
-var client = new SpoolClient(
-    new Uri(Environment.GetEnvironmentVariable("SPOOL_BROKER_URL") ?? "http://127.0.0.1:3000"),
-    "demo",
-    new ApiKeyCredentialProvider(
-        Environment.GetEnvironmentVariable("SPOOL_CLIENT_API_KEY")
-        ?? throw new InvalidOperationException("Set SPOOL_CLIENT_API_KEY.")));
-
-var jobId = Guid.NewGuid().ToString("N");
-var publisher = new MessagePublisher(client);
-var receipt = await publisher.PublishJsonAsync(
-    PublishTarget.Queue("jobs"), "reports.requested", new { jobId },
-    new PublishOptions { DeduplicationKey = jobId });
-
-Console.WriteLine($"Published {receipt.MessageId}: {receipt.Outcome}");
-var batch = await client.ReceiveAsync(
-    DeliveryTarget.Queue("jobs"), new ReceiveOptions { Wait = TimeSpan.FromSeconds(5) });
-
-foreach (var delivery in batch)
-{
-    Console.WriteLine(Encoding.UTF8.GetString(delivery.Message.Payload.Span));
-    await client.CompleteAsync(delivery.Lease);
-}
+builder.Services.AddSpool(builder.Configuration.GetSection("Spool"))
+    .AddConsumer<ReportRequested, ReportHandler>(DeliveryTarget.Queue("jobs"));
 ```
 
-For a long-running worker, the SDK offers typed handlers, automatic lease renewal, and a hosted consumer for .NET dependency injection. Other languages can use the [HTTP API](docs/http-api.md). [SDK guide](docs/dotnet-sdk.md)
+Inject `MessagePublisher` to send a job. The SDK deserializes the payload for your `IMessageHandler<ReportRequested>` and confirms the delivery after the handler succeeds.
 
-[Experimental AMQP 1.0](docs/amqp.md) adds an opt-in TLS listener for AMQP clients using the same queues and application permissions.
+```csharp
+var receipt = await publisher.PublishJsonAsync(
+    PublishTarget.Queue("jobs"), "reports.requested", new ReportRequested(reportId),
+    new PublishOptions { DeduplicationKey = reportId });
+```
+
+Choose HTTP or experimental AMQPS in configuration. A topic publish returns the number of deliveries confirmed by the broker. [Runnable example and configuration](docs/dotnet-sdk.md) · [HTTP API](docs/http-api.md) · [AMQP listener](docs/amqp.md)
 
 ## See your broker in action
 

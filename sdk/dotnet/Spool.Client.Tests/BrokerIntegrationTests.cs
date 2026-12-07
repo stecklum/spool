@@ -164,10 +164,10 @@ public sealed partial class BrokerIntegrationTests
         internal Uri Address { get; } = address;
 
         internal static async Task<BrokerProcess> StartAsync(
-            string directory, string? bootstrap = null, string? policy = null, string? access = null)
+            string directory, string? bootstrap = null, string? policy = null, string? access = null, string? binary = null)
         {
             var binaryVariable = access is null ? "SPOOL_INTEGRATION_BINARY" : "SPOOL_AMQP_INTEGRATION_BINARY";
-            var binary = System.IO.Path.GetFullPath(Environment.GetEnvironmentVariable(binaryVariable)!);
+            binary = System.IO.Path.GetFullPath(binary ?? Environment.GetEnvironmentVariable(binaryVariable)!);
             var start = new ProcessStartInfo(binary)
             {
                 WorkingDirectory = directory,
