@@ -267,14 +267,9 @@ async fn publish_on(
     receipt_id: Option<uuid::Uuid>,
 ) -> Result<PublishOutcome, StoreError> {
     if let Some(id) = receipt_id {
-        let identity = context.application.clone();
         context
             .store
-            .administer(move |store| {
-                let outcome = store.publish_with_amqp_receipt(&identity, message, id)?;
-                let wake = matches!(outcome, PublishOutcome::Created(_));
-                Ok((outcome, wake))
-            })
+            .publish_with_amqp_receipt(context.application.clone(), message, id)
             .await
     } else {
         context

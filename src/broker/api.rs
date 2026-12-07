@@ -709,11 +709,7 @@ async fn amqp_publish_receipt(
     let (target, outcome) = state
         .store
         .with_access_guard(request_access.access_guard)
-        .administer(move |store| {
-            store
-                .read_amqp_publish_receipt(&identity, id)
-                .map(|result| (result, false))
-        })
+        .read_amqp_publish_receipt(identity, id)
         .await?
         .ok_or(ApiError::TargetNotFound)?;
     request_access
