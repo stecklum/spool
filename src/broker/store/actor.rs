@@ -179,6 +179,7 @@ enum MessageStoreCommand {
         namespace: EntityName,
         target: DeliveryTarget,
         max_message_size: Option<u32>,
+        sdk: bool,
         response: oneshot::Sender<Result<ReceiveBatchResult, StoreError>>,
     },
     Complete {
@@ -504,12 +505,14 @@ impl MessageStoreHandle {
         namespace: EntityName,
         target: DeliveryTarget,
         max_message_size: Option<u32>,
+        sdk: bool,
     ) -> Result<ReceiveBatchResult, StoreError> {
         self.request(|response| MessageStoreCommand::ReceiveAmqp {
             access,
             namespace,
             target,
             max_message_size,
+            sdk,
             response,
         })
         .await
@@ -1153,6 +1156,7 @@ fn run_command(
             namespace,
             target,
             max_message_size,
+            sdk,
             response,
         } => {
             let result = check_access(store).and_then(|()| {
@@ -1164,7 +1168,7 @@ fn run_command(
                     SystemTime::now,
                     |delivery| match max_message_size {
                         Some(maximum) => {
-                            crate::broker::amqp::messages::check_size(delivery, maximum)
+                            crate::broker::amqp::messages::check_size(delivery, maximum, sdk)
                         }
                         None => Ok(()),
                     },

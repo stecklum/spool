@@ -1699,6 +1699,12 @@ struct HistoryQuery {
     scope: Scope,
     #[serde(default, deserialize_with = "query_number")]
     minutes: Option<i64>,
+    aggregation: Option<HistoryAggregation>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum HistoryAggregation {
+    Overview,
 }
 async fn history(
     State(state): State<Console>,
@@ -1719,9 +1725,17 @@ async fn history(
             "Select a window between 1 minute and 24 hours.",
         ));
     }
-    Ok(Json(
-        state.shared.telemetry.history(query.scope, minutes).await?,
-    ))
+    let telemetry = &state.shared.telemetry;
+    let result = match query.aggregation {
+        Some(HistoryAggregation::Overview) if query.scope.key() == "broker" => {
+            telemetry.overview_history(minutes).await?
+        }
+        Some(HistoryAggregation::Overview) => {
+            return Err(AdminError::Invalid("Overview history is broker-wide."));
+        }
+        None => telemetry.history(query.scope, minutes).await?,
+    };
+    Ok(Json(result))
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

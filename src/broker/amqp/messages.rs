@@ -10,13 +10,18 @@ use ntex_bytes::Bytes;
 
 use crate::broker::{
     delivery::LeasedDelivery,
-    message::{MessageHeaders, MessageMetadata, MessageTtl, NewMessage, PublishTarget},
-    store::StoreError,
+    message::{
+        DEDUPLICATION_PROPERTY, MessageHeaders, MessageMetadata, MessageTtl, NewMessage,
+        PublishTarget,
+    },
+    store::{StoreError, system_time_to_unix_ms},
 };
 
-const DEDUPLICATION_KEY: &str = "spool-deduplication-key";
-
-pub(super) fn decode(transfer: &Transfer, target: PublishTarget) -> Result<NewMessage, AmqpError> {
+pub(super) fn decode(
+    transfer: &Transfer,
+    target: PublishTarget,
+    sdk: bool,
+) -> Result<(NewMessage, Option<uuid::Uuid>), AmqpError> {
     if transfer.message_format().unwrap_or_default() != 0 {
         return Err(unsupported());
     }
@@ -27,6 +32,7 @@ pub(super) fn decode(transfer: &Transfer, target: PublishTarget) -> Result<NewMe
     };
     let mut ttl = None;
     let mut properties = None;
+    let mut receipt_id = None;
     let mut application_properties = None;
     let mut payload = None;
     let mut last_section = 0;
@@ -37,17 +43,28 @@ pub(super) fn decode(transfer: &Transfer, target: PublishTarget) -> Result<NewMe
                     ttl = header.ttl();
                     1
                 }
+                Section::MessageAnnotations(annotations) if sdk => {
+                    let [(key, Variant::String(id))] = &annotations.0[..] else {
+                        return Err(invalid_metadata());
+                    };
+                    if key.as_str() != "x-opt-spool-receipt-id" {
+                        return Err(invalid_metadata());
+                    }
+                    receipt_id =
+                        Some(uuid::Uuid::parse_str(id.as_str()).map_err(|_| invalid_metadata())?);
+                    2
+                }
                 Section::Properties(value) => {
                     properties = Some(value);
-                    2
+                    3
                 }
                 Section::ApplicationProperties(value) => {
                     application_properties = Some(value);
-                    3
+                    4
                 }
                 Section::Data(data) => {
                     payload = Some(data);
-                    4
+                    5
                 }
                 _ => return Err(unsupported()),
             };
@@ -88,7 +105,7 @@ pub(super) fn decode(transfer: &Transfer, target: PublishTarget) -> Result<NewMe
         message =
             message.with_ttl(MessageTtl::try_from(u64::from(ttl)).map_err(|_| invalid_metadata())?);
     }
-    Ok(message)
+    Ok((message, receipt_id))
 }
 
 fn metadata(
@@ -104,7 +121,7 @@ fn metadata(
         let Variant::String(value) = value else {
             return Err(invalid_metadata());
         };
-        if name.as_str() == DEDUPLICATION_KEY {
+        if name.as_str() == DEDUPLICATION_PROPERTY {
             if deduplication.replace(value.as_str().to_owned()).is_some() {
                 return Err(invalid_metadata());
             }
@@ -113,21 +130,25 @@ fn metadata(
         }
     }
     MessageMetadata::try_new(
-        MessageHeaders::try_from_entries(headers).map_err(|_| invalid_metadata())?,
+        MessageHeaders::try_from_publish_entries(headers).map_err(|_| invalid_metadata())?,
         correlation,
         deduplication,
     )
     .map_err(|_| invalid_metadata())
 }
 
-pub(in crate::broker) fn check_size(item: &LeasedDelivery, maximum: u32) -> Result<(), StoreError> {
-    if encode(item).encoded_size() > maximum as usize {
+pub(in crate::broker) fn check_size(
+    item: &LeasedDelivery,
+    maximum: u32,
+    sdk: bool,
+) -> Result<(), StoreError> {
+    if encode(item, sdk)?.encoded_size() > maximum as usize {
         return Err(StoreError::DeliveryTooLarge);
     }
     Ok(())
 }
 
-pub(super) fn encode(item: &LeasedDelivery) -> Message {
+pub(super) fn encode(item: &LeasedDelivery, sdk: bool) -> Result<Message, StoreError> {
     let stored = item.message();
     let source = stored.message();
     let mut message = Message::with_body(Bytes::copy_from_slice(source.payload()));
@@ -149,7 +170,27 @@ pub(super) fn encode(item: &LeasedDelivery) -> Message {
     for (name, value) in source.metadata().headers().values() {
         message.set_app_property(name.clone(), value.clone());
     }
-    message
+    if sdk {
+        let lease = item.lease();
+        message
+            .add_message_annotation("x-opt-spool-delivery-id", item.id().as_u64().to_string())
+            .add_message_annotation("x-opt-spool-lease-token", lease.token().to_wire_string())
+            .add_message_annotation(
+                "x-opt-spool-lease-expires",
+                system_time_to_unix_ms(lease.expires_at())?,
+            )
+            .add_message_annotation(
+                "x-opt-spool-accepted-at",
+                system_time_to_unix_ms(stored.accepted_at())?,
+            );
+        if let Some(ttl) = source.ttl() {
+            message.add_message_annotation("x-opt-spool-ttl-ms", ttl.as_millis());
+        }
+        if let Some(key) = source.metadata().deduplication_key() {
+            message.add_message_annotation("x-opt-spool-deduplication-key", key.clone());
+        }
+    }
+    Ok(message)
 }
 
 fn unsupported() -> AmqpError {

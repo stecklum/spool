@@ -9,6 +9,7 @@ use ntex_amqp::{
         Accepted, AmqpError as Condition, Attach, DeliveryState, LinkError, ReceiverSettleMode,
         Rejected, SenderSettleMode,
     },
+    codec::types::{Symbol, Variant},
     error::AmqpError,
     types::Message,
 };
@@ -18,6 +19,7 @@ use super::{Connection, LinkAccess, MAX_MESSAGE_SIZE, messages};
 use crate::broker::{
     delivery::{DeliveryTarget, LeaseSettlement},
     message::PublishTarget,
+    publish::PublishOutcome,
     security::authorization::ConsumerAccess,
     store::{StoreError, unix_ms_to_system_time},
 };
@@ -32,7 +34,8 @@ pub(super) async fn control(
         ControlFrameKind::AttachReceiver(attach, response, link) => {
             check_modes(attach)?;
             link.set_max_message_size(MAX_MESSAGE_SIZE);
-            response.with(set_unsettled);
+            let sdk = sdk_link(attach, &state.access)?;
+            response.with(|reply| configure_reply(reply, &state.access, sdk));
         }
         ControlFrameKind::AttachSender(attach, response, link) => {
             check_modes(attach)?;
@@ -73,12 +76,13 @@ pub(super) async fn control(
                 .require_delivery_target(namespace.clone(), target.clone())
                 .await
                 .map_err(attach_error)?;
-            response.with(set_unsettled);
+            let sdk = sdk_link(attach, &context)?;
+            response.with(|reply| configure_reply(reply, &context, sdk));
             link.set_manual_drain();
             let link = link.clone();
             state.tasks().spawn_local(async move {
                 let (_slot, _consumer_slot) = (slot, consumer_slot);
-                if let Err(error) = consume(&context, &link, consumer, target).await {
+                if let Err(error) = consume(&context, &link, consumer, target, sdk).await {
                     let _ = timeout(Duration::from_secs(2), link.close_with_error(error)).await;
                 }
             });
@@ -97,6 +101,7 @@ pub(super) async fn publish(state: &State<Connection>, frame: Message) -> Result
             .and_then(|address| publish_target(address.as_ref()))
             .ok_or_else(AmqpError::invalid_field)?;
         let context = state.access.clone();
+        let sdk = sdk_link(&attach, &context)?;
         let namespace = context.application.namespace();
         context
             .snapshot
@@ -128,7 +133,7 @@ pub(super) async fn publish(state: &State<Connection>, frame: Message) -> Result
         .map_err(attach_error)?;
         state.tasks().spawn_local(async move {
             let _slot = slot;
-            if let Err(error) = publish_messages(&context, &link, target).await {
+            if let Err(error) = publish_messages(&context, &link, target, sdk).await {
                 let _ = timeout(Duration::from_secs(2), link.close_with_error(error)).await;
             }
         });
@@ -157,15 +162,49 @@ fn check_modes(attach: &Attach) -> Result<(), AmqpError> {
     Ok(())
 }
 
-fn set_unsettled(attach: &mut Attach) {
+fn sdk_link(attach: &Attach, context: &LinkAccess) -> Result<bool, AmqpError> {
+    let Some(fields) = attach.properties() else {
+        return Ok(false);
+    };
+    let Some(version) = fields.get(&Symbol::from("spool-sdk-version")) else {
+        return Ok(false);
+    };
+    if !matches!(version, Variant::String(version) if version.as_str() == "1") {
+        return Err(AmqpError::not_implemented().text("unsupported SPOOL SDK capability"));
+    }
+    if !matches!(
+        fields.get(&Symbol::from("spool-namespace")),
+        Some(Variant::String(namespace)) if namespace.as_str() == context.application.namespace().as_str()
+    ) {
+        return Err(AmqpError::unauthorized_access()
+            .text("credential namespace does not match SDK namespace"));
+    }
+    Ok(true)
+}
+
+fn configure_reply(attach: &mut Attach, context: &LinkAccess, sdk: bool) {
     *attach.snd_settle_mode_mut() = SenderSettleMode::Unsettled;
     *attach.rcv_settle_mode_mut() = ReceiverSettleMode::First;
+    if sdk {
+        let fields = attach.get_properties_mut();
+        fields.insert("spool-sdk-version".into(), "1".into());
+        fields.insert("spool-instance".into(), context.instance.to_string().into());
+        fields.insert(
+            "spool-namespace".into(),
+            context.application.namespace().as_str().to_owned().into(),
+        );
+        fields.insert(
+            "spool-application".into(),
+            context.application.application().as_str().to_owned().into(),
+        );
+    }
 }
 
 async fn publish_messages(
     context: &LinkAccess,
     link: &ReceiverLink,
     target: PublishTarget,
+    sdk: bool,
 ) -> Result<(), AmqpError> {
     while let Some(Ok((mut delivery, transfer))) = link.recv().await {
         if delivery.is_remote_settled() || transfer.settled() == Some(true) {
@@ -180,12 +219,8 @@ async fn publish_messages(
         let outcome = if !context.charge() {
             Err(rate_limited())
         } else {
-            match messages::decode(&transfer, target.clone()) {
-                Ok(message) => match context
-                    .store
-                    .publish(context.application.namespace().clone(), message)
-                    .await
-                {
+            match messages::decode(&transfer, target.clone(), sdk) {
+                Ok((message, receipt_id)) => match publish_on(context, message, receipt_id).await {
                     Ok(_) => Ok(()),
                     Err(StoreError::DeduplicationConflict) => {
                         Err(AmqpError::new(Condition::PreconditionFailed)
@@ -226,17 +261,43 @@ async fn publish_messages(
     Ok(())
 }
 
+async fn publish_on(
+    context: &LinkAccess,
+    message: crate::broker::message::NewMessage,
+    receipt_id: Option<uuid::Uuid>,
+) -> Result<PublishOutcome, StoreError> {
+    if let Some(id) = receipt_id {
+        let identity = context.application.clone();
+        context
+            .store
+            .administer(move |store| {
+                let outcome = store.publish_with_amqp_receipt(&identity, message, id)?;
+                let wake = matches!(outcome, PublishOutcome::Created(_));
+                Ok((outcome, wake))
+            })
+            .await
+    } else {
+        context
+            .store
+            .publish(context.application.namespace().clone(), message)
+            .await
+    }
+}
+
 async fn consume(
     context: &LinkAccess,
     link: &SenderLink,
     access: ConsumerAccess,
     target: DeliveryTarget,
+    sdk: bool,
 ) -> Result<(), AmqpError> {
     let namespace = context.application.namespace();
     while link.ready().await {
         // Reserve budget for both the receive and its eventual settlement. A
         // delivery already on the wire must not compete with new work for tokens.
-        if !context.reserve_requests(2) {
+        // The SDK settles through the authenticated control endpoint.
+        // That request is charged there, so the link only reserves the receive.
+        if !context.reserve_requests(if sdk { 1 } else { 2 }) {
             tokio::select! {
                 _ = link.on_close() => return Ok(()),
                 _ = sleep(BUDGET_POLL_INTERVAL) => {}
@@ -252,7 +313,7 @@ async fn consume(
             biased;
             _ = link.on_close() => return Ok(()),
             result = context.store.receive_amqp(
-                access.clone(), namespace.clone(), target.clone(), link.max_message_size(),
+                access.clone(), namespace.clone(), target.clone(), link.max_message_size(), sdk,
             ) => result.map_err(attach_error)?,
         };
         if batch.continue_recovery {
@@ -277,18 +338,37 @@ async fn consume(
             }
             continue;
         };
+        if sdk {
+            // Keep the reservation refundable only until a delivery is selected.
+            settlement_budget.0 = None;
+        }
         let lease = item.lease();
         let remaining = lease
             .expires_at()
             .duration_since(SystemTime::now())
             .map_err(|_| AmqpError::not_allowed().text("lease expired"))?;
         let deadline = Instant::now() + remaining;
-        let mut delivery = timeout_at(deadline, link.transfer(messages::encode(&item)).send())
+        let encoded = messages::encode(&item, sdk).map_err(attach_error)?;
+        let mut delivery = timeout_at(deadline, link.transfer(encoded).send())
             .await
             .map_err(|_| AmqpError::not_allowed().text("lease expired"))?
             .map_err(|_| AmqpError::not_allowed().text("delivery transfer failed"))?;
         if link.credit() == 0 && link.drain_requested() {
             link.finish_drain();
+        }
+        if sdk {
+            // The client's disposition retires the transfer only. Durable settlement
+            // remains governed by the ordinary HTTP lease-fencing operations.
+            if !matches!(
+                timeout_at(deadline, delivery.wait()).await,
+                Ok(Ok(Some(DeliveryState::Accepted(_))))
+            ) {
+                if !link.is_closed() {
+                    link.session().connection().force_close();
+                }
+                return Ok(());
+            }
+            continue;
         }
         let settlement = LeaseSettlement::new(namespace.clone(), item.id(), lease.token());
         // The driver wakes Delivery::wait on detach. Let it return an already

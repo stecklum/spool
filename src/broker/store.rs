@@ -19,6 +19,7 @@ mod access;
 pub(crate) mod actor;
 pub(in crate::broker) use actor::AccessGuard;
 pub(in crate::broker) mod administration;
+mod amqp_receipts;
 mod api_keys;
 mod consume;
 #[cfg(test)]
@@ -379,7 +380,7 @@ impl TryFrom<RawStoredMessage> for StoredMessage {
     }
 }
 
-fn system_time_to_unix_ms(time: SystemTime) -> Result<i64, StoreError> {
+pub(super) fn system_time_to_unix_ms(time: SystemTime) -> Result<i64, StoreError> {
     let duration = time
         .duration_since(UNIX_EPOCH)
         .map_err(StoreError::SystemTime)?;

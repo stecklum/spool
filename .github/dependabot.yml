@@ -27,7 +27,6 @@ updates:
   - package-ecosystem: nuget
     directories:
       - /sdk/dotnet/Spool.Client
-      - /sdk/dotnet/Spool.Client.Amqp
       - /sdk/dotnet/Spool.Client.Tests
     schedule:
       interval: weekly
