@@ -59,12 +59,12 @@ internal sealed class AmqpConnection
         }
         catch (Exception) when (!token.IsCancellationRequested)
         {
-            throw new SpoolAmqpException("AMQP credential acquisition failed.", SpoolFailureOutcome.NotSubmitted);
+            throw new AmqpTransferException("AMQP credential acquisition failed.", SpoolFailureOutcome.NotSubmitted);
         }
 
         if (credential is not { Length: >= 1 and <= 16 * 1024 }
             || !credential.All(c => c is >= '!' and <= '~' && c != ','))
-            throw new SpoolAmqpException("The AMQP credential provider returned an invalid token.",
+            throw new AmqpTransferException("The AMQP credential provider returned an invalid token.",
                 SpoolFailureOutcome.NotSubmitted);
 
         var address = new Address(_address.IdnHost, _address.Port < 0 ? 5671 : _address.Port,

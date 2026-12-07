@@ -7,8 +7,8 @@
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
-    <ProjectReference Include="../../Spool.Client/Spool.Client.csproj" />
-    <ProjectReference Include="../../Spool.Client.Amqp/Spool.Client.Amqp.csproj" />
+    <ProjectReference Include="../../Spool.Client/Spool.Client.csproj" Condition="'$(SpoolPackageVersion)' == ''" />
+    <PackageReference Include="Spool.Client" Version="[$(SpoolPackageVersion)]" Condition="'$(SpoolPackageVersion)' != ''" />
     <None Update="appsettings.*.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

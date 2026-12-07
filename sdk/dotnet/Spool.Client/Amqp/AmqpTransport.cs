@@ -1,6 +1,5 @@
 using System.Net;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Spool.Client.Protocol;
@@ -10,43 +9,31 @@ using global::Amqp.Types;
 
 namespace Spool.Client.Amqp;
 
-public static class AmqpServiceCollectionExtensions
+internal sealed class AmqpTransport(Func<ConnectionFactory> factory)
 {
-    /// <summary>Registers the optional AMQPS transport for the shared Spool SDK.</summary>
-    public static IServiceCollection AddSpoolAmqp(this IServiceCollection services) =>
-        services.AddSpoolAmqp(static () => new ConnectionFactory());
+    internal AmqpTransport() : this(static () => new ConnectionFactory()) { }
 
-    internal static IServiceCollection AddSpoolAmqp(this IServiceCollection services, Func<ConnectionFactory> factory)
-    {
-        ArgumentNullException.ThrowIfNull(services);
-        services.TryAddSingleton<IAmqpSdkTransport>(new AmqpSdkTransport(factory));
-        return services;
-    }
-}
-
-internal sealed class AmqpSdkTransport(Func<ConnectionFactory> factory) : IAmqpSdkTransport
-{
-    public IAmqpSdkPublisher CreatePublisher(SpoolTransportSettings settings, ICredentialProvider credential,
+    internal AmqpPublisher CreatePublisher(SpoolTransportSettings settings, ICredentialProvider credential,
         IServiceProvider services)
     {
         var control = settings.HttpClient(services, credential);
-        return new AmqpSdkPublisher(
-            new SpoolAmqpPublisher(settings.Address, credential, factory(), settings.Namespace,
-                (reply, ct) => AmqpSdkCapability.VerifyAsync(reply, control, ct)),
+        return new AmqpPublisher(
+            new AmqpSender(settings.Address, credential, factory(), settings.Namespace,
+                (reply, ct) => AmqpCapability.VerifyAsync(reply, control, ct)),
             control, services.GetRequiredService<TimeProvider>(),
-            services.GetService<ILogger<AmqpSdkPublisher>>() ?? NullLogger<AmqpSdkPublisher>.Instance);
+            services.GetService<ILogger<AmqpPublisher>>() ?? NullLogger<AmqpPublisher>.Instance);
     }
 
-    public Task RunConsumerAsync<T>(SpoolTransportSettings settings, ICredentialProvider credential, DeliveryTarget target,
+    internal Task RunConsumerAsync<T>(SpoolTransportSettings settings, ICredentialProvider credential, DeliveryTarget target,
         ConsumerOptions options, IServiceProvider services, Func<MessageContext<T>, CancellationToken, Task> handler,
         CancellationToken stoppingToken) =>
-        new AmqpSdkConsumer(new AmqpConnection(settings.Address, credential, factory()), settings,
+        new AmqpConsumer(new AmqpConnection(settings.Address, credential, factory()), settings,
             settings.HttpClient(services, credential), target, options, services.GetRequiredService<TimeProvider>(),
-            services.GetService<ILogger<AmqpSdkConsumer>>() ?? NullLogger<AmqpSdkConsumer>.Instance)
+            services.GetService<ILogger<AmqpConsumer>>() ?? NullLogger<AmqpConsumer>.Instance)
         .RunAsync(handler, stoppingToken);
 }
 
-internal static class AmqpSdkCapability
+internal static class AmqpCapability
 {
     internal static Fields Properties(string scope) => new()
     {
@@ -62,7 +49,7 @@ internal static class AmqpSdkCapability
         var application = Read(fields, "spool-application");
         if (Read(fields, "spool-sdk-version") != "1" || Read(fields, "spool-namespace") != control.Namespace
             || !Guid.TryParseExact(instance, "D", out var id) || string.IsNullOrEmpty(application))
-            throw new SpoolProtocolException("The AMQP broker does not support shared SDK receipts and settlement for this namespace.",
+            throw new SpoolProtocolException("The AMQP broker does not support the AMQP receipt and settlement capability for this namespace.",
                 SpoolFailureOutcome.NotSubmitted);
 
         AmqpCapabilitiesDto capabilities;
@@ -95,15 +82,15 @@ internal static class AmqpSdkCapability
     }
 }
 
-internal sealed class AmqpSdkPublisher(
+internal sealed class AmqpPublisher(
     Func<PublishMessage, Guid, CancellationToken, Task<Guid>> submit,
     Func<Guid, Guid, CancellationToken, Task<PublishReceipt>> readReceipt,
     Func<ValueTask> close,
     TimeProvider time,
-    ILogger logger) : IAmqpSdkPublisher
+    ILogger logger) : IAsyncDisposable
 {
-    internal AmqpSdkPublisher(SpoolAmqpPublisher publisher, SpoolClient control, TimeProvider time, ILogger logger)
-        : this(async (message, id, ct) => AmqpSdkCapability.Instance(
+    internal AmqpPublisher(AmqpSender publisher, SpoolClient control, TimeProvider time, ILogger logger)
+        : this(async (message, id, ct) => AmqpCapability.Instance(
                 await publisher.PublishAsync(message, id, ct).ConfigureAwait(false)),
             (instance, id, ct) => control.ForAmqpInstance(instance).ReadAmqpReceiptAsync(id, ct),
             publisher.DisposeAsync, time, logger) { }
@@ -139,12 +126,12 @@ internal sealed class AmqpSdkPublisher(
                 {
                     instance = await submit(snapshot, receiptId, token).ConfigureAwait(false);
                 }
-                catch (SpoolAmqpPublishCanceledException)
+                catch (AmqpTransferCanceledException)
                 {
                     uncertain = true;
                     throw;
                 }
-                catch (SpoolAmqpException error)
+                catch (AmqpTransferException error)
                 {
                     uncertain |= error.Outcome == SpoolFailureOutcome.Unknown;
                     if (snapshot.DeduplicationKey is not null && attempt < RetryPolicy.MaxAttempts
@@ -194,7 +181,7 @@ internal sealed class AmqpSdkPublisher(
         }
     }
 
-    private static SpoolException PublishFailure(SpoolAmqpException error, bool uncertain) =>
+    private static SpoolException PublishFailure(AmqpTransferException error, bool uncertain) =>
         uncertain ? Unknown() : (error.PublishErrorCode, error.Condition) switch
         {
             ("deduplication_conflict", _) => new SpoolDeduplicationConflictException(),

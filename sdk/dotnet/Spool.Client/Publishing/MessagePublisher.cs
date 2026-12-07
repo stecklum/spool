@@ -14,7 +14,7 @@ public sealed class MessagePublisher
 {
     private readonly Func<PublishMessage, CancellationToken, Task<PublishReceipt>> _publish;
 
-    public MessagePublisher(ISpoolClient client)
+    internal MessagePublisher(ISpoolClient client)
     {
         ArgumentNullException.ThrowIfNull(client);
         _publish = client.PublishAsync;

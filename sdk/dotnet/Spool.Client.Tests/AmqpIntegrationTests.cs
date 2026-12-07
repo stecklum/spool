@@ -6,7 +6,6 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Amqp;
 using Amqp.Framing;
-using Spool.Client.Amqp;
 using static Spool.Client.Tests.TestSupport;
 using HttpDeliveryTarget = Spool.Client.DeliveryTarget;
 
@@ -38,7 +37,6 @@ public sealed partial class BrokerIntegrationTests
         await Assert.ThrowsAnyAsync<Exception>(() => Connect(null));
 
         string database = Path.Combine(scratch.Path, "broker.db");
-        await VerifyAmqpSdkAsync(port, factory, publisherKey.Secret, workerKey.Secret, database);
         var publication = await Connect(publisherKey.Secret);
         var consumption = await Connect(workerKey.Secret);
         try
@@ -283,64 +281,6 @@ public sealed partial class BrokerIntegrationTests
             peer is not null && peer.GetCertHashString() == certificate.GetCertHashString()
             && (errors & SslPolicyErrors.RemoteCertificateNameMismatch) == 0;
         return (await Issue("publisher"), await Issue("worker"), policy, factory);
-    }
-
-    private static async Task VerifyAmqpSdkAsync(int port, ConnectionFactory factory,
-        string publisherKey, string workerKey, string database)
-    {
-        var address = new Uri($"amqps://127.0.0.1:{port}");
-        await using var publisher = new SpoolAmqpPublisher(address, new ApiKeyCredentialProvider(publisherKey), factory);
-        var target = PublishTarget.Queue("sdk-amqp");
-        PublishMessage PublicationWith(byte[] bytes) => new()
-        {
-            Target = target,
-            Subject = "job.sdk",
-            ContentType = "application/octet-stream",
-            Payload = bytes,
-            DeduplicationKey = "sdk-amqp-publish",
-            CorrelationId = "sdk-correlation",
-            Headers = [new MessageHeader("x-origin", "sdk")],
-            TimeToLive = TimeSpan.FromMinutes(1)
-        };
-
-        await using var defaultTrust = new SpoolAmqpPublisher(address, new ApiKeyCredentialProvider(publisherKey));
-        var untrusted = await Assert.ThrowsAsync<SpoolAmqpException>(() => defaultTrust.PublishAsync(PublicationWith(Payload)));
-        Assert.Equal(SpoolFailureOutcome.NotSubmitted, untrusted.Outcome);
-
-        await publisher.PublishAsync(PublicationWith(Payload));
-        await publisher.PublishAsync(PublicationWith(Payload));
-        var rejected = await Assert.ThrowsAsync<SpoolAmqpException>(() => publisher.PublishAsync(PublicationWith([0])));
-        Assert.Equal(SpoolFailureOutcome.Rejected, rejected.Outcome);
-        Assert.Equal("amqp:precondition-failed", rejected.Condition);
-
-        using var stop = new CancellationTokenSource(AmqpTimeout);
-        var received = new TaskCompletionSource<SpoolAmqpDelivery>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var consumer = new SpoolAmqpConsumer(address, new ApiKeyCredentialProvider(workerKey),
-            HttpDeliveryTarget.Queue("sdk-amqp"), factory);
-        var run = consumer.RunAsync((delivery, _) =>
-        {
-            received.TrySetResult(delivery);
-            return ValueTask.FromResult(SpoolAmqpDisposition.Accept);
-        }, stop.Token);
-        try
-        {
-            var delivery = await received.Task.WaitAsync(stop.Token);
-            Assert.Equal(Payload, delivery.Payload.ToArray());
-            Assert.Equal("job.sdk", delivery.Subject);
-            Assert.Equal("sdk-correlation", delivery.CorrelationId);
-            Assert.Equal(new MessageHeader("x-origin", "sdk"), Assert.Single(delivery.Headers));
-            Assert.Equal(1ul, delivery.AttemptCount);
-
-            using var timeout = new CancellationTokenSource(AmqpTimeout);
-            while ((await RunCommandAsync("sqlite3", "-readonly", database,
-                "SELECT state FROM deliveries WHERE target_name = 'sdk-amqp'")).Trim() != "completed")
-                await Task.Delay(TimeSpan.FromMilliseconds(50), timeout.Token);
-        }
-        finally
-        {
-            await stop.CancelAsync();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
-        }
     }
 
     private static async Task WaitForAuditCompletionAsync(string database)

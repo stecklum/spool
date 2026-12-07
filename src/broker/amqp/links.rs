@@ -295,7 +295,7 @@ async fn consume(
     while link.ready().await {
         // Reserve budget for both the receive and its eventual settlement. A
         // delivery already on the wire must not compete with new work for tokens.
-        // The shared SDK settles through the authenticated control endpoint.
+        // The SDK settles through the authenticated control endpoint.
         // That request is charged there, so the link only reserves the receive.
         if !context.reserve_requests(if sdk { 1 } else { 2 }) {
             tokio::select! {

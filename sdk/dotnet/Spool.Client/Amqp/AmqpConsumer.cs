@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
@@ -8,7 +10,7 @@ using global::Amqp.Types;
 
 namespace Spool.Client.Amqp;
 
-internal sealed class AmqpSdkConsumer(AmqpConnection connection, SpoolTransportSettings settings,
+internal sealed class AmqpConsumer(AmqpConnection connection, SpoolTransportSettings settings,
     SpoolClient control, DeliveryTarget target, ConsumerOptions options, TimeProvider time, ILogger logger)
 {
     internal async Task RunAsync<T>(Func<MessageContext<T>, CancellationToken, Task> handler, CancellationToken stopping)
@@ -27,22 +29,18 @@ internal sealed class AmqpSdkConsumer(AmqpConnection connection, SpoolTransportS
                     if (receiver is null)
                     {
                         receiver = await OpenAsync(stopping).ConfigureAwait(false);
-                        var instance = await AmqpSdkCapability.VerifyAsync(receiver.Response, control,
+                        var instance = await AmqpCapability.VerifyAsync(receiver.Response, control,
                             stopping, reconnectOnTemporaryFailure: true).ConfigureAwait(false);
                         coordinator = new LeaseCoordinator(control.ForAmqpInstance(instance), options, time, logger);
                     }
 
                     stopping.ThrowIfCancellationRequested();
                     receiver.Link.SetCredit(1, CreditMode.Manual);
-                    using var packet = await SpoolAmqpConsumer.ReceiveAsync(receiver, stopping).ConfigureAwait(false);
+                    using var packet = await ReceiveAsync(receiver, stopping).ConfigureAwait(false);
                     var delivery = Decode(packet);
                     failures = 0;
-                    var confirmed = await coordinator!.ProcessAsync(delivery, ct =>
-                    {
-                        var payload = JsonSerializer.Deserialize<T>(delivery.Message.Payload.Span, MessageJson.Options)
-                            ?? throw new JsonException();
-                        return handler(new MessageContext<T>(settings.Namespace, delivery, payload), ct);
-                    }, processing.Token).ConfigureAwait(false);
+                    var confirmed = await coordinator!.ProcessAsync(delivery,
+                        ct => handler(MessageContext<T>.Decode(delivery), ct), processing.Token).ConfigureAwait(false);
 
                     if (confirmed)
                     {
@@ -56,7 +54,7 @@ internal sealed class AmqpSdkConsumer(AmqpConnection connection, SpoolTransportS
                     receiver = null;
                 }
                 catch (Exception error) when (!stopping.IsCancellationRequested
-                    && (SpoolAmqpConsumer.IsTransient(error) || AmqpSdkCapability.IsTemporary(error)))
+                    && (IsTransient(error) || AmqpCapability.IsTemporary(error)))
                 {
                     await AmqpConnection.CloseAsync(receiver?.Connection).ConfigureAwait(false);
                     receiver = null;
@@ -65,14 +63,14 @@ internal sealed class AmqpSdkConsumer(AmqpConnection connection, SpoolTransportS
                         error.GetType().Name, AmqpDiagnostics.Condition((error as AmqpException)?.Error?.Condition?.ToString()));
                     await Task.Delay(RetryPolicy.Delay(failures), time, stopping).ConfigureAwait(false);
                 }
-                catch (Exception error) when (stopping.IsCancellationRequested && SpoolAmqpConsumer.IsTransient(error))
+                catch (Exception error) when (stopping.IsCancellationRequested && IsTransient(error))
                 {
                     break;
                 }
                 catch (AmqpException error)
                 {
                     throw new SpoolProtocolException(
-                        $"The AMQP consumer could not attach or receive. Condition: {AmqpDiagnostics.Condition(SpoolAmqpException.ErrorCondition(error))}.",
+                        $"The AMQP consumer could not attach or receive. Condition: {AmqpDiagnostics.Condition(AmqpTransferException.ErrorCondition(error))}.",
                         SpoolFailureOutcome.ReadFailed);
                 }
                 catch (AuthenticationException)
@@ -93,19 +91,51 @@ internal sealed class AmqpSdkConsumer(AmqpConnection connection, SpoolTransportS
         var source = target.Kind == DeliveryTargetKind.Queue
             ? "queue:" + target.Name
             : $"subscription:{target.Topic}/{target.Name}";
-        return connection.OpenAsync((session, attached) => new ReceiverLink(session, "spool-sdk-consumer",
+        return connection.OpenAsync((session, attached) => new ReceiverLink(session, "spool-consumer",
             new Attach
             {
                 Source = new Source { Address = source },
-                Properties = AmqpSdkCapability.Properties(settings.Namespace)
+                Properties = AmqpCapability.Properties(settings.Namespace)
             }, attached), null, token);
     }
 
+    private static async Task<Message> ReceiveAsync(AmqpLink<ReceiverLink> receiver, CancellationToken token)
+    {
+        while (!receiver.Link.IsClosed)
+        {
+            var delivery = await receiver.Link.ReceiveAsync(TimeSpan.FromSeconds(20)).WaitAsync(token).ConfigureAwait(false);
+            if (delivery is not null)
+                return delivery;
+            // Keep the existing credit after an idle receive timeout.
+        }
+        throw new AmqpException(receiver.Link.Error ?? new Error(ErrorCode.DetachForced));
+    }
+
+    private static bool IsTransient(Exception error) =>
+        error is IOException or TimeoutException or SocketException or ObjectDisposedException
+        || error is AmqpException amqp && AmqpTransferException.ErrorCondition(amqp) is
+            "amqp:connection:forced" or "amqp:link:detach-forced" or "amqp:resource-limit-exceeded" or "amqp:internal-error";
+
     private LeasedMessage Decode(Message packet)
     {
-        var wire = SpoolAmqpConsumer.Decode(packet, target);
         try
         {
+            if (packet.Properties is not { Subject: { } subject, ContentType: { } contentType } properties
+                || properties.GetMessageId() is not ulong id || id == 0
+                || packet.BodySection is not Data { Binary: { } payload })
+                throw new JsonException();
+
+            var headers = new List<MessageHeader>();
+            if (packet.ApplicationProperties is { } applicationProperties)
+            {
+                foreach (var entry in applicationProperties.Map)
+                {
+                    if (entry.Key is not string name || entry.Value is not string value)
+                        throw new JsonException();
+                    headers.Add(new MessageHeader(name, value));
+                }
+            }
+
             var lease = new LeaseDto
             {
                 Token = Required<string>(packet, "x-opt-spool-lease-token"),
@@ -125,10 +155,10 @@ internal sealed class AmqpSdkConsumer(AmqpConnection connection, SpoolTransportS
                 null => null,
                 _ => throw new JsonException()
             };
-            var message = new BrokerMessage(wire.MessageId, originalTarget, wire.Subject, wire.ContentType, wire.Payload,
-                wire.Headers, wire.CorrelationId, deduplicationKey, ttl,
-                WireValue.Time(Required<long>(packet, "x-opt-spool-accepted-at")));
-            return new(target, lease, WireValue.Attempts(wire.AttemptCount), message);
+            var message = new BrokerMessage(WireValue.Id(id.ToString(CultureInfo.InvariantCulture)), originalTarget,
+                subject, contentType, payload.ToArray(), headers.AsReadOnly(), properties.GetCorrelationId() as string,
+                deduplicationKey, ttl, WireValue.Time(Required<long>(packet, "x-opt-spool-accepted-at")));
+            return new(target, lease, WireValue.Attempts((ulong)(packet.Header?.DeliveryCount ?? 0) + 1), message);
         }
         catch (JsonException)
         {

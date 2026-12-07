@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Spool.Client.Amqp;
 using Spool.Client.Protocol;
 
 namespace Spool.Client;
@@ -20,7 +21,7 @@ public static class ServiceCollectionExtensions
     public static SpoolBuilder AddSpool(this IServiceCollection services, IConfiguration configuration)
     {
         ArgumentNullException.ThrowIfNull(configuration);
-        return services.AddSpool(options =>
+        var builder = services.AddSpool(options =>
         {
             options.Transport = configuration["Transport"]?.ToLowerInvariant() switch
             {
@@ -37,6 +38,14 @@ public static class ServiceCollectionExtensions
             if (configuration["Namespace"] is { } scope)
                 options.Namespace = scope;
         });
+        if (configuration["ApiKey"] is { } defaultKey)
+            builder.UseApiKey(defaultKey);
+        if (configuration["PublisherApiKey"] is { } publisherKey)
+            builder.UsePublisherApiKey(publisherKey);
+        foreach (var worker in configuration.GetSection("WorkerApiKeys").GetChildren())
+            builder.UseConsumerApiKey(worker.Key, worker.Value
+                ?? throw new ArgumentException("Each Spool:WorkerApiKeys entry must be an API key."));
+        return builder;
     }
 
     private static Uri ParseOrigin(string value, string setting) =>
@@ -54,25 +63,20 @@ public static class ServiceCollectionExtensions
         var options = new SpoolOptions();
         configure(options);
         var settings = SpoolTransportSettings.Validate(options);
-        if (settings.Transport == SpoolTransport.Amqp
-            && !services.Any(service => service.ServiceType == typeof(IAmqpSdkTransport)))
-            throw new InvalidOperationException("Install Spool.Client.Amqp and register AddSpoolAmqp() before AddSpool().");
-
         HttpResources.AddClients(services);
         services.TryAddSingleton(TimeProvider.System);
         if (settings.Transport == SpoolTransport.Http)
         {
             services.AddSingleton<ISpoolClient>(provider =>
                 settings.HttpClient(provider, SpoolBuilder.PublisherCredential(provider)));
-            services.AddSingleton<MessagePublisher>();
+            services.AddSingleton(provider => new MessagePublisher(provider.GetRequiredService<ISpoolClient>()));
         }
         else
         {
-            services.AddSingleton<IAmqpSdkPublisher>(provider =>
-                provider.GetRequiredService<IAmqpSdkTransport>()
-                    .CreatePublisher(settings, SpoolBuilder.PublisherCredential(provider), provider));
-            services.AddSingleton(provider =>
-                new MessagePublisher(provider.GetRequiredService<IAmqpSdkPublisher>().PublishAsync));
+            services.TryAddSingleton<AmqpTransport>(_ => new());
+            services.AddSingleton(provider => provider.GetRequiredService<AmqpTransport>()
+                .CreatePublisher(settings, SpoolBuilder.PublisherCredential(provider), provider));
+            services.AddSingleton(provider => new MessagePublisher(provider.GetRequiredService<AmqpPublisher>().PublishAsync));
         }
         return new SpoolBuilder(services, settings);
     }
@@ -111,13 +115,6 @@ public sealed class SpoolBuilder
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         return UseRoleCredentials(name, credentials);
-    }
-
-    public SpoolBuilder UseAdministration(string bootstrapToken)
-    {
-        if (_settings.Transport == SpoolTransport.Amqp)
-            throw new InvalidOperationException("Register the HTTP management origin and credentials explicitly for AMQP.");
-        return UseAdministration(_settings.Address, new BootstrapCredentialProvider(bootstrapToken));
     }
 
     /// <summary>Registers a client using a management origin and credentials independent of the messaging client.</summary>
@@ -167,7 +164,7 @@ public sealed class SpoolBuilder
         Func<MessageContext<T>, CancellationToken, Task> handler, CancellationToken stoppingToken)
     {
         if (_settings.Transport == SpoolTransport.Amqp)
-            return provider.GetRequiredService<IAmqpSdkTransport>().RunConsumerAsync(_settings,
+            return provider.GetRequiredService<AmqpTransport>().RunConsumerAsync(_settings,
                 WorkerCredential(provider, options), target, options, provider, handler, stoppingToken);
 
         var client = options.CredentialName is null && provider.GetKeyedService<ICredentialProvider>(PublisherKey) is null

@@ -13,15 +13,15 @@ public sealed partial class BrokerIntegrationTests
 {
     [AmqpFact]
     [Trait("Category", "Integration")]
-    public async Task Shared_sdk_switches_transport_with_pending_work_and_receipts()
+    public async Task Sdk_switches_transport_with_pending_work_and_receipts()
     {
         await using var environment = await StartAmqpBrokerAsync();
         var (broker, scratch, certificate, port, _, _) = environment;
         var (producer, worker, policy, factory) = await ConfigureAmqpBrokerAsync(scratch, environment.Control, certificate);
         var http = broker.Address;
         var amqp = new Uri($"amqps://127.0.0.1:{port}");
-        await using var httpApp = BuildSharedApplication("Http", http, null, factory, producer.Secret, worker.Secret);
-        await using var amqpApp = BuildSharedApplication("Amqp", amqp, http, factory, producer.Secret, worker.Secret);
+        await using var httpApp = BuildApplication("Http", http, null, factory, producer.Secret, worker.Secret);
+        await using var amqpApp = BuildApplication("Amqp", amqp, http, factory, producer.Secret, worker.Secret);
         var httpPublisher = httpApp.GetRequiredService<MessagePublisher>();
         var amqpPublisher = amqpApp.GetRequiredService<MessagePublisher>();
         var target = PublishTarget.Queue("jobs");
@@ -31,33 +31,33 @@ public sealed partial class BrokerIntegrationTests
 
         var options = new PublishOptions
         {
-            DeduplicationKey = "shared-switch",
-            CorrelationId = "shared-budget",
+            DeduplicationKey = "transport-switch",
+            CorrelationId = "transport-budget",
             TimeToLive = TimeSpan.FromMinutes(2),
-            Headers = [new MessageHeader("x-origin", "shared-test")]
+            Headers = [new MessageHeader("x-origin", "transport-test")]
         };
-        var first = await httpPublisher.PublishJsonAsync(target, "job.queued", new SharedJob(1), options);
-        var replay = await amqpPublisher.PublishJsonAsync(target, "job.queued", new SharedJob(1), options);
+        var first = await httpPublisher.PublishJsonAsync(target, "job.queued", new TestJob(1), options);
+        var replay = await amqpPublisher.PublishJsonAsync(target, "job.queued", new TestJob(1), options);
         Assert.Equal(first with { Outcome = PublishOutcome.Existing }, replay);
         await Assert.ThrowsAsync<SpoolDeduplicationConflictException>(() =>
-            amqpPublisher.PublishJsonAsync(target, "job.queued", new SharedJob(2), options));
+            amqpPublisher.PublishJsonAsync(target, "job.queued", new TestJob(2), options));
 
         foreach (var publisher in new[] { httpPublisher, amqpPublisher })
         {
-            var fanout = await publisher.PublishJsonAsync(topic, "job.queued", new SharedJob(3));
+            var fanout = await publisher.PublishJsonAsync(topic, "job.queued", new TestJob(3));
             Assert.Equal(PublishOutcome.Created, fanout.Outcome);
             Assert.Equal(2, fanout.DeliveryCount);
             var unmatched = await Assert.ThrowsAsync<SpoolApiException>(() =>
-                publisher.PublishJsonAsync(topic, "skip.queued", new SharedJob(4)));
+                publisher.PublishJsonAsync(topic, "skip.queued", new TestJob(4)));
             Assert.Equal("no_matching_subscriptions", unmatched.ErrorCode);
             Assert.Equal(SpoolFailureOutcome.Rejected, unmatched.Outcome);
         }
 
-        Assert.Equal(1, (await amqpPublisher.PublishJsonAsync(secondTopic, "job.metrics", new SharedJob(5))).DeliveryCount);
-        Assert.Equal(2, (await amqpPublisher.PublishJsonAsync(topic, "job.report", new SharedJob(6))).DeliveryCount);
-        Assert.Equal(1, (await amqpPublisher.PublishJsonAsync(secondTopic, "job.metrics", new SharedJob(7))).DeliveryCount);
+        Assert.Equal(1, (await amqpPublisher.PublishJsonAsync(secondTopic, "job.metrics", new TestJob(5))).DeliveryCount);
+        Assert.Equal(2, (await amqpPublisher.PublishJsonAsync(topic, "job.report", new TestJob(6))).DeliveryCount);
+        Assert.Equal(1, (await amqpPublisher.PublishJsonAsync(secondTopic, "job.metrics", new TestJob(7))).DeliveryCount);
 
-        var amqpSeen = amqpApp.GetRequiredService<SharedObservations>();
+        var amqpSeen = amqpApp.GetRequiredService<Observations>();
         var amqpServices = amqpApp.GetServices<IHostedService>().ToArray();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(35));
         foreach (var service in amqpServices)
@@ -65,22 +65,22 @@ public sealed partial class BrokerIntegrationTests
 
         var retry = await ReadJobAsync(amqpSeen, 1, 2, deadline.Token);
         Assert.Equal(first.MessageId, retry.MessageId);
-        Assert.Equal("shared-budget", retry.CorrelationId);
-        Assert.Equal("shared-switch", retry.DeduplicationKey);
+        Assert.Equal("transport-budget", retry.CorrelationId);
+        Assert.Equal("transport-switch", retry.DeduplicationKey);
         Assert.Equal(first.AcceptedAt, retry.AcceptedAt);
         Assert.Equal(TimeSpan.FromMinutes(2), retry.TimeToLive);
-        Assert.Equal(new MessageHeader("x-origin", "shared-test"), Assert.Single(retry.Headers));
+        Assert.Equal(new MessageHeader("x-origin", "transport-test"), Assert.Single(retry.Headers));
         await WaitForCompletionAsync(db, retry.DeliveryId, deadline.Token);
 
         await environment.Control("policy", "apply", "--file", policy);
-        var afterUpdate = await amqpPublisher.PublishJsonAsync(target, "job.reconnected", new SharedJob(8),
-            new PublishOptions { DeduplicationKey = "shared-reconnect" }, deadline.Token);
+        var afterUpdate = await amqpPublisher.PublishJsonAsync(target, "job.reconnected", new TestJob(8),
+            new PublishOptions { DeduplicationKey = "transport-reconnect" }, deadline.Token);
         var reconnected = await ReadJobAsync(amqpSeen, 8, 1, deadline.Token);
         Assert.Equal(afterUpdate.MessageId, reconnected.MessageId);
         await WaitForCompletionAsync(db, reconnected.DeliveryId, deadline.Token);
 
         // A running handler drains while the service stops accepting new transfers.
-        await amqpPublisher.PublishJsonAsync(target, "job.draining", new SharedJob(9), cancellationToken: deadline.Token);
+        await amqpPublisher.PublishJsonAsync(target, "job.draining", new TestJob(9), cancellationToken: deadline.Token);
         var draining = await ReadJobAsync(amqpSeen, 9, 1, deadline.Token);
         var stopped = Task.WhenAll(amqpServices.Select(service => service.StopAsync(deadline.Token)));
         Assert.False(stopped.IsCompleted);
@@ -94,7 +94,7 @@ public sealed partial class BrokerIntegrationTests
         var httpServices = httpApp.GetServices<IHostedService>().ToArray();
         foreach (var service in httpServices)
             await service.StartAsync(deadline.Token);
-        var received = await ReadJobAsync(httpApp.GetRequiredService<SharedObservations>(), 10, 1, deadline.Token);
+        var received = await ReadJobAsync(httpApp.GetRequiredService<Observations>(), 10, 1, deadline.Token);
         Assert.Equal(raw.MessageId, received.MessageId);
         await WaitForCompletionAsync(db, received.DeliveryId, deadline.Token);
         await Task.WhenAll(httpServices.Select(service => service.StopAsync(deadline.Token)));
@@ -113,24 +113,29 @@ public sealed partial class BrokerIntegrationTests
         Assert.Equal("amqp_instance_mismatch", wrongInstance.ErrorCode);
 
         // No message reached the broker when registration, authority, or pairing failed.
-        await using var denied = BuildSharedApplication("Amqp", amqp, http, factory, ApiKey, worker.Secret);
+        await using var untrusted = BuildApplication("Amqp", amqp, http, null, producer.Secret, worker.Secret);
+        var tls = await Assert.ThrowsAsync<SpoolProtocolException>(() => untrusted.GetRequiredService<MessagePublisher>()
+            .PublishJsonAsync(target, "job.denied", new TestJob(11), cancellationToken: deadline.Token));
+        Assert.Equal(SpoolFailureOutcome.NotSubmitted, tls.Outcome);
+
+        await using var denied = BuildApplication("Amqp", amqp, http, factory, ApiKey, worker.Secret);
         var invalid = await Assert.ThrowsAnyAsync<SpoolException>(() => denied.GetRequiredService<MessagePublisher>()
-            .PublishJsonAsync(target, "job.denied", new SharedJob(11), cancellationToken: deadline.Token));
+            .PublishJsonAsync(target, "job.denied", new TestJob(11), cancellationToken: deadline.Token));
         Assert.Equal(SpoolFailureOutcome.NotSubmitted, invalid.Outcome);
-        await using var deniedHttp = BuildSharedApplication("Http", http, null, factory, ApiKey, worker.Secret);
+        await using var deniedHttp = BuildApplication("Http", http, null, factory, ApiKey, worker.Secret);
         await Assert.ThrowsAsync<SpoolAuthenticationException>(() => deniedHttp.GetRequiredService<MessagePublisher>()
-            .PublishJsonAsync(target, "job.denied", new SharedJob(11), cancellationToken: deadline.Token));
-        await using var wrongNamespace = BuildSharedApplication("Amqp", amqp, http, factory,
+            .PublishJsonAsync(target, "job.denied", new TestJob(11), cancellationToken: deadline.Token));
+        await using var wrongNamespace = BuildApplication("Amqp", amqp, http, factory,
             producer.Secret, worker.Secret, scope: "other");
         var mismatch = await Assert.ThrowsAnyAsync<SpoolException>(() => wrongNamespace.GetRequiredService<MessagePublisher>()
-            .PublishJsonAsync(target, "job.denied", new SharedJob(11), cancellationToken: deadline.Token));
+            .PublishJsonAsync(target, "job.denied", new TestJob(11), cancellationToken: deadline.Token));
         Assert.Equal(SpoolFailureOutcome.NotSubmitted, mismatch.Outcome);
 
         await using var unpaired = await StartAmqpBrokerAsync();
-        await using var wrongControl = BuildSharedApplication("Amqp", amqp, unpaired.Broker.Address,
+        await using var wrongControl = BuildApplication("Amqp", amqp, unpaired.Broker.Address,
             factory, producer.Secret, worker.Secret);
         var unreachable = await Assert.ThrowsAsync<SpoolProtocolException>(() => wrongControl.GetRequiredService<MessagePublisher>()
-            .PublishJsonAsync(target, "job.denied", new SharedJob(11), cancellationToken: deadline.Token));
+            .PublishJsonAsync(target, "job.denied", new TestJob(11), cancellationToken: deadline.Token));
         Assert.Equal(SpoolFailureOutcome.NotSubmitted, unreachable.Outcome);
         Assert.Equal("0", (await RunCommandAsync("sqlite3", "-readonly", db,
             "SELECT count(*) FROM messages WHERE subject = 'job.denied'")).Trim());
@@ -141,7 +146,7 @@ public sealed partial class BrokerIntegrationTests
             BEGIN SELECT RAISE(ABORT, 'receipt write failure'); END;
             """);
         var rolledBack = await Assert.ThrowsAsync<SpoolProtocolException>(() =>
-            amqpPublisher.PublishJsonAsync(topic, "job.receipt-failure", new SharedJob(12), cancellationToken: deadline.Token));
+            amqpPublisher.PublishJsonAsync(topic, "job.receipt-failure", new TestJob(12), cancellationToken: deadline.Token));
         Assert.Equal(SpoolFailureOutcome.Unknown, rolledBack.Outcome);
         Assert.Equal("0", (await RunCommandAsync("sqlite3", "-readonly", db,
             "SELECT count(*) FROM messages WHERE subject = 'job.receipt-failure'")).Trim());
@@ -149,24 +154,32 @@ public sealed partial class BrokerIntegrationTests
 
     [Rc4Fact]
     [Trait("Category", "Compatibility")]
-    public async Task Rc4_allows_raw_amqp_but_rejects_shared_publishes_before_submission()
+    public async Task Rc4_supports_native_amqp_and_rejects_unavailable_sdk_capability_before_submission()
     {
         await using var environment = await StartAmqpBrokerAsync(Environment.GetEnvironmentVariable("SPOOL_RC4_INTEGRATION_BINARY"));
         var (broker, scratch, certificate, port, _, _) = environment;
         var (publisher, worker, _, factory) = await ConfigureAmqpBrokerAsync(scratch, environment.Control, certificate);
         var origin = new Uri($"amqps://127.0.0.1:{port}");
-        await using var app = BuildSharedApplication("Amqp", origin, broker.Address, factory, publisher.Secret, worker.Secret);
+        await using var app = BuildApplication("Amqp", origin, broker.Address, factory, publisher.Secret, worker.Secret);
         var error = await Assert.ThrowsAsync<SpoolProtocolException>(() => app.GetRequiredService<MessagePublisher>()
-            .PublishJsonAsync(PublishTarget.Queue("jobs"), "job.shared", new SharedJob(1)));
+            .PublishJsonAsync(PublishTarget.Queue("jobs"), "job.sdk", new TestJob(1)));
         Assert.Equal(SpoolFailureOutcome.NotSubmitted, error.Outcome);
-        Assert.Contains("does not support shared SDK", error.Message);
+        Assert.Contains("does not support the AMQP receipt and settlement capability", error.Message);
 
-        await using var raw = new SpoolAmqpPublisher(origin, new ApiKeyCredentialProvider(publisher.Secret), factory);
-        await raw.PublishAsync(Publication());
-        var client = new SpoolClient(broker.Address, "demo", new ApiKeyCredentialProvider(worker.Secret));
-        var delivery = Assert.Single(await client.ReceiveAsync(Queue, new()));
-        await client.CompleteAsync(delivery.Lease);
-        Assert.Empty(await client.ReceiveAsync(Queue, new()));
+        var address = new global::Amqp.Address("127.0.0.1", port, "spool", publisher.Secret, "/", "amqps");
+        using var timeout = new CancellationTokenSource(AmqpTimeout);
+        var connection = await factory.CreateAsync(address, timeout.Token);
+        try
+        {
+            var sender = new global::Amqp.SenderLink(new global::Amqp.Session(connection), "test-publisher", "queue:jobs");
+            using var packet = BinaryMessage();
+            await sender.SendAsync(packet, AmqpTimeout);
+            var client = new SpoolClient(broker.Address, "demo", new ApiKeyCredentialProvider(worker.Secret));
+            var delivery = Assert.Single(await client.ReceiveAsync(Queue, new()));
+            await client.CompleteAsync(delivery.Lease);
+            Assert.Empty(await client.ReceiveAsync(Queue, new()));
+        }
+        finally { await connection.CloseAsync(AmqpTimeout); }
     }
 
     private sealed class Rc4FactAttribute : FactAttribute
@@ -180,7 +193,7 @@ public sealed partial class BrokerIntegrationTests
     }
 
     [Fact]
-    public void Shared_sdk_validates_transport_and_work_budget_on_registration()
+    public void Sdk_validates_transport_and_work_budget_on_registration()
     {
         var services = new ServiceCollection();
         var amqp = new Uri("amqps://broker.example.test:5671");
@@ -191,8 +204,6 @@ public sealed partial class BrokerIntegrationTests
             settings.BaseAddress = amqp;
             settings.AmqpControlAddress = control;
         }
-        Assert.Throws<InvalidOperationException>(() => services.AddSpool(Configure));
-        services.AddSpoolAmqp();
         Assert.Throws<ArgumentException>(() => services.AddSpool(settings =>
         {
             Configure(settings);
@@ -204,17 +215,17 @@ public sealed partial class BrokerIntegrationTests
             settings.BaseAddress = new Uri("amqp://broker.example.test");
         }));
         var builder = services.AddSpool(Configure);
-        Assert.Throws<ArgumentException>(() => builder.AddConsumer<SharedJob, SharedHandler>(Queue,
+        Assert.Throws<ArgumentException>(() => builder.AddConsumer<TestJob, TestHandler>(Queue,
             options => options.MaxProcessingDuration = TimeSpan.FromSeconds(26)));
-        Assert.Throws<ArgumentException>(() => builder.AddConsumer<SharedJob, SharedHandler>(Queue,
+        Assert.Throws<ArgumentException>(() => builder.AddConsumer<TestJob, TestHandler>(Queue,
             options => options.LeaseRenewalInterval = TimeSpan.FromSeconds(2)));
-        Assert.Throws<ArgumentException>(() => builder.AddConsumer<SharedJob, SharedHandler>(Queue,
+        Assert.Throws<ArgumentException>(() => builder.AddConsumer<TestJob, TestHandler>(Queue,
             options => options.MaxConcurrency = 2));
-        Assert.Throws<InvalidOperationException>(() => builder.AddConsumer<SharedJob, SharedHandler>(Queue,
+        Assert.Throws<InvalidOperationException>(() => builder.AddConsumer<TestJob, TestHandler>(Queue,
             options => options.CredentialName = "missing"));
     }
 
-    private static ServiceProvider BuildSharedApplication(string transport, Uri address, Uri? control, AmqpFactory factory,
+    private static ServiceProvider BuildApplication(string transport, Uri address, Uri? control, AmqpFactory? factory,
         string publisherKey, string workerKey, string scope = "demo")
     {
         var configuration = new ConfigurationManager();
@@ -223,18 +234,19 @@ public sealed partial class BrokerIntegrationTests
         configuration["AmqpControlAddress"] = control?.AbsoluteUri;
         configuration["Namespace"] = scope;
         var services = new ServiceCollection();
-        services.AddSingleton<SharedObservations>();
-        services.AddSpoolAmqp(() => factory);
+        services.AddSingleton<Observations>();
+        if (factory is not null)
+            services.AddSingleton(new AmqpTransport(() => factory));
+        configuration["PublisherApiKey"] = publisherKey;
+        configuration["WorkerApiKeys:worker"] = workerKey;
         services.AddSpool(configuration)
-            .UsePublisherApiKey(publisherKey)
-            .UseConsumerApiKey("worker", workerKey)
-            .AddConsumer<SharedJob, SharedHandler>(DeliveryTarget.Queue("jobs"), options => options.CredentialName = "worker")
-            .AddConsumer<SharedJob, SharedHandler>(DeliveryTarget.Subscription("events", "audit"),
+            .AddConsumer<TestJob, TestHandler>(DeliveryTarget.Queue("jobs"), options => options.CredentialName = "worker")
+            .AddConsumer<TestJob, TestHandler>(DeliveryTarget.Subscription("events", "audit"),
                 options => options.CredentialName = "worker");
         return services.BuildServiceProvider();
     }
 
-    private static async Task<MessageContext<SharedJob>> ReadJobAsync(SharedObservations seen,
+    private static async Task<MessageContext<TestJob>> ReadJobAsync(Observations seen,
         int job, ulong attempt, CancellationToken token)
     {
         while (true)
@@ -252,17 +264,17 @@ public sealed partial class BrokerIntegrationTests
             await Task.Delay(TimeSpan.FromMilliseconds(50), token);
     }
 
-    internal sealed record SharedJob(int Id);
+    internal sealed record TestJob(int Id);
 
-    internal sealed class SharedObservations
+    internal sealed class Observations
     {
-        internal Channel<MessageContext<SharedJob>> Deliveries { get; } = Channel.CreateUnbounded<MessageContext<SharedJob>>();
+        internal Channel<MessageContext<TestJob>> Deliveries { get; } = Channel.CreateUnbounded<MessageContext<TestJob>>();
         internal TaskCompletionSource ReleaseDrain { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
-    internal sealed class SharedHandler(SharedObservations observations) : IMessageHandler<SharedJob>
+    internal sealed class TestHandler(Observations observations) : IMessageHandler<TestJob>
     {
-        public async Task HandleAsync(MessageContext<SharedJob> context, CancellationToken cancellationToken)
+        public async Task HandleAsync(MessageContext<TestJob> context, CancellationToken cancellationToken)
         {
             await observations.Deliveries.Writer.WriteAsync(context, cancellationToken);
             if (context.Payload.Id == 1 && context.AttemptCount == 1)

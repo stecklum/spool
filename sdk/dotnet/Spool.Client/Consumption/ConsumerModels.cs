@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace Spool.Client;
 
 public sealed class ConsumerOptions
@@ -49,6 +51,14 @@ public sealed class MessageContext<T>
         DeduplicationKey = delivery.Message.DeduplicationKey;
         TimeToLive = delivery.Message.TimeToLive;
         AcceptedAt = delivery.Message.AcceptedAt;
+    }
+
+    internal static MessageContext<T> Decode(LeasedMessage delivery)
+    {
+        var payload = typeof(T) == typeof(ReadOnlyMemory<byte>)
+            ? (T)(object)delivery.Message.Payload
+            : JsonSerializer.Deserialize<T>(delivery.Message.Payload.Span, MessageJson.Options) ?? throw new JsonException();
+        return new(delivery.Lease.Namespace, delivery, payload);
     }
 
     public string Namespace { get; }

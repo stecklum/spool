@@ -79,4 +79,4 @@ Broker-generated API errors have the shape `{"code":"lease_lost","message":"The 
 | 500 | `internal_error`. Check broker logs and consider whether a submitted write's result is unknown. |
 | 503 | `broker_unavailable`, `broker_shutting_down`, `identity_provider_unavailable`, `access_changed`. An `access_changed` response confirms the request was rejected because the access policy changed during that request. A new request is evaluated against the current policy. |
 
-If a connection drops after submitting a mutation, interpret the result conservatively. Replay a deduplicated publish with the original content and key. For receive and settlement, allow lease recovery and make processing idempotent. [SDK outcome model](dotnet-sdk.md#failures-and-retry)
+If a connection drops after submitting a mutation, interpret the result conservatively. Replay a deduplicated publish with the original content and key. For receive and settlement, allow lease recovery and make processing idempotent. [SDK outcome model](dotnet-sdk.md#publishing-and-retry)

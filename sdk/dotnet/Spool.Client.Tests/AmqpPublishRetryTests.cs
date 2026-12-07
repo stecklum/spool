@@ -26,7 +26,7 @@ public sealed class AmqpPublishRetryTests
             {
                 original[0] = 0;
                 headers[0] = new("x-test", "after");
-                throw new SpoolAmqpException("Lost acceptance.", SpoolFailureOutcome.Unknown);
+                throw new AmqpTransferException("Lost acceptance.", SpoolFailureOutcome.Unknown);
             }
             return Task.FromResult(Guid.NewGuid());
         }, (_, id, _) =>
@@ -83,7 +83,7 @@ public sealed class AmqpPublishRetryTests
         {
             sends++;
             cancel.Cancel();
-            return submitted ? Task.FromException<Guid>(new SpoolAmqpPublishCanceledException(token)) : Task.FromCanceled<Guid>(token);
+            return submitted ? Task.FromException<Guid>(new AmqpTransferCanceledException(token)) : Task.FromCanceled<Guid>(token);
         }, (_, _, _) => throw new InvalidOperationException());
         var error = await Assert.ThrowsAsync<SpoolOperationCanceledException>(() =>
             publisher.PublishAsync(Publication("retry-key"), cancel.Token));
@@ -91,7 +91,7 @@ public sealed class AmqpPublishRetryTests
         Assert.Equal(1, sends);
     }
 
-    private static AmqpSdkPublisher Adapter(Func<PublishMessage, Guid, CancellationToken, Task<Guid>> send,
+    private static AmqpPublisher Adapter(Func<PublishMessage, Guid, CancellationToken, Task<Guid>> send,
         Func<Guid, Guid, CancellationToken, Task<PublishReceipt>> read) =>
         new(send, read, () => ValueTask.CompletedTask, TimeProvider.System, NullLogger.Instance);
 }

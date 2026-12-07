@@ -2,9 +2,9 @@ using global::Amqp;
 
 namespace Spool.Client.Amqp;
 
-public sealed class SpoolAmqpException : Exception
+internal sealed class AmqpTransferException : Exception
 {
-    internal SpoolAmqpException(string message, SpoolFailureOutcome outcome, string? condition = null, string? description = null)
+    internal AmqpTransferException(string message, SpoolFailureOutcome outcome, string? condition = null, string? description = null)
         : base(message)
     {
         Outcome = outcome;
@@ -24,9 +24,9 @@ public sealed class SpoolAmqpException : Exception
     internal static string? ErrorCondition(AmqpException error) => error.Error?.Condition?.ToString();
 }
 
-public sealed class SpoolAmqpPublishCanceledException : OperationCanceledException
+internal sealed class AmqpTransferCanceledException : OperationCanceledException
 {
-    internal SpoolAmqpPublishCanceledException(CancellationToken token)
+    internal AmqpTransferCanceledException(CancellationToken token)
         : base("AMQP publish was cancelled after submission. The broker outcome is unknown.", token) { }
 
     public SpoolFailureOutcome Outcome => SpoolFailureOutcome.Unknown;

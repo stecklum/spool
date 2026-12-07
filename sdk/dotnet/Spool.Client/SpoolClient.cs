@@ -4,7 +4,7 @@ using Spool.Client.Protocol;
 
 namespace Spool.Client;
 
-public interface ISpoolClient
+internal interface ISpoolClient
 {
     Task<PublishReceipt> PublishAsync(PublishMessage message, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<LeasedMessage>> ReceiveAsync(DeliveryTarget target, ReceiveOptions options,
@@ -16,7 +16,7 @@ public interface ISpoolClient
     Task AbandonAsync(LeaseHandle lease, CancellationToken cancellationToken = default);
 }
 
-public sealed class SpoolClient : ISpoolClient
+internal sealed class SpoolClient : ISpoolClient
 {
     private static readonly TimeSpan SettlementBudget = TimeSpan.FromSeconds(5);
     private static readonly SettlementOperation<bool> CompleteSettlement = new("complete", ReadNoContent);

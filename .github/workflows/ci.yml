@@ -61,8 +61,8 @@ jobs:
           SPOOL_INTEGRATION_BINARY="$PWD/target/debug/spool" \
             SPOOL_AMQP_INTEGRATION_BINARY="$PWD/target/debug/spool" \
             dotnet test sdk/dotnet/Spool.Client.Tests --configuration Release
-      - name: Build the shared SDK example
-        run: dotnet build sdk/dotnet/examples/SharedTransport --configuration Release
+      - name: Build the SDK worker example
+        run: dotnet build sdk/dotnet/examples/Worker --configuration Release
 
   console:
     name: Broker console

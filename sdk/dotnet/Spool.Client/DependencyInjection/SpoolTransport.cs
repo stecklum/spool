@@ -41,17 +41,3 @@ internal sealed record SpoolTransportSettings(SpoolTransport Transport, Uri Addr
         new(ControlAddress ?? Address, Namespace, credential, services.GetRequiredService<IHttpClientFactory>(),
             services.GetRequiredService<TimeProvider>());
 }
-
-internal interface IAmqpSdkTransport
-{
-    IAmqpSdkPublisher CreatePublisher(SpoolTransportSettings settings, ICredentialProvider credential, IServiceProvider services);
-
-    Task RunConsumerAsync<T>(SpoolTransportSettings settings, ICredentialProvider credential, DeliveryTarget target,
-        ConsumerOptions options, IServiceProvider services, Func<MessageContext<T>, CancellationToken, Task> handler,
-        CancellationToken stoppingToken);
-}
-
-internal interface IAmqpSdkPublisher : IAsyncDisposable
-{
-    Task<PublishReceipt> PublishAsync(PublishMessage message, CancellationToken cancellationToken);
-}

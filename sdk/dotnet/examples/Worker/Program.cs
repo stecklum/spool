@@ -1,9 +1,7 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
-using Microsoft.Extensions.Logging;
 using Spool.Client;
-using Spool.Client.Amqp;
 
 string profile = args.FirstOrDefault() ?? "http";
 if (profile is not ("http" or "amqp"))
@@ -15,40 +13,43 @@ var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
 });
 builder.Configuration.AddJsonFile($"appsettings.{profile}.json").AddEnvironmentVariables();
 
-var settings = builder.Configuration.GetSection("Spool");
-string Require(string key) => settings[key] ?? throw new InvalidOperationException($"Set Spool__{key}.");
-builder.Services.AddSpoolAmqp();
-builder.Services.AddSpool(settings)
-    .UsePublisherApiKey(Require("PublisherApiKey"))
-    .UseConsumerApiKey("jobs", Require("WorkerApiKey"))
+var demo = new DemoJob(Guid.NewGuid());
+builder.Services.AddSingleton(demo);
+builder.Services.AddSpool(builder.Configuration.GetSection("Spool"))
     .AddConsumer<Job, JobHandler>(DeliveryTarget.Queue("jobs"), options => options.CredentialName = "jobs");
 
 var host = builder.Build();
 await using var disposal = (IAsyncDisposable)host;
-var lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
 await host.StartAsync();
 try
 {
     var publisher = host.Services.GetRequiredService<MessagePublisher>();
-    var job = new Job(Guid.NewGuid());
-    var receipt = await publisher.PublishJsonAsync(PublishTarget.Queue("jobs"), "jobs.requested", job,
-        new PublishOptions { DeduplicationKey = job.Id.ToString("D") }, lifetime.ApplicationStopping);
+    var receipt = await publisher.PublishJsonAsync(PublishTarget.Queue("jobs"), "jobs.requested", new Job(demo.Id),
+        new PublishOptions { DeduplicationKey = demo.Id.ToString("D") });
     Console.WriteLine($"{receipt.Outcome} message {receipt.MessageId} with {receipt.DeliveryCount} delivery");
-    await host.WaitForShutdownAsync();
+    var messageId = await demo.Handled.Task.WaitAsync(TimeSpan.FromSeconds(20));
+    if (messageId != receipt.MessageId)
+        throw new InvalidOperationException("The handler saw a different message ID.");
+    Console.WriteLine($"Handled message {messageId}");
 }
-catch
+finally
 {
     await host.StopAsync();
-    throw;
 }
 
 internal sealed record Job(Guid Id);
-internal sealed class JobHandler(ILogger<JobHandler> logger) : IMessageHandler<Job>
+internal sealed record DemoJob(Guid Id)
+{
+    internal TaskCompletionSource<string> Handled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+}
+
+internal sealed class JobHandler(DemoJob demo) : IMessageHandler<Job>
 {
     public Task HandleAsync(MessageContext<Job> context, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        logger.LogInformation("Handled demo job {JobId} on attempt {Attempt}", context.Payload.Id, context.AttemptCount);
+        if (context.Payload.Id == demo.Id)
+            demo.Handled.TrySetResult(context.MessageId);
         return Task.CompletedTask;
     }
 }
