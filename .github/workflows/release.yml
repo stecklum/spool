@@ -88,25 +88,15 @@ jobs:
           fi
           printf 'commit=%s\ntag=%s\nrelease_id=%s\n' "$commit" "$tag" "$release_id" >> "$GITHUB_OUTPUT"
 
-  candidate:
-    name: Build and verify candidate
+  package:
+    name: Build Spool.Client package
     needs: source
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux/amd64
-            runner: ubuntu-24.04
-          - platform: linux/arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     env:
-      TARGET_PLATFORM: ${{ matrix.platform }}
       DOTNET_NOLOGO: "true"
+    outputs:
+      version: ${{ steps.pack.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -115,16 +105,13 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
-      - name: Confirm platform and release inputs
-        id: release
+      - name: Validate release version and pack Spool.Client
+        id: pack
+        shell: bash
         env:
           SOURCE_COMMIT: ${{ needs.source.outputs.commit }}
           RELEASE_TAG: ${{ needs.source.outputs.tag }}
         run: |
-          case "$TARGET_PLATFORM:$(uname -m)" in
-            linux/amd64:x86_64|linux/arm64:aarch64) ;;
-            *) printf 'Unexpected runner architecture for %s\n' "$TARGET_PLATFORM" >&2; exit 1 ;;
-          esac
           test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
           version=$(cargo metadata --locked --no-deps --format-version 1 |
             jq -er '.packages[] | select(.name == "spool") | .version')
@@ -142,19 +129,67 @@ jobs:
               "$RELEASE_TAG" "$version" "$version" >&2
             exit 1
           fi
+          dotnet pack sdk/dotnet/Spool.Client/Spool.Client.csproj \
+            --configuration Release --output artifacts/nuget -p:PackageVersion="$version" \
+            -p:ContinuousIntegrationBuild=true
+          test -s "artifacts/nuget/Spool.Client.$version.nupkg"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Upload the SDK candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-sdk
+          path: artifacts/nuget/Spool.Client.${{ steps.pack.outputs.version }}.nupkg
+          if-no-files-found: error
+          compression-level: 0
+
+  candidate:
+    name: Build and verify candidate
+    needs: [source, package]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET_PLATFORM: ${{ matrix.platform }}
+      DOTNET_NOLOGO: "true"
+      SPOOL_VERSION: ${{ needs.package.outputs.version }}
+      SPOOL_IMAGE: spool:${{ needs.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - name: Confirm platform and source commit
+        id: release
+        env:
+          SOURCE_COMMIT: ${{ needs.source.outputs.commit }}
+        run: |
+          case "$TARGET_PLATFORM:$(uname -m)" in
+            linux/amd64:x86_64|linux/arm64:aarch64) ;;
+            *) printf 'Unexpected runner architecture for %s\n' "$TARGET_PLATFORM" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
           printf 'arch=%s\n' "${TARGET_PLATFORM#linux/}" >> "$GITHUB_OUTPUT"
-          printf 'SPOOL_VERSION=%s\nSPOOL_IMAGE=spool:%s\n' "$version" "$version" >> "$GITHUB_ENV"
-          mkdir -p artifacts/{reports,nuget}
+          mkdir -p artifacts/reports
+      - name: Download the SDK candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate-sdk
+          path: artifacts/nuget
       - name: Build the release broker for SDK integration
         run: cargo build --release --locked --features experimental-amqp 2>&1 | tee artifacts/reports/rust-release-build.log
-      - name: Pack Spool.Client
-        run: |
-          {
-            dotnet pack sdk/dotnet/Spool.Client/Spool.Client.csproj \
-              --configuration Release --output artifacts/nuget -p:PackageVersion="$SPOOL_VERSION" \
-              -p:ContinuousIntegrationBuild=true
-            test -s "artifacts/nuget/Spool.Client.$SPOOL_VERSION.nupkg"
-          } 2>&1 | tee artifacts/reports/nuget-pack.log
       - name: Run integration tests against the packed SDK
         run: |
           export NUGET_PACKAGES="$RUNNER_TEMP/spool-packages"
@@ -259,12 +294,12 @@ jobs:
           dotnet=$(dotnet --version)
           (
             cd artifacts
-            package="nuget/Spool.Client.$SPOOL_VERSION.nupkg"
-            sha256sum spool-image.tar.gz "$package" > SHA256SUMS
+            package_sha256=$(sha256sum "nuget/Spool.Client.$SPOOL_VERSION.nupkg" | cut -d ' ' -f 1)
+            sha256sum spool-image.tar.gz > SHA256SUMS
             {
               printf 'commit=%s\nbroker_version=%s\nsdk_version=%s\n' "$(git rev-parse HEAD)" "$SPOOL_VERSION" "$SPOOL_VERSION"
               printf 'platform=%s\nschema=%s\n' "$TARGET_PLATFORM" "$SPOOL_SCHEMA"
-              printf 'http_api=/v1\nimage=%s\nimage_id=%s\nnuget=%s\n' "$SPOOL_IMAGE" "$image_id" "$package"
+              printf 'http_api=/v1\nimage=%s\nimage_id=%s\nnuget_sha256=%s\n' "$SPOOL_IMAGE" "$image_id" "$package_sha256"
               printf 'rust=%s\ndotnet_sdk=%s\n' "$rust" "$dotnet"
               printf 'workflow_run=%s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
             } > release.txt
@@ -276,7 +311,6 @@ jobs:
           name: candidate-${{ steps.release.outputs.arch }}
           path: |
             artifacts/spool-image.tar.gz
-            artifacts/nuget/*.nupkg
             artifacts/SHA256SUMS
             artifacts/release.txt
           if-no-files-found: error
@@ -317,6 +351,9 @@ jobs:
         run: |
           version=${RELEASE_TAG#v}
           commit=$(git rev-parse HEAD)
+          package="candidates/candidate-sdk/Spool.Client.$version.nupkg"
+          test -s "$package"
+          package_sha256=$(sha256sum "$package" | cut -d ' ' -f 1)
           for arch in amd64 arm64; do
             (
               cd "candidates/candidate-$arch"
@@ -325,16 +362,18 @@ jobs:
               grep -Fxq "broker_version=$version" release.txt
               grep -Fxq "sdk_version=$version" release.txt
               grep -Fxq "platform=linux/$arch" release.txt
+              if ! grep -Fxq "nuget_sha256=$package_sha256" release.txt; then
+                printf 'The SDK package differs from the one tested on linux/%s.\n' "$arch" >&2
+                exit 1
+              fi
             )
           done
           schema=$(sed -n 's/^schema=//p' candidates/candidate-amd64/release.txt)
           [[ "$schema" =~ ^[1-9][0-9]*$ ]]
           grep -Fxq "schema=$schema" candidates/candidate-arm64/release.txt
-          package="candidates/candidate-amd64/nuget/Spool.Client.$version.nupkg"
-          test -s "$package"
           {
             printf 'version=%s\ncommit=%s\nschema=%s\n' "$version" "$commit" "$schema"
-            printf 'package=%s\npackage_sha256=%s\n' "$package" "$(sha256sum "$package" | cut -d ' ' -f 1)"
+            printf 'package=%s\npackage_sha256=%s\n' "$package" "$package_sha256"
           } >> "$GITHUB_OUTPUT"
       - name: Check for existing NuGet versions
         id: nuget-status
