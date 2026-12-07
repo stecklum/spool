@@ -113,73 +113,83 @@ internal sealed class AmqpPublisher(
             DeduplicationKey = message.DeduplicationKey,
             TimeToLive = message.TimeToLive
         };
-        bool uncertain = false;
-        Guid? acceptedReceipt = null;
         using var budget = new CancellationTokenSource(PublishBudget, time);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, budget.Token);
         var token = linked.Token;
+        var accepted = await SubmitAsync(snapshot, cancellationToken, token).ConfigureAwait(false);
+        return await ReadAcceptedReceiptAsync(accepted, cancellationToken, token).ConfigureAwait(false);
+    }
+
+    private async Task<AcceptedPublish> SubmitAsync(PublishMessage message, CancellationToken caller,
+        CancellationToken token)
+    {
+        var outcome = SpoolFailureOutcome.NotSubmitted;
         try
         {
             for (int attempt = 1; ; attempt++)
             {
                 var receiptId = Guid.NewGuid();
-                Guid instance;
                 try
                 {
-                    instance = await submit(snapshot, receiptId, token).ConfigureAwait(false);
+                    var instance = await submit(message, receiptId, token).ConfigureAwait(false);
+                    return new AcceptedPublish(instance, receiptId);
                 }
                 catch (AmqpTransferCanceledException)
                 {
-                    uncertain = true;
+                    outcome = SpoolFailureOutcome.Unknown;
                     throw;
                 }
                 catch (AmqpTransferException error)
                 {
-                    uncertain |= error.Outcome == SpoolFailureOutcome.Unknown;
-                    if (snapshot.DeduplicationKey is not null && attempt < RetryPolicy.MaxAttempts
-                        && (error.Outcome == SpoolFailureOutcome.Unknown
-                            || error.Outcome == SpoolFailureOutcome.Rejected
-                            && error.Condition == "amqp:resource-limit-exceeded"))
-                    {
-                        logger.LogWarning("Retrying deduplicated AMQP publish. Outcome {Outcome}, broker condition {Condition}.",
-                            error.Outcome, AmqpDiagnostics.Condition(error.Condition));
-                        await Task.Delay(RetryPolicy.Delay(attempt), time, token).ConfigureAwait(false);
-                        continue;
-                    }
-                    throw PublishFailure(error, uncertain);
+                    outcome = RetryPolicy.OutcomeAfterFailedAttempt(outcome, error.Outcome);
+                    if (message.DeduplicationKey is null || attempt >= RetryPolicy.MaxAttempts
+                        || !CanRetryTransfer(error))
+                        throw PublishFailure(error, outcome);
+
+                    logger.LogWarning("Retrying deduplicated AMQP publish. Outcome {Outcome}, broker condition {Condition}.",
+                        error.Outcome, AmqpDiagnostics.Condition(error.Condition));
+                    await Task.Delay(RetryPolicy.Delay(attempt), time, token).ConfigureAwait(false);
                 }
-                catch (SpoolException) when (uncertain)
+                catch (SpoolException) when (outcome == SpoolFailureOutcome.Unknown)
                 {
                     throw Unknown();
                 }
-
-                // Wire acceptance is already confirmed. Only the read can be retried now.
-                acceptedReceipt = receiptId;
-                try
-                {
-                    return await readReceipt(instance, receiptId, token).ConfigureAwait(false);
-                }
-                catch (Exception error) when (error is SpoolException
-                    || error is OperationCanceledException && !cancellationToken.IsCancellationRequested)
-                {
-                    logger.LogWarning("The broker accepted an AMQP publish but its receipt could not be read. Failure {FailureType}.",
-                        error.GetType().Name);
-                    throw new SpoolPublishReceiptUnavailableException(receiptId);
-                }
             }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            var outcome = acceptedReceipt.HasValue ? SpoolFailureOutcome.Accepted
-                : uncertain ? SpoolFailureOutcome.Unknown : SpoolFailureOutcome.NotSubmitted;
-            throw new SpoolOperationCanceledException(outcome, cancellationToken, acceptedReceipt);
         }
         catch (OperationCanceledException)
         {
-            throw new SpoolTransportException(timedOut: true,
-                uncertain ? SpoolFailureOutcome.Unknown : SpoolFailureOutcome.NotSubmitted);
+            // Cancellation before acceptance is ambiguous only if a transfer remains unconfirmed.
+            var interrupted = outcome == SpoolFailureOutcome.Unknown ? outcome : SpoolFailureOutcome.NotSubmitted;
+            if (caller.IsCancellationRequested)
+                throw new SpoolOperationCanceledException(interrupted, caller);
+            throw new SpoolTransportException(timedOut: true, interrupted);
         }
     }
+
+    private async Task<PublishReceipt> ReadAcceptedReceiptAsync(AcceptedPublish accepted,
+        CancellationToken caller, CancellationToken token)
+    {
+        try
+        {
+            return await readReceipt(accepted.Instance, accepted.ReceiptId, token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (caller.IsCancellationRequested)
+        {
+            throw new SpoolOperationCanceledException(SpoolFailureOutcome.Accepted, caller, accepted.ReceiptId);
+        }
+        catch (Exception error) when (error is SpoolException or OperationCanceledException)
+        {
+            logger.LogWarning("The broker accepted an AMQP publish but its receipt could not be read. Failure {FailureType}.",
+                error.GetType().Name);
+            throw new SpoolPublishReceiptUnavailableException(accepted.ReceiptId);
+        }
+    }
+
+    private readonly record struct AcceptedPublish(Guid Instance, Guid ReceiptId);
+
+    private static bool CanRetryTransfer(AmqpTransferException error) =>
+        error.Outcome == SpoolFailureOutcome.Unknown
+        || error.Outcome == SpoolFailureOutcome.Rejected && error.Condition == "amqp:resource-limit-exceeded";
 
     internal async Task<PublishReceipt> RecoverReceiptAsync(Guid receiptId, CancellationToken token)
     {
@@ -187,8 +197,8 @@ internal sealed class AmqpPublisher(
         return await readReceipt(instance, receiptId, token).ConfigureAwait(false);
     }
 
-    private static SpoolException PublishFailure(AmqpTransferException error, bool uncertain) =>
-        uncertain ? Unknown() : (error.PublishErrorCode, error.Condition) switch
+    private static SpoolException PublishFailure(AmqpTransferException error, SpoolFailureOutcome outcome) =>
+        outcome == SpoolFailureOutcome.Unknown ? Unknown() : (error.PublishErrorCode, error.Condition) switch
         {
             ("deduplication_conflict", _) => new SpoolDeduplicationConflictException(),
             ("no_matching_subscriptions", _) => new SpoolApiException(HttpStatusCode.Conflict,

@@ -58,6 +58,37 @@ public sealed class AmqpPublishRetryTests
         Assert.Equal(expectedSends, sends.Count);
     }
 
+    [Theory]
+    [InlineData(false, SpoolFailureOutcome.Rejected, 1)]
+    [InlineData(true, SpoolFailureOutcome.Unknown, 2)]
+    public async Task A_rejected_retry_does_not_resolve_an_earlier_ambiguous_transfer(
+        bool priorUnknown, SpoolFailureOutcome expected, int expectedSends)
+    {
+        var time = new TestClock();
+        int sends = 0;
+        await using var publisher = Adapter((_, _, _) =>
+        {
+            if (++sends == 1 && priorUnknown)
+                throw new AmqpTransferException("Lost acceptance.", SpoolFailureOutcome.Unknown);
+            throw new AmqpTransferException("Rejected.", SpoolFailureOutcome.Rejected, "amqp:unauthorized-access");
+        }, (_, _, _) => throw new InvalidOperationException(), time: time);
+
+        var publish = publisher.PublishAsync(Publication("retry-key"), default);
+        if (priorUnknown)
+        {
+            await time.WaitForTimerAsync(delay => delay.TotalMilliseconds is >= 250 and <= 300);
+            time.Advance(1);
+        }
+
+        var error = await Assert.ThrowsAnyAsync<SpoolException>(() => Await(publish));
+        Assert.Equal(expected, error.Outcome);
+        Assert.Equal(expectedSends, sends);
+        if (priorUnknown)
+            Assert.IsType<SpoolProtocolException>(error);
+        else
+            Assert.IsType<SpoolForbiddenException>(error);
+    }
+
     [Fact]
     public async Task Accepted_publish_never_replays_when_the_receipt_read_fails()
     {
@@ -125,6 +156,8 @@ public sealed class AmqpPublishRetryTests
     }
 
     private static AmqpPublisher Adapter(Func<PublishMessage, Guid, CancellationToken, Task<Guid>> send,
-        Func<Guid, Guid, CancellationToken, Task<PublishReceipt>> read, Func<Guid>? currentInstance = null) =>
-        new(send, read, _ => Task.FromResult(currentInstance?.Invoke() ?? throw new InvalidOperationException()), () => ValueTask.CompletedTask, TimeProvider.System, NullLogger.Instance);
+        Func<Guid, Guid, CancellationToken, Task<PublishReceipt>> read, Func<Guid>? currentInstance = null,
+        TimeProvider? time = null) =>
+        new(send, read, _ => Task.FromResult(currentInstance?.Invoke() ?? throw new InvalidOperationException()),
+            () => ValueTask.CompletedTask, time ?? TimeProvider.System, NullLogger.Instance);
 }
