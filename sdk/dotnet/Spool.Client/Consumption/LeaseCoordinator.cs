@@ -9,11 +9,11 @@ internal sealed class LeaseCoordinator(ISpoolClient client, ConsumerOptions opti
     private static readonly TimeSpan MaxRenewDelay = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan OperationBudget = TimeSpan.FromSeconds(5);
 
-    internal async Task ProcessAsync(LeasedMessage delivery, Func<CancellationToken, Task> handler, CancellationToken abort)
+    internal async Task<bool> ProcessAsync(LeasedMessage delivery, Func<CancellationToken, Task> handler, CancellationToken abort)
     {
         var lease = delivery.Lease;
         if (UsableTime(lease) <= TimeSpan.Zero || abort.IsCancellationRequested)
-            return;
+            return false;
 
         using var maxProcessing = new CancellationTokenSource(options.MaxProcessingDuration, time);
         using var processing = CancellationTokenSource.CreateLinkedTokenSource(abort, maxProcessing.Token);
@@ -21,19 +21,19 @@ internal sealed class LeaseCoordinator(ISpoolClient client, ConsumerOptions opti
         Task work = InvokeAsync(handler, token);
         try
         {
-            bool renewable = true;
+            bool renewable = options.LeaseRenewalInterval > TimeSpan.Zero;
             while (!work.IsCompleted)
             {
                 var remaining = UsableTime(lease);
                 if (remaining <= TimeSpan.Zero)
-                    return;
+                    return false;
 
                 var renewIn = Min(Min(MaxRenewDelay, options.LeaseRenewalInterval), remaining / 2);
                 bool shouldRenew = renewable && renewIn >= MinRenewDelay;
                 if (await HandlerFinishedAsync(work, shouldRenew ? renewIn : remaining, token).ConfigureAwait(false))
                     break;
                 if (!shouldRenew || UsableTime(lease) <= TimeSpan.Zero)
-                    return;
+                    return false;
 
                 // A running renew is always observed before settlement, even when the handler has already finished.
                 var renewed = await WithinLeaseAsync(ct => client.RenewAsync(lease, ct), lease, token).ConfigureAwait(false);
@@ -51,14 +51,18 @@ internal sealed class LeaseCoordinator(ISpoolClient client, ConsumerOptions opti
                     await client.AbandonAsync(lease, ct).ConfigureAwait(false);
                 return true;
             }, lease, token).ConfigureAwait(false);
+            return true;
         }
         catch (SpoolException error) when (error is not (SpoolAuthenticationException or SpoolForbiddenException))
         {
-            logger.LogWarning("Delivery left to broker recovery after {FailureType}.", error.GetType().Name);
+            logger.LogWarning("Delivery left to broker recovery after {FailureType}. Broker status {Status}.",
+                error.GetType().Name, (error as SpoolApiException)?.StatusCode);
+            return false;
         }
         catch (OperationCanceledException)
         {
             logger.LogDebug("Delivery stopped at its processing or lease deadline.");
+            return false;
         }
         finally
         {

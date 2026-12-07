@@ -1,0 +1,29 @@
+name: Bug report
+description: Report a reproducible broker, SDK, console, or documentation problem.
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Component and version
+      description: Include the broker image tag, SDK version, commit, or documentation page.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the smallest setup that reproduces the problem and any relevant platform or browser details.
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Relevant logs or configuration
+      description: Use test data and remove credentials, private keys, and sensitive payloads.

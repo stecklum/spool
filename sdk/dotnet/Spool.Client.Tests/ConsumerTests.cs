@@ -31,7 +31,7 @@ public sealed class ConsumerTests
             }
         };
         var consumer = new MessageConsumer(client, Queue, timeProvider: time);
-        var running = consumer.RunRawAsync((_, _) => Mark(ref handled), stopping.Token);
+        var running = consumer.RunAsync<ReadOnlyMemory<byte>>((_, _) => Mark(ref handled), stopping.Token);
         for (int attempt = 0; attempt < 2; attempt++)
         {
             await time.WaitForTimerAsync(delay => delay >= TimeSpan.FromMilliseconds(250)
@@ -129,7 +129,7 @@ public sealed class ConsumerTests
             }
         };
         var consumer = new MessageConsumer(client, Queue, timeProvider: time);
-        var run = consumer.RunRawAsync((_, _) => Task.CompletedTask, stopping.Token);
+        var run = consumer.RunAsync<ReadOnlyMemory<byte>>((_, _) => Task.CompletedTask, stopping.Token);
         await time.WaitForTimerAsync(delay => delay == TimeSpan.FromSeconds(3));
         time.Advance(2);
         Assert.Equal(1, receives);
@@ -323,7 +323,7 @@ public sealed class ConsumerTests
             Receive = (_, _, _) => Task.FromResult<IReadOnlyList<LeasedMessage>>([Delivery(time)])
         };
         consumer = new MessageConsumer(client, Queue, new ConsumerOptions { DrainTimeout = TimeSpan.FromSeconds(2) }, time);
-        running = consumer.RunRawAsync(async (_, token) =>
+        running = consumer.RunAsync<ReadOnlyMemory<byte>>(async (_, token) =>
         {
             entered.SetResult();
             await WaitForCancellation(canceled)(token);

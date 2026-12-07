@@ -17,7 +17,7 @@ use axum::{
         DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Path, Query, Request, State,
     },
     http::{
-        HeaderValue, StatusCode,
+        HeaderMap, HeaderValue, StatusCode,
         header::{AUTHORIZATION, CACHE_CONTROL},
         request::Parts,
     },
@@ -77,6 +77,7 @@ struct BrokerApiState {
     health: Health,
     statistics: Statistics,
     active: Option<watch::Receiver<Arc<Active>>>,
+    amqp_instance: Option<uuid::Uuid>,
 }
 
 impl BrokerApiState {
@@ -98,6 +99,7 @@ impl BrokerApiState {
             health: Health::default(),
             statistics: Statistics::default(),
             active: None,
+            amqp_instance: None,
         }
     }
 
@@ -639,6 +641,86 @@ async fn publish(
         .await?;
     let (status, response) = PublishResponse::from_outcome(outcome)?;
     Ok((status, Json(response)))
+}
+
+const AMQP_INSTANCE_HEADER: &str = "spool-amqp-instance";
+
+fn check_amqp_instance(
+    state: &BrokerApiState,
+    headers: &HeaderMap,
+    required: bool,
+) -> Result<(), ApiError> {
+    let Some(value) = headers.get(AMQP_INSTANCE_HEADER) else {
+        return if required {
+            Err(ApiError::InvalidRequest)
+        } else {
+            Ok(())
+        };
+    };
+    let expected = value
+        .to_str()
+        .ok()
+        .and_then(|value| uuid::Uuid::parse_str(value).ok());
+    if expected.is_none() || expected != state.amqp_instance {
+        return Err(ApiError::AmqpInstanceMismatch);
+    }
+    Ok(())
+}
+
+async fn amqp_capabilities(
+    State(state): State<BrokerApiState>,
+    Extension(principal): Extension<Principal>,
+    ApiPath(namespace): ApiPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let identity = principal
+        .application_identity()
+        .ok_or(ApiError::Forbidden)?;
+    if identity.namespace() != &parse_namespace(&namespace)? {
+        return Err(ApiError::Forbidden);
+    }
+    let instance = state.amqp_instance.ok_or(ApiError::TargetNotFound)?;
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "version": 1,
+            "instance": instance.to_string(),
+            "namespace": namespace,
+            "application": identity.application().as_str(),
+        })),
+    ))
+}
+
+async fn amqp_publish_receipt(
+    State(state): State<BrokerApiState>,
+    Extension(principal): Extension<Principal>,
+    Extension(request_access): Extension<RequestAccess>,
+    ApiPath((namespace, id)): ApiPath<(String, String)>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    check_amqp_instance(&state, &headers, true)?;
+    let namespace = parse_namespace(&namespace)?;
+    let identity = principal
+        .application_identity()
+        .ok_or(ApiError::Forbidden)?;
+    if identity.namespace() != &namespace {
+        return Err(ApiError::Forbidden);
+    }
+    let id = uuid::Uuid::parse_str(&id).map_err(|_| ApiError::InvalidRequest)?;
+    let (target, outcome) = state
+        .store
+        .with_access_guard(request_access.access_guard)
+        .administer(move |store| {
+            store
+                .read_amqp_publish_receipt(&identity, id)
+                .map(|result| (result, false))
+        })
+        .await?
+        .ok_or(ApiError::TargetNotFound)?;
+    request_access
+        .authorization
+        .authorize_publish(&principal, &namespace, &target)?;
+    let (_, response) = PublishResponse::from_outcome(outcome)?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(response)))
 }
 
 async fn receive(

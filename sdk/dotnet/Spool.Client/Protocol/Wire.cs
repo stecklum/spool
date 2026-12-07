@@ -33,6 +33,8 @@ internal sealed record CompleteResultDto(string DeliveryId, string Status);
 internal sealed record DeadLetterQueryDto(TargetDto Target, int Limit);
 internal sealed record CreateApiKeyDto(string Application);
 
+internal sealed record AmqpCapabilitiesDto(int Version, string Instance, string Namespace, string Application);
+
 internal sealed class ReceiptDto
 {
     public required string Outcome { get; init; }

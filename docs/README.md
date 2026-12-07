@@ -10,6 +10,7 @@
 | Configure separate workload, operator and local control access | [Authentication profiles](auth-profiles.md) |
 | Integrate a service over HTTP | [HTTP API v1](http-api.md) |
 | Integrate a .NET service or worker | [.NET SDK](dotnet-sdk.md) |
+| Design an SDK for another language | [SDK conventions](sdk-conventions.md) |
 | Administer a broker and inspect messages and live signals | [Broker console](admin.md) |
 | Monitor a broker, prune history, or restore a backup | [Operations](operations.md) |
 

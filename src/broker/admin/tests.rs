@@ -811,6 +811,7 @@ namespace = "demo"
         "/admin/api/v1/messages?namespace=private",
         "/admin/api/v1/telemetry/live?namespace=private",
         "/admin/api/v1/telemetry/history",
+        "/admin/api/v1/telemetry/history?minutes=15&aggregation=overview",
         "/admin/api/v1/telemetry/diagnostics?kind=log",
     ] {
         let response = call(

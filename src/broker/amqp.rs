@@ -278,6 +278,10 @@ async fn authenticate(
             principal: identity.principal,
             application,
             budget: ctx.budget.clone(),
+            instance: ctx
+                .access
+                .amqp_instance()
+                .expect("AMQP listener has an instance ID"),
         },
         slots: Arc::new(Semaphore::new(LINKS)),
         tasks: ctx.tasks.clone(),
@@ -332,6 +336,7 @@ impl Connection {
 
 #[derive(Clone)]
 struct LinkAccess {
+    instance: uuid::Uuid,
     store: MessageStoreHandle,
     snapshot: Arc<Snapshot>,
     principal: Principal,

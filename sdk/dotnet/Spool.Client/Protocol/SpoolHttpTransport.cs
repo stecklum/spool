@@ -6,9 +6,12 @@ using System.Text.Json;
 namespace Spool.Client.Protocol;
 
 internal sealed class SpoolHttpTransport(
-    Uri address, IHttpClientFactory clients, ICredentialProvider credentials, TimeProvider timeProvider)
+    Uri address, IHttpClientFactory clients, ICredentialProvider credentials, TimeProvider timeProvider,
+    Guid? amqpInstance = null)
 {
     internal static readonly TimeSpan StandardBudget = TimeSpan.FromSeconds(15);
+
+    internal SpoolHttpTransport ForAmqpInstance(Guid instance) => new(address, clients, credentials, timeProvider, instance);
 
     internal async Task<TResult> ExecuteAsync<TResult>(
         HttpMethod method, string path, byte[]? body, BrokerOperation operation, TimeSpan budget,
@@ -30,10 +33,12 @@ internal sealed class SpoolHttpTransport(
             try
             {
                 token.ThrowIfCancellationRequested();
-                var credential = await ReadCredentialAsync(token).ConfigureAwait(false);
+                var credential = await BearerCredentials.ReadAsync(credentials, token).ConfigureAwait(false);
                 using var client = clients.CreateClient(longPoll ? HttpResources.PollClient : HttpResources.BrokerClient);
                 using var request = new HttpRequestMessage(method, new Uri(address, path));
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", credential);
+                if (amqpInstance is { } instance)
+                    request.Headers.Add("Spool-Amqp-Instance", instance.ToString("D"));
                 if (body is not null)
                 {
                     request.Content = new ByteArrayContent(body);
@@ -106,22 +111,6 @@ internal sealed class SpoolHttpTransport(
             SpoolFailureOutcome Outcome() => earlierUnknown || (submitted && operation != BrokerOperation.Read)
                 ? SpoolFailureOutcome.Unknown
                 : submitted ? SpoolFailureOutcome.ReadFailed : SpoolFailureOutcome.NotSubmitted;
-        }
-    }
-
-    private async ValueTask<string> ReadCredentialAsync(CancellationToken token)
-    {
-        try
-        {
-            var pending = credentials.GetTokenAsync(token);
-            var value = pending.IsCompletedSuccessfully
-                ? pending.Result
-                : await pending.AsTask().WaitAsync(token).ConfigureAwait(false);
-            return BrokerValue.IsBearer(value) ? value : throw new SpoolCredentialException("The credential provider returned an invalid bearer token.");
-        }
-        catch (Exception ex) when (ex is not (OperationCanceledException or SpoolCredentialException))
-        {
-            throw new SpoolCredentialException("The credential provider could not supply a bearer token.");
         }
     }
 }

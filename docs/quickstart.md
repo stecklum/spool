@@ -37,7 +37,7 @@ docker run -d --name spool --stop-timeout 60 \
   --mount "type=bind,source=$PWD/config,target=/etc/spool,readonly" \
   --mount "type=bind,source=$PWD/control,target=/run/spool-control" \
   --mount "type=bind,source=$PWD/secrets,target=/run/spool-secrets" \
-  tstecklum/spool:1.0.0-rc.4
+  tstecklum/spool:1.0.0-rc.5
 
 curl --fail --retry 10 --retry-connrefused --retry-delay 1 \
   http://127.0.0.1:3000/livez
@@ -81,9 +81,14 @@ The key is saved once in `secrets/worker.key` with mode `0600`. Store it in your
 
 ## 3. Publish and process a job
 
-In a .NET 10 console project, install `Spool.Client` and set `SPOOL_CLIENT_API_KEY` to the contents of `secrets/worker.key`. Run the [publish and receive example](../README.md#publish-and-receive-from-net) as `Program.cs`. Expect a receipt with outcome `Created`, followed by the JSON payload printed by the consumer. The SDK completes the lease, so a subsequent receive against the isolated queue returns an empty batch.
+The [.NET worker example](../sdk/dotnet/examples/Worker) publishes one JSON job and handles it. In this demo both roles can use the same application key.
 
-If the package has yet to be published, add a project reference to `sdk/dotnet/Spool.Client/Spool.Client.csproj` from your local checkout in place of the package reference. The same C# code uses either build.
+```sh
+export Spool__PublisherApiKey="$(cat secrets/worker.key)"
+export Spool__WorkerApiKeys__jobs="$Spool__PublisherApiKey"
+```
+
+From the source checkout, run `dotnet run --project sdk/dotnet/examples/Worker -- http`. Expect a broker receipt and the matching message ID from the handler. To use the package in your own .NET 10 project, install `Spool.Client` version `1.0.0-rc.5` and follow the [SDK guide](dotnet-sdk.md).
 
 For a raw HTTP client, follow the [publish, receive and complete exchange](http-api.md#example-queue-lifecycle). Use the same key and queue for either client.
 
@@ -92,4 +97,4 @@ For a raw HTTP client, follow the [publish, receive and complete exchange](http-
 - Use separate producer and consumer identities with narrower [authorization policies](security.md#resource-authorization).
 - Route events to independent subscribers with [topics and subject filters](messaging.md#routing-resources).
 - Connect a deployed application over [HTTPS](configuration.md#network-and-tls).
-- Keep background handlers running with the [.NET hosted consumer](dotnet-sdk.md#hosted-consumer).
+- Keep background handlers running with the [.NET hosted consumer](dotnet-sdk.md#register-a-worker).

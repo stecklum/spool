@@ -5,7 +5,7 @@ namespace Spool.Client;
 
 public sealed record MessageHeader(string Name, string Value);
 
-public sealed class PublishMessage
+internal sealed class PublishMessage
 {
     public required PublishTarget Target { get; init; }
     public required string Subject { get; init; }
@@ -29,7 +29,7 @@ public sealed record PublishReceipt(
     DateTimeOffset AcceptedAt,
     int DeliveryCount);
 
-public sealed class ReceiveOptions
+internal sealed class ReceiveOptions
 {
     public int Limit { get; init; } = 1;
     public TimeSpan Wait { get; init; }
@@ -48,7 +48,7 @@ public sealed record BrokerMessage(
     DateTimeOffset AcceptedAt);
 
 [DebuggerDisplay("Lease {DeliveryId} (token redacted)")]
-public sealed class LeaseHandle
+internal sealed class LeaseHandle
 {
     private static readonly TimeSpan MaxLifetime = TimeSpan.FromSeconds(30);
 
@@ -112,15 +112,15 @@ public sealed class LeaseHandle
     public override string ToString() => $"Lease {DeliveryId} (token redacted)";
 }
 
-public enum CompleteStatus
+internal enum CompleteStatus
 {
     Completed,
     LeaseLost
 }
 
-public sealed record CompleteResult(string DeliveryId, CompleteStatus Status);
+internal sealed record CompleteResult(string DeliveryId, CompleteStatus Status);
 
-public sealed record LeasedMessage(
+internal sealed record LeasedMessage(
     DeliveryTarget Target,
     LeaseHandle Lease,
     ulong AttemptCount,

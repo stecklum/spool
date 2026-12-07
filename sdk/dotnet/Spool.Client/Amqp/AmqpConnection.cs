@@ -35,39 +35,8 @@ internal sealed class AmqpConnection
         budget.CancelAfter(OperationTimeout);
         try
         {
-            string token;
-            try
-            {
-                token = await _credentials.GetTokenAsync(budget.Token).AsTask().WaitAsync(budget.Token)
-                    .ConfigureAwait(false);
-            }
-            catch (Exception) when (!budget.IsCancellationRequested)
-            {
-                throw new SpoolAmqpException("AMQP credential acquisition failed.", SpoolFailureOutcome.NotSubmitted);
-            }
-
-            if (token is not { Length: >= 1 and <= 16 * 1024 }
-                || !token.All(c => c is >= '!' and <= '~' && c != ','))
-                throw new SpoolAmqpException("The AMQP credential provider returned an invalid token.",
-                    SpoolFailureOutcome.NotSubmitted);
-
-            var address = new Address(_address.IdnHost, _address.Port < 0 ? 5671 : _address.Port,
-                "spool", token, "/", "amqps");
-            connection = await _factory.CreateAsync(address, budget.Token, observer).ConfigureAwait(false);
-            var attached = new TaskCompletionSource<Attach>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var link = attach(new Session(connection), (_, response) => attached.TrySetResult(response));
-            var closed = new TaskCompletionSource<Error?>(TaskCreationOptions.RunContinuationsAsynchronously);
-            link.AddClosedCallback((_, error) => closed.TrySetResult(error));
-
-            await Task.WhenAny(attached.Task, closed.Task).WaitAsync(budget.Token).ConfigureAwait(false);
-            if (closed.Task.IsCompleted || link.IsClosed)
-                throw new AmqpException(link.Error ?? new Error(ErrorCode.DetachForced));
-            var response = await attached.Task.ConfigureAwait(false);
-            if ((link is SenderLink ? response.Target : response.Source) is null
-                || response.SndSettleMode == SenderSettleMode.Settled
-                || response.RcvSettleMode != ReceiverSettleMode.First)
-                throw new AmqpException(new Error(ErrorCode.NotAllowed));
-            return new AmqpLink<TLink>(connection, link, closed.Task);
+            connection = await ConnectAsync(observer, budget.Token).ConfigureAwait(false);
+            return await AttachAsync(connection, new Session(connection), attach, budget.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -79,6 +48,33 @@ internal sealed class AmqpConnection
             await CloseAsync(connection).ConfigureAwait(false);
             throw;
         }
+    }
+
+    internal async Task<Connection> ConnectAsync(IHandler? observer, CancellationToken token)
+    {
+        var credential = await BearerCredentials.ReadAsync(_credentials, token).ConfigureAwait(false);
+        var address = new Address(_address.IdnHost, _address.Port < 0 ? 5671 : _address.Port,
+            "spool", credential, "/", "amqps");
+        return await _factory.CreateAsync(address, token, observer).ConfigureAwait(false);
+    }
+
+    internal static async Task<AmqpLink<TLink>> AttachAsync<TLink>(Connection connection, Session session,
+        Func<Session, OnAttached, TLink> attach, CancellationToken token) where TLink : Link
+    {
+        var attached = new TaskCompletionSource<Attach>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var link = attach(session, (_, response) => attached.TrySetResult(response));
+        var closed = new TaskCompletionSource<Error?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        link.AddClosedCallback((_, error) => closed.TrySetResult(error));
+
+        await Task.WhenAny(attached.Task, closed.Task).WaitAsync(token).ConfigureAwait(false);
+        if (closed.Task.IsCompleted || link.IsClosed)
+            throw new AmqpException(link.Error ?? new Error(ErrorCode.DetachForced));
+        var response = await attached.Task.ConfigureAwait(false);
+        if ((link is SenderLink ? response.Target : response.Source) is null
+            || response.SndSettleMode == SenderSettleMode.Settled
+            || response.RcvSettleMode != ReceiverSettleMode.First)
+            throw new AmqpException(new Error(ErrorCode.NotAllowed));
+        return new(connection, link, closed.Task, response);
     }
 
     internal static async Task CloseAsync(Connection? connection)
@@ -98,4 +94,4 @@ internal sealed class AmqpConnection
     }
 }
 
-internal sealed record AmqpLink<TLink>(Connection Connection, TLink Link, Task<Error?> Closed) where TLink : Link;
+internal sealed record AmqpLink<TLink>(Connection Connection, TLink Link, Task<Error?> Closed, Attach Response) where TLink : Link;

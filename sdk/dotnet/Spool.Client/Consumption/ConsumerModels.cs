@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace Spool.Client;
 
 public sealed class ConsumerOptions
@@ -9,11 +11,14 @@ public sealed class ConsumerOptions
     public TimeSpan MaxProcessingDuration { get; set; } = TimeSpan.FromMinutes(2);
     public TimeSpan DrainTimeout { get; set; } = TimeSpan.FromSeconds(45);
 
-    internal ConsumerOptions ValidatedCopy()
+    /// <summary>A named worker credential registered with SpoolBuilder. Omit to use the default credential.</summary>
+    public string? CredentialName { get; set; }
+
+    internal ConsumerOptions ValidatedCopy(bool renewal = true)
     {
         BrokerValue.Limit(MaxConcurrency, 16, nameof(MaxConcurrency));
         BrokerValue.Milliseconds(LongPollWait, 0, 30_000, nameof(LongPollWait));
-        if (LeaseRenewalInterval < TimeSpan.FromSeconds(1)
+        if ((renewal ? LeaseRenewalInterval < TimeSpan.FromSeconds(1) : LeaseRenewalInterval != TimeSpan.Zero)
             || SettlementBuffer <= TimeSpan.Zero || SettlementBuffer >= TimeSpan.FromSeconds(30)
             || MaxProcessingDuration <= SettlementBuffer || DrainTimeout <= TimeSpan.Zero
             || MaxProcessingDuration > MaxTimer || DrainTimeout > MaxTimer)
@@ -46,6 +51,14 @@ public sealed class MessageContext<T>
         DeduplicationKey = delivery.Message.DeduplicationKey;
         TimeToLive = delivery.Message.TimeToLive;
         AcceptedAt = delivery.Message.AcceptedAt;
+    }
+
+    internal static MessageContext<T> Decode(LeasedMessage delivery)
+    {
+        var payload = typeof(T) == typeof(ReadOnlyMemory<byte>)
+            ? (T)(object)delivery.Message.Payload
+            : JsonSerializer.Deserialize<T>(delivery.Message.Payload.Span, MessageJson.Options) ?? throw new JsonException();
+        return new(delivery.Lease.Namespace, delivery, payload);
     }
 
     public string Namespace { get; }
