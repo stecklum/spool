@@ -125,6 +125,109 @@ async fn broker_readiness_tracks_storage_and_shutdown() {
     worker.join().await.unwrap();
 }
 
+#[cfg(all(unix, feature = "experimental-amqp"))]
+#[tokio::test]
+async fn amqp_publish_receipt_commands_enforce_access_and_report_storage_operations() {
+    use crate::broker::security::{OAuth2Identity, Principal};
+    use opentelemetry::KeyValue;
+    use opentelemetry_sdk::metrics::{
+        InMemoryMetricExporter, SdkMeterProvider,
+        data::{AggregatedMetrics, MetricData},
+    };
+
+    let exporter = InMemoryMetricExporter::default();
+    let provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(exporter.clone())
+        .build();
+    let metrics = BrokerMetrics::new(&provider.meter("spool.broker"));
+    let dir = tempfile::tempdir().unwrap();
+    let (store, worker) = start_message_store_with(
+        dir.path().join("spool.db"),
+        move |mut store, receiver, availability| {
+            store.metrics = metrics;
+            run_commands(store, receiver, availability);
+        },
+    )
+    .await
+    .unwrap();
+    let namespace: EntityName = "demo".parse().unwrap();
+    let target = PublishTarget::Queue("jobs".parse().unwrap());
+    store.create_namespace(namespace.clone()).await.unwrap();
+    store
+        .create_entity(EntityKey::new(namespace.clone(), target.clone()))
+        .await
+        .unwrap();
+    let identity = Principal::OAuth2(OAuth2Identity {
+        issuer: "https://issuer.example/".to_owned(),
+        subject: "publisher".to_owned(),
+        client_id: "publisher".to_owned(),
+        namespace,
+        application: "publisher".parse().unwrap(),
+    })
+    .application_identity()
+    .unwrap();
+    let snapshot = Arc::new(Snapshot::empty());
+    let (_revision, revisions) = watch::channel(Arc::clone(&snapshot));
+    let expired = store.with_access_guard(Some(AccessGuard::new(
+        revisions,
+        snapshot,
+        None,
+        Some(SystemTime::UNIX_EPOCH),
+    )));
+    let receipt_id = Uuid::new_v4();
+    let message = || message_with_key(target.clone(), Bytes::from_static(b"job"), None);
+    assert!(matches!(
+        expired
+            .publish_with_amqp_receipt(identity.clone(), message(), receipt_id)
+            .await,
+        Err(StoreError::CredentialInvalid)
+    ));
+    let published = store
+        .publish_with_amqp_receipt(identity.clone(), message(), receipt_id)
+        .await
+        .unwrap();
+    assert!(matches!(published, PublishOutcome::Created(_)));
+    assert!(matches!(
+        expired
+            .read_amqp_publish_receipt(identity.clone(), receipt_id)
+            .await,
+        Err(StoreError::CredentialInvalid)
+    ));
+    assert_eq!(
+        store
+            .read_amqp_publish_receipt(identity, receipt_id)
+            .await
+            .unwrap(),
+        Some((target, published))
+    );
+    drop(expired);
+    drop(store);
+    worker.join().await.unwrap();
+
+    provider.force_flush().unwrap();
+    let exported = exporter.get_finished_metrics().unwrap();
+    for metric_name in ["duration", "queue_wait"] {
+        let name = format!("spool.broker.storage.command.{metric_name}");
+        let metric = exported
+            .iter()
+            .flat_map(|resource| resource.scope_metrics())
+            .flat_map(|scope| scope.metrics())
+            .find(|metric| metric.name() == name)
+            .unwrap();
+        let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data() else {
+            panic!("expected histogram for {name}");
+        };
+        for operation in ["publish_amqp_with_receipt", "read_amqp_publish_receipt"] {
+            let attribute = KeyValue::new("operation", operation);
+            let point = histogram
+                .data_points()
+                .find(|point| point.attributes().any(|value| value == &attribute))
+                .unwrap();
+            assert_eq!(point.count(), 2);
+        }
+    }
+}
+
 #[test]
 fn broker_metrics_record_committed_transitions_only() {
     use opentelemetry_sdk::metrics::{

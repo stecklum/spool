@@ -56,6 +56,8 @@ A delivery can contribute to one physical count and more than one time-based vie
 | `ready`, `statistics.fresh` | Gauge | Broker readiness, and whether an enabled sampler has a current snapshot. |
 | `target.deliveries`, `target.oldest_pending_age` | Gauge | Fresh per-target delivery counts and age in seconds. Age is omitted for an empty target. |
 
+The storage histograms and command spans identify AMQP publishes that create a receipt as `operation=publish_amqp_with_receipt` and receipt lookups as `operation=read_amqp_publish_receipt`. Other publishes use `operation=publish`.
+
 Storage counters record transitions after commit. A crash between commit and recording can omit an event. Use persistent counts for current backlog and counters for throughput or failure rates. Metrics reset with the process and serve operational monitoring. The HTTP trace imports incoming W3C context and carries it into the storage span. Outbound webhooks propagate their current context to the receiver.
 
 Useful signals include sustained 429s, low readiness, a growing pending backlog, new dead letters, and sustained growth in actor queue wait. Separate long-poll latency from other API routes before interpreting HTTP tail latency.

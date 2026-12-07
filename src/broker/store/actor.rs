@@ -8,17 +8,18 @@ use std::{
 
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout_at};
+use uuid::Uuid;
 
 use crate::broker::access::Snapshot;
 use crate::broker::delivery::{
     CompleteResult, DeadLetter, DeliveryTarget, Lease, LeaseSettlement, LeasedDelivery,
 };
-use crate::broker::message::{EntityName, NewMessage};
+use crate::broker::message::{EntityName, NewMessage, PublishTarget};
 #[cfg(test)]
 use crate::broker::message::{MessageId, StoredMessage};
 use crate::broker::publish::PublishOutcome;
 use crate::broker::resource::{EntityKey, Page, SubscriptionDefinition};
-use crate::broker::security::authorization::ConsumerAccess;
+use crate::broker::security::authorization::{ApplicationIdentity, ConsumerAccess};
 use crate::broker::security::{ApiKeyId, ApiKeyIdentity, ApiKeyInfo, IssuedApiKey, SecretDigest};
 
 use super::{
@@ -169,6 +170,18 @@ enum MessageStoreCommand {
         response: oneshot::Sender<Result<StoredMessage, StoreError>>,
     },
     Publish(PublishCommand),
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    PublishAmqpWithReceipt {
+        identity: ApplicationIdentity,
+        message: Box<NewMessage>,
+        receipt_id: Uuid,
+        response: oneshot::Sender<Result<PublishOutcome, StoreError>>,
+    },
+    ReadAmqpPublishReceipt {
+        identity: ApplicationIdentity,
+        receipt_id: Uuid,
+        response: oneshot::Sender<Result<Option<(PublishTarget, PublishOutcome)>, StoreError>>,
+    },
     ReceiveBatch {
         request: Box<ReceiveBatchRequest>,
         response: oneshot::Sender<Result<ReceiveBatchResult, StoreError>>,
@@ -301,6 +314,9 @@ impl MessageStoreCommand {
             #[cfg(test)]
             Self::Insert { .. } => "insert",
             Self::Publish(_) => "publish",
+            #[cfg(all(unix, feature = "experimental-amqp"))]
+            Self::PublishAmqpWithReceipt { .. } => "publish_amqp_with_receipt",
+            Self::ReadAmqpPublishReceipt { .. } => "read_amqp_publish_receipt",
             Self::ReceiveBatch { .. } => "receive_batch",
             #[cfg(all(unix, feature = "experimental-amqp"))]
             Self::ReceiveAmqp { .. } => "receive_batch",
@@ -694,6 +710,35 @@ impl MessageStoreHandle {
                 message: Box::new(message),
                 response,
             })
+        })
+        .await
+    }
+
+    #[cfg(all(unix, feature = "experimental-amqp"))]
+    pub(in crate::broker) async fn publish_with_amqp_receipt(
+        &self,
+        identity: ApplicationIdentity,
+        message: NewMessage,
+        receipt_id: Uuid,
+    ) -> Result<PublishOutcome, StoreError> {
+        self.request(|response| MessageStoreCommand::PublishAmqpWithReceipt {
+            identity,
+            message: Box::new(message),
+            receipt_id,
+            response,
+        })
+        .await
+    }
+
+    pub(in crate::broker) async fn read_amqp_publish_receipt(
+        &self,
+        identity: ApplicationIdentity,
+        receipt_id: Uuid,
+    ) -> Result<Option<(PublishTarget, PublishOutcome)>, StoreError> {
+        self.request(|response| MessageStoreCommand::ReadAmqpPublishReceipt {
+            identity,
+            receipt_id,
+            response,
         })
         .await
     }
@@ -1096,6 +1141,17 @@ fn run_queued(store: &mut SqliteMessageStore, availability: &Notify, queued: Que
         .record(started.elapsed().as_secs_f64(), &attributes);
 }
 
+fn reply_to_publish(
+    availability: &Notify,
+    response: oneshot::Sender<Result<PublishOutcome, StoreError>>,
+    result: Result<PublishOutcome, StoreError>,
+) {
+    if matches!(&result, Ok(PublishOutcome::Created(_))) {
+        availability.notify_waiters();
+    }
+    let _ = response.send(result);
+}
+
 fn run_command(
     store: &mut SqliteMessageStore,
     availability: &Notify,
@@ -1142,9 +1198,26 @@ fn run_command(
             response,
         }) => {
             let result = check_access(store).and_then(|()| store.publish(&namespace, *message));
-            if matches!(&result, Ok(PublishOutcome::Created(_))) {
-                availability.notify_waiters();
-            }
+            reply_to_publish(availability, response, result);
+        }
+        #[cfg(all(unix, feature = "experimental-amqp"))]
+        MessageStoreCommand::PublishAmqpWithReceipt {
+            identity,
+            message,
+            receipt_id,
+            response,
+        } => {
+            let result = check_access(store)
+                .and_then(|()| store.publish_with_amqp_receipt(&identity, *message, receipt_id));
+            reply_to_publish(availability, response, result);
+        }
+        MessageStoreCommand::ReadAmqpPublishReceipt {
+            identity,
+            receipt_id,
+            response,
+        } => {
+            let result = check_access(store)
+                .and_then(|()| store.read_amqp_publish_receipt(&identity, receipt_id));
             let _ = response.send(result);
         }
         MessageStoreCommand::ReceiveBatch { request, response } => {
