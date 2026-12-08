@@ -13,6 +13,7 @@ use tokio::sync::Semaphore;
 use super::{AdminError, now_ms, valid_name};
 
 pub(super) mod catalog;
+pub(super) mod keys;
 
 #[derive(Clone)]
 pub(super) struct Reader {
