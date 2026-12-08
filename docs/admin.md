@@ -59,6 +59,7 @@ Throughput shows counter rates. Percentiles shown in the console are estimates d
 | [Admin router](../src/broker/admin/mod.rs) | Browser routes, static assets, scoped access enforcement and audit |
 | [Sessions](../src/broker/admin/session.rs) | Identity discovery, code exchange, token verification, session lifetime and MFA reauthentication |
 | [Inspection](../src/broker/admin/inspect.rs) | Bounded read-only SQLite access, message pages, payloads and backlog counts |
+| [Application keys](../src/broker/admin/keys.rs) | Scoped key management and read-only metadata pages |
 | [Configuration](../src/broker/admin/configuration.rs) | Validation, revisions, hot application and resource reference protection |
 | [Administrative storage](../src/broker/store/administration.rs) | Transactional resource changes, redrive, roles and revisions |
 | [Console telemetry](../src/broker/admin/telemetry.rs) | Signal collection, scoped sampling, retention and streaming data |

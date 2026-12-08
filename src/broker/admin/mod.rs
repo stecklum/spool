@@ -1,5 +1,6 @@
 pub(in crate::broker) mod configuration;
 mod inspect;
+mod keys;
 mod session;
 pub(crate) mod telemetry;
 #[cfg(test)]
@@ -35,7 +36,6 @@ use super::{
     access::{Access, ConsoleRole},
     health::Health,
     operations::Statistics,
-    security::ApiKeyId,
     store::{
         AccessGuard, StoreError,
         actor::MessageStoreHandle,
@@ -548,8 +548,7 @@ impl Console {
             .route("/messages/{id}", get(message))
             .route("/deliveries/{id}/redrive", post(redrive))
             .route("/dead-letters/redrive", post(redrive_dead_letters))
-            .route("/keys", get(keys).post(issue_key))
-            .route("/keys/{id}/revoke", post(revoke_key))
+            .merge(keys::routes())
             .route("/retention", post(prune))
             .route("/configuration", get(config_get).put(config_apply))
             .route("/statistics", get(statistics))
@@ -1155,165 +1154,6 @@ async fn redrive_dead_letters(
         RedriveOutcome::NotDeadLettered(id) => json!({"sourceDeliveryId": id.to_string(), "status": "not_dead_lettered", "removed": false}),
     }).collect::<Vec<_>>();
     Ok(Json(json!({"results": results})))
-}
-
-#[derive(Deserialize)]
-struct KeyList {
-    namespace: String,
-    after: Option<String>,
-}
-async fn keys(
-    State(state): State<Console>,
-    headers: HeaderMap,
-    Query(query): Query<KeyList>,
-) -> Result<Json<Value>, AdminError> {
-    state.authorize_namespace(&headers, Role::Admin, Some(&query.namespace), false, true)?;
-    if !valid_name(&query.namespace)
-        || query
-            .after
-            .as_ref()
-            .is_some_and(|id| ApiKeyId::try_from_wire(id).is_err())
-    {
-        return Err(AdminError::Invalid("Invalid API key query."));
-    }
-    let target_access = state.shared.target.is_some();
-    let policy = state
-        .shared
-        .target
-        .as_ref()
-        .map(|access| access.snapshot().authorization.clone())
-        .unwrap_or_else(|| state.shared.config.active.borrow().authorization.clone());
-    let enabled = state
-        .shared
-        .target
-        .as_ref()
-        .is_none_or(|access| access.api_key_config().enabled);
-    Ok(Json(state.shared.reader.read(move|db|{
-        let applications = policy.identities()
-            .filter(|identity| identity.namespace().as_str() == query.namespace)
-            .map(|identity| identity.application().as_str())
-            .collect::<HashSet<_>>();
-        let mut query_sql=db.prepare("SELECT id,application,created_at_unix_ms,revoked_at_unix_ms,expires_at_unix_ms FROM api_keys
-            WHERE namespace=?1 AND id>?2 ORDER BY id LIMIT 101")?;
-        let now = now_ms();
-        let mut items=query_sql.query_map(params![query.namespace,query.after.unwrap_or_default()],|row|{
-            let application = row.get::<_, String>(1)?;
-            let revoked = row.get::<_, Option<i64>>(3)?;
-            let expires = row.get::<_, Option<i64>>(4)?;
-            let status = if revoked.is_some() {
-                "revoked"
-            } else if expires.is_some_and(|expires| expires <= now) {
-                "expired"
-            } else if !enabled || (target_access && expires.is_none()) {
-                "disabled"
-            } else if !applications.contains(application.as_str()) {
-                "no_policy"
-            } else {
-                "valid"
-            };
-            Ok(json!({
-                "keyId":row.get::<_,String>(0)?,"application":application,
-                "createdAtMs":row.get::<_,i64>(2)?,"revokedAtMs":revoked,"expiresAtMs":expires,"status":status
-            }))
-        })?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let next=if items.len()==101{items.pop();items.last().map(|item|item["keyId"].clone())}else{None};
-        Ok(json!({"items":items,"nextAfter":next,"sampledAtMs":now}))
-    }).await?))
-}
-#[derive(Deserialize)]
-struct KeyIssue {
-    namespace: String,
-    application: String,
-}
-async fn issue_key(
-    State(state): State<Console>,
-    headers: HeaderMap,
-    Json(input): Json<KeyIssue>,
-) -> Result<Json<Value>, AdminError> {
-    let (actor, access_guard) =
-        state.authorize_namespace(&headers, Role::Admin, Some(&input.namespace), true, true)?;
-    state.require_recent(&actor)?;
-    let namespace = input
-        .namespace
-        .parse()
-        .map_err(|_| AdminError::Invalid("Invalid namespace."))?;
-    let application = input
-        .application
-        .parse()
-        .map_err(|_| AdminError::Invalid("Invalid application."))?;
-    let audit = make_audit(
-        &actor,
-        "key.issue",
-        format!("{}/{}", input.namespace, input.application),
-    );
-    let issued = if let Some(target) = &state.shared.target {
-        let keys = target.api_key_config();
-        if !keys.enabled {
-            return Err(AdminError::Forbidden);
-        }
-        let target = target.clone();
-        let ttl = keys.max_ttl;
-        state
-            .shared
-            .store
-            .with_access_guard(access_guard)
-            .administer(move |store| {
-                if !target
-                    .snapshot()
-                    .authorization
-                    .identities()
-                    .any(|identity| {
-                        identity.namespace() == &namespace && identity.application() == &application
-                    })
-                {
-                    return Ok((None, false));
-                }
-                store
-                    .issue_api_key(&namespace, application, ttl, &audit)
-                    .map(|key| (Some(key), false))
-            })
-            .await?
-            .ok_or(AdminError::Invalid("The application has no active policy."))?
-    } else {
-        state
-            .shared
-            .store
-            .with_access_guard(access_guard)
-            .administer(move |store| {
-                store
-                    .create_api_key_audited(&namespace, application, Some(&audit))
-                    .map(|key| (key, false))
-            })
-            .await?
-    };
-    Ok(Json(
-        json!({"keyId":issued.info.id.to_wire_string(),"apiKey":issued.credential.to_wire_string(),
-            "expiresAtMs": issued.info.expires_at.and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .and_then(|duration| i64::try_from(duration.as_millis()).ok())}),
-    ))
-}
-async fn revoke_key(
-    State(state): State<Console>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Query(query): Query<KeyList>,
-) -> Result<StatusCode, AdminError> {
-    let (actor, access_guard) =
-        state.authorize_namespace(&headers, Role::Admin, Some(&query.namespace), true, true)?;
-    state.require_recent(&actor)?;
-    let namespace = query
-        .namespace
-        .parse()
-        .map_err(|_| AdminError::Invalid("Invalid namespace."))?;
-    let key = ApiKeyId::try_from_wire(&id).map_err(|_| AdminError::Invalid("Invalid key ID."))?;
-    let audit = make_audit(&actor, "key.revoke", format!("{}/{id}", query.namespace));
-    state
-        .shared
-        .store
-        .with_access_guard(access_guard)
-        .revoke_api_key_audited(namespace, key, audit)
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
