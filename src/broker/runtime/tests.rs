@@ -16,6 +16,21 @@ use super::*;
 const WAIT: Duration = Duration::from_secs(10);
 const TOKEN: &str = "aabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccdd";
 
+#[tokio::test]
+async fn runtime_waits_for_shutdown_before_returning_a_signal_error() {
+    let (cleaned_up, mut complete) = tokio::sync::oneshot::channel();
+    let signal = std::future::ready(Err(io::Error::other("signal stream closed")));
+    let runtime = run_until_shutdown(signal, |stop| async move {
+        stop.cancelled().await;
+        cleaned_up.send(()).unwrap();
+        Err(io::Error::other("runtime cleanup failed").into())
+    });
+
+    let error = timeout(WAIT, runtime).await.unwrap().unwrap_err();
+    complete.try_recv().unwrap();
+    assert_eq!(error.to_string(), "signal stream closed");
+}
+
 #[test]
 fn managed_instance_waits_for_cleanup_after_reload_or_shutdown() {
     use std::{
