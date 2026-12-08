@@ -10,6 +10,11 @@ internal static class RetryPolicy
         return retryAfter is { } after && after > backoff ? after : backoff;
     }
 
+    // A later failure cannot establish whether an earlier ambiguous attempt committed.
+    internal static SpoolFailureOutcome OutcomeAfterFailedAttempt(
+        SpoolFailureOutcome previous, SpoolFailureOutcome current) =>
+        previous == SpoolFailureOutcome.Unknown ? previous : current;
+
     internal static bool IsTemporary(SpoolException error) =>
         error is SpoolTransportException
             or SpoolApiException

@@ -586,6 +586,33 @@ public sealed class ClientTests
 
     }
 
+    [Theory]
+    [InlineData(false, SpoolFailureOutcome.Rejected)]
+    [InlineData(true, SpoolFailureOutcome.Unknown)]
+    public async Task Cancellation_during_publish_backoff_preserves_the_last_known_outcome(
+        bool ambiguous, SpoolFailureOutcome expected)
+    {
+        var time = new TestClock();
+        using var caller = new CancellationTokenSource();
+        int requests = 0;
+        var client = Make(Factory.From(_ =>
+        {
+            requests++;
+            if (ambiguous)
+                throw new HttpRequestException("Lost response.");
+            return Error(HttpStatusCode.TooManyRequests, "rate_limited");
+        }), time);
+
+        var publish = client.PublishAsync(Publication("retry-key"), caller.Token);
+        await time.WaitForTimerAsync(delay => delay.TotalMilliseconds is >= 250 and <= 300);
+        caller.Cancel();
+
+        var error = await Assert.ThrowsAsync<SpoolOperationCanceledException>(() => Await(publish));
+        Assert.Equal(expected, error.Outcome);
+        Assert.Null(error.ReceiptId);
+        Assert.Equal(1, requests);
+    }
+
     [Fact]
     public async Task Client_retries_a_mutation_after_a_confirmed_broker_rate_limit()
     {
