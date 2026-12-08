@@ -146,6 +146,12 @@ internal sealed class AmqpSender : IAsyncDisposable
             throw new AmqpTransferException("The AMQP publisher could not attach.", SpoolFailureOutcome.NotSubmitted,
                 AmqpTransferException.ErrorCondition(error));
         }
+        catch (AmqpAuthenticationUnavailableException error)
+        {
+            await ResetAsync().ConfigureAwait(false);
+            throw new AmqpTransferException(error.Message, SpoolFailureOutcome.NotSubmitted,
+                "amqp:internal-error");
+        }
         catch (Exception error) when (error is IOException or TimeoutException or SocketException or AuthenticationException
             || error is OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {

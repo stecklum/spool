@@ -1119,7 +1119,7 @@ async fn redrive_dead_letters(
         ));
     }
     let mut unique = HashSet::new();
-    let mut sources = Vec::with_capacity(input.delivery_ids.len());
+    let mut sources = Vec::new();
     for source in input.delivery_ids {
         let id = source
             .parse::<i64>()

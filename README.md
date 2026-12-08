@@ -2,7 +2,7 @@
 
 **Persistent messaging for the applications you already run.**
 
-SPOOL keeps background jobs and application events in a durable queue while your workers are busy, offline, or being redeployed. Run the broker in a single container, publish over HTTP, and process deliveries with a typed .NET client.
+SPOOL keeps background jobs and application events in a durable queue while your workers are busy, offline, or being redeployed. Run the broker in a single container, publish and consume over HTTP or AMQP 1.0 over TLS, and use the same typed .NET API for either transport.
 
 [Quickstart](docs/quickstart.md) · [Broker console](docs/admin.md) · [Documentation](docs/README.md) · [Docker Hub](https://hub.docker.com/r/tstecklum/spool) · [NuGet](https://www.nuget.org/packages/Spool.Client)
 
@@ -28,7 +28,7 @@ Use the [federated profile](docs/auth-profiles.md#federated-setup) to connect an
 ## Publish and process messages from .NET
 
 ```sh
-dotnet add package Spool.Client --version 1.0.0-rc.5
+dotnet add package Spool.Client --version 1.0.0
 ```
 
 Register a worker with your .NET 10 host. Supply the broker origin, namespace and an API key through the `Spool` configuration section.
@@ -46,7 +46,7 @@ var receipt = await publisher.PublishJsonAsync(
     new PublishOptions { DeduplicationKey = reportId });
 ```
 
-Choose HTTP or experimental AMQPS in configuration. A topic publish returns the number of deliveries confirmed by the broker. [Runnable example and configuration](docs/dotnet-sdk.md) · [HTTP API](docs/http-api.md) · [AMQP listener](docs/amqp.md)
+Choose HTTP or AMQPS in configuration. A topic publish returns the number of deliveries confirmed by the broker. [Runnable example and configuration](docs/dotnet-sdk.md) · [HTTP API](docs/http-api.md) · [AMQP listener](docs/amqp.md)
 
 ## See your broker in action
 

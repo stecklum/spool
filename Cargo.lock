@@ -2605,7 +2605,7 @@ dependencies = [
 
 [[package]]
 name = "spool"
-version = "1.0.0-rc.5"
+version = "1.0.0"
 dependencies = [
  "axum",
  "base64 0.23.1",

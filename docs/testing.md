@@ -25,11 +25,11 @@ cargo test --release --locked broker_backup_can_be_restored_consistently -- --ig
 
 The backup test uses the `sqlite3` CLI provided by the hosted Ubuntu runner. For a local run, ensure it is on `PATH`. On Linux or macOS, set `SPOOL_INTEGRATION_BINARY` to the absolute path of the compiled broker and run the SDK test project to include its real broker lifecycle test. These checks cover process crashes and recovery from persisted data.
 
-The [AMQP interoperability test](../sdk/dotnet/Spool.Client.Tests/AmqpIntegrationTests.cs) uses both SDKs, a raw AMQPNetLite client over TLS, and `sqlite3` to check a shared broker. Enable it by building with `cargo build --locked --features experimental-amqp` and setting `SPOOL_AMQP_INTEGRATION_BINARY` to the absolute path of that binary. Build `spoolctl` into the same directory.
+The [AMQP interoperability test](../sdk/dotnet/Spool.Client.Tests/AmqpIntegrationTests.cs) uses both SDKs, a raw AMQPNetLite client over TLS, and `sqlite3` to check a shared broker. Enable it by building with `cargo build --locked --features amqp` and setting `SPOOL_AMQP_INTEGRATION_BINARY` to the absolute path of that binary. Build `spoolctl` into the same directory.
 
 ## Release verification
 
-The [CI workflow](../.github/workflows/ci.yml) runs Rust, SDK, console, crash and backup checks on pull requests and pushes to the default branch. The [release workflow](../.github/workflows/release.yml) verifies the tagged version, builds native Linux amd64 and arm64 images, and packs `Spool.Client` once. Both platforms test that same package against their AMQP-enabled release broker and check container readiness and graceful shutdown. Publication verifies that the package SHA-256 matches the one recorded by both platform jobs. It uses the hosted runner's `sqlite3` to check the container database schema.
+The [CI workflow](../.github/workflows/ci.yml) runs Rust, SDK, console, crash and backup checks on pull requests and pushes to the default branch. The [release workflow](../.github/workflows/release.yml) verifies the tagged version, builds native Linux amd64 and arm64 images, and packs `Spool.Client` once. Each platform tests the same package against the release broker, then verifies authenticated HTTP and AMQPS messaging against the final image. The container check confirms graceful shutdown and persisted settlements. Publication verifies that the package SHA-256 matches the one recorded by both platform jobs.
 
 To publish artifacts, open **Releases → Draft a new release** on GitHub. Under **Choose a tag**, create `v<version>` and select the commit on the default branch that declares this version for the broker and `Spool.Client`. If the matching tag already exists, confirm that it points to that commit before selecting it. Mark `-rc.N` versions as pre-releases and choose **Publish release** to start the workflow.
 
@@ -37,4 +37,4 @@ The workflow uses the GitHub `release.published` event for both regular releases
 
 NuGet.org [Trusted Publishing](https://learn.microsoft.com/en-us/nuget/nuget-org/trusted-publishing) must permit new versions of `Spool.Client` from repository `stecklum/spool`, workflow `release.yml`, and environment `release`.
 
-To resume a failed publication with the current workflow, open **Actions → Release → Run workflow**, select the default branch, and enter the existing published release tag in `release_tag`. The workflow builds from the tag's commit and updates that same release. Leave `release_tag` empty to build and verify candidates without publishing them.
+To build and verify candidates without publishing, open **Actions → Release → Run workflow** and select the default branch. To resume an incomplete publication, open the original run started by the GitHub release and choose **Re-run failed jobs**. This reuses the candidate artifacts from the same run if their jobs succeeded. Publication stops if an existing registry tag or package differs from the verified artifact.

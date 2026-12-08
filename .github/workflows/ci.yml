@@ -24,11 +24,11 @@ jobs:
       - name: Check lints
         run: |
           cargo clippy --locked --all-targets -- -D warnings
-          cargo clippy --locked --all-targets --features experimental-amqp -- -D warnings
+          cargo clippy --locked --all-targets --features amqp -- -D warnings
       - name: Run Rust tests
         run: |
           cargo test --locked
-          cargo test --locked --features experimental-amqp
+          cargo test --locked --features amqp
       - name: Run crash and backup regression tests
         shell: bash
         run: |
@@ -54,8 +54,8 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
-      - name: Build broker with experimental AMQP
-        run: cargo build --locked --features experimental-amqp
+      - name: Build broker with AMQP
+        run: cargo build --locked --features amqp
       - name: Run SDK and AMQP interoperability tests
         run: |
           SPOOL_INTEGRATION_BINARY="$PWD/target/debug/spool" \

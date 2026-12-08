@@ -1,9 +1,9 @@
 # Spool.Client for .NET
 
-Spool.Client targets .NET 10. Publish binary or typed JSON messages and register scoped handlers with the same API over HTTP or experimental AMQPS.
+Spool.Client targets .NET 10. Publish binary or typed JSON messages and register scoped handlers with the same API over HTTP or AMQPS.
 
 ```sh
-dotnet add package Spool.Client --version 1.0.0-rc.5
+dotnet add package Spool.Client --version 1.0.0
 ```
 
 ## Register a worker

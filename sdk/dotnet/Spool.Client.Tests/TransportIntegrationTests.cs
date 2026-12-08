@@ -1,3 +1,5 @@
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
 using System.Threading.Channels;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -11,6 +13,66 @@ namespace Spool.Client.Tests;
 
 public sealed partial class BrokerIntegrationTests
 {
+    [ContainerFact]
+    [Trait("Category", "Container")]
+    public async Task Packaged_sdk_exchanges_deliveries_over_http_and_amqps_on_the_release_image()
+    {
+        var fixture = Environment.GetEnvironmentVariable("SPOOL_CONTAINER_FIXTURE")!;
+        var http = new Uri(Environment.GetEnvironmentVariable("SPOOL_CONTAINER_HTTP")!);
+        var amqp = new Uri(Environment.GetEnvironmentVariable("SPOOL_CONTAINER_AMQPS")!);
+        var producer = (await File.ReadAllTextAsync(Path.Combine(fixture, "publisher.key"))).Trim();
+        var worker = (await File.ReadAllTextAsync(Path.Combine(fixture, "worker.key"))).Trim();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var target = PublishTarget.Queue("jobs");
+        var httpPublisher = new MessagePublisher(new SpoolClient(http, "demo", new ApiKeyCredentialProvider(producer)));
+        var first = await httpPublisher.PublishJsonAsync(target, "job.http", new TestJob(16), cancellationToken: deadline.Token);
+
+        using var root = X509Certificate2.CreateFromPem(
+            await File.ReadAllTextAsync(Path.Combine(fixture, "config", "tls.crt"), deadline.Token));
+        var factory = new AmqpFactory();
+        factory.SSL.RemoteCertificateValidationCallback = (_, peer, _, errors) =>
+        {
+            if (peer is not X509Certificate2 certificate || (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) != 0)
+                return false;
+            using var chain = new X509Chain();
+            chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+            chain.ChainPolicy.CustomTrustStore.Add(root);
+            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            return chain.Build(certificate);
+        };
+        await using var app = BuildApplication("Amqp", amqp, http, factory, producer, worker);
+        var consumers = app.GetServices<IHostedService>().ToArray();
+        foreach (var consumer in consumers)
+            await consumer.StartAsync(deadline.Token);
+        try
+        {
+            var received = await ReadJobAsync(app.GetRequiredService<Observations>(), 16, 1, deadline.Token);
+            Assert.Equal(first.MessageId, received.MessageId);
+        }
+        finally
+        {
+            await Task.WhenAll(consumers.Select(consumer => consumer.StopAsync(deadline.Token)));
+        }
+
+        var second = await app.GetRequiredService<MessagePublisher>()
+            .PublishJsonAsync(target, "job.amqp", new TestJob(17), cancellationToken: deadline.Token);
+        Assert.Equal(1, second.DeliveryCount);
+        var httpWorker = new SpoolClient(http, "demo", new ApiKeyCredentialProvider(worker));
+        var delivery = Assert.Single(await httpWorker.ReceiveAsync(Queue, new(), deadline.Token));
+        Assert.Equal(second.MessageId, delivery.Message.MessageId);
+        await httpWorker.CompleteAsync(delivery.Lease, deadline.Token);
+        Assert.Empty(await httpWorker.ReceiveAsync(Queue, new(), deadline.Token));
+    }
+
+    private sealed class ContainerFactAttribute : FactAttribute
+    {
+        public ContainerFactAttribute()
+        {
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SPOOL_CONTAINER_FIXTURE")))
+                Skip = "The release candidate job provisions the container fixture.";
+        }
+    }
+
     [AmqpFact]
     [Trait("Category", "Integration")]
     public async Task Sdk_switches_transport_with_pending_work_and_receipts()
@@ -210,6 +272,56 @@ public sealed partial class BrokerIntegrationTests
 
     [AmqpFact]
     [Trait("Category", "Integration")]
+    public async Task Amqp_worker_recovers_when_broker_authentication_is_temporarily_unavailable()
+    {
+        await using var environment = await StartAmqpBrokerAsync();
+        var (broker, scratch, certificate, port, _, _) = environment;
+        var (producer, worker, _, factory) = await ConfigureAmqpBrokerAsync(scratch, environment.Control, certificate);
+        var database = Path.Combine(scratch.Path, "broker.db");
+        var publisher = new MessagePublisher(new SpoolClient(
+            broker.Address, "demo", new ApiKeyCredentialProvider(producer.Secret)));
+        var receipt = await publisher.PublishJsonAsync(PublishTarget.Queue("jobs"), "job.auth-recovery", new TestJob(15));
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var address = new Uri($"amqps://127.0.0.1:{port}");
+        var invalid = new AmqpConnection(address, new ApiKeyCredentialProvider(ApiKey), factory);
+        var denied = await Assert.ThrowsAsync<global::Amqp.AmqpException>(
+            () => invalid.ConnectAsync(null, deadline.Token));
+        Assert.Equal("Sasl negotiation failed with code Auth.", denied.Error.Description);
+
+        var credentials = new ObserveReconnectCredentialProvider(worker.Secret);
+        var builder = Host.CreateApplicationBuilder();
+        builder.Services.AddSingleton<Observations>();
+        builder.Services.AddSingleton(new AmqpTransport(() => factory));
+        builder.Services.AddSpool(settings =>
+        {
+            settings.Transport = SpoolTransport.Amqp;
+            settings.BaseAddress = address;
+            settings.AmqpControlAddress = broker.Address;
+        }).UseConsumerCredentials("worker", credentials)
+            .AddConsumer<TestJob, TestHandler>(Queue, options => options.CredentialName = "worker");
+
+        // Make the storage operation used for API-key authentication fail inside the running broker.
+        await RunCommandAsync("sqlite3", database, ".timeout 2000", "ALTER TABLE api_keys RENAME TO offline_api_keys");
+        using var host = builder.Build();
+        await host.StartAsync(deadline.Token);
+        try
+        {
+            await credentials.Reconnected.Task.WaitAsync(deadline.Token);
+            await RunCommandAsync("sqlite3", database, ".timeout 2000", "ALTER TABLE offline_api_keys RENAME TO api_keys");
+            var handled = await ReadJobAsync(host.Services.GetRequiredService<Observations>(), 15, 1, deadline.Token);
+            Assert.Equal(receipt.MessageId, handled.MessageId);
+            await WaitForCompletionAsync(database, handled.DeliveryId, deadline.Token);
+            Assert.False(host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping.IsCancellationRequested);
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [AmqpFact]
+    [Trait("Category", "Integration")]
     public async Task Amqp_receipt_is_recoverable_after_a_read_failure_without_republishing()
     {
         await using var environment = await StartAmqpBrokerAsync();
@@ -253,6 +365,20 @@ public sealed partial class BrokerIntegrationTests
             """)).Trim());
         Assert.Equal("2", (await RunCommandAsync("sqlite3", "-readonly", database,
             "SELECT count(*) FROM deliveries")).Trim());
+    }
+
+    private sealed class ObserveReconnectCredentialProvider(string key) : ICredentialProvider
+    {
+        private int _attempts;
+        internal TaskCompletionSource Reconnected { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public ValueTask<string> GetTokenAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Interlocked.Increment(ref _attempts) == 2)
+                Reconnected.TrySetResult();
+            return ValueTask.FromResult(key);
+        }
     }
 
     private sealed class FailOnceCredentialProvider(string key) : ICredentialProvider
@@ -321,7 +447,7 @@ public sealed partial class BrokerIntegrationTests
         {
             if (!(OperatingSystem.IsMacOS() || OperatingSystem.IsLinux())
                 || string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SPOOL_RC4_INTEGRATION_BINARY")))
-                Skip = "Set SPOOL_RC4_INTEGRATION_BINARY to the broker built from the RC.4 tag with experimental-amqp.";
+                Skip = "Set SPOOL_RC4_INTEGRATION_BINARY to an AMQP-enabled broker built from the RC.4 tag.";
         }
     }
 

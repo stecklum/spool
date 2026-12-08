@@ -1,6 +1,6 @@
 pub(crate) mod access;
 pub(crate) mod admin;
-#[cfg(all(unix, feature = "experimental-amqp"))]
+#[cfg(all(unix, feature = "amqp"))]
 mod amqp;
 mod api;
 #[cfg(unix)]

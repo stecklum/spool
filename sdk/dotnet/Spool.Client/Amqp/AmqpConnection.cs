@@ -55,7 +55,16 @@ internal sealed class AmqpConnection
         var credential = await BearerCredentials.ReadAsync(_credentials, token).ConfigureAwait(false);
         var address = new Address(_address.IdnHost, _address.Port < 0 ? 5671 : _address.Port,
             "spool", credential, "/", "amqps");
-        return await _factory.CreateAsync(address, token, observer).ConfigureAwait(false);
+        try
+        {
+            return await _factory.CreateAsync(address, token, observer).ConfigureAwait(false);
+        }
+        catch (AmqpException error) when (error.Error?.Condition == ErrorCode.UnauthorizedAccess
+            // AMQPNetLite.Core 2.5.5 exposes this wire outcome only in its SASL error text.
+            && error.Error.Description == "Sasl negotiation failed with code SysTemp.")
+        {
+            throw new AmqpAuthenticationUnavailableException();
+        }
     }
 
     internal static async Task<AmqpLink<TLink>> AttachAsync<TLink>(Connection connection, Session session,
@@ -93,5 +102,8 @@ internal sealed class AmqpConnection
         }
     }
 }
+
+internal sealed class AmqpAuthenticationUnavailableException()
+    : IOException("AMQP authentication is temporarily unavailable.");
 
 internal sealed record AmqpLink<TLink>(Connection Connection, TLink Link, Task<Error?> Closed, Attach Response) where TLink : Link;

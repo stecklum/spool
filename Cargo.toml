@@ -1,6 +1,6 @@
 [package]
 name = "spool"
-version = "1.0.0-rc.5"
+version = "1.0.0"
 edition = "2024"
 default-run = "spool"
 license = "MIT"
@@ -8,7 +8,7 @@ repository = "https://github.com/stecklum/spool"
 description = "Persistent message broker for queues and topic subscriptions."
 
 [features]
-experimental-amqp = [
+amqp = [
     "dep:ntex-amqp",
     "dep:ntex-bytes",
     "dep:ntex-io",

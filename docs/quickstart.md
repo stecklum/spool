@@ -37,7 +37,7 @@ docker run -d --name spool --stop-timeout 60 \
   --mount "type=bind,source=$PWD/config,target=/etc/spool,readonly" \
   --mount "type=bind,source=$PWD/control,target=/run/spool-control" \
   --mount "type=bind,source=$PWD/secrets,target=/run/spool-secrets" \
-  tstecklum/spool:1.0.0-rc.5
+  tstecklum/spool:1.0.0
 
 curl --fail --retry 10 --retry-connrefused --retry-delay 1 \
   http://127.0.0.1:3000/livez
@@ -88,7 +88,7 @@ export Spool__PublisherApiKey="$(cat secrets/worker.key)"
 export Spool__WorkerApiKeys__jobs="$Spool__PublisherApiKey"
 ```
 
-From the source checkout, run `dotnet run --project sdk/dotnet/examples/Worker -- http`. Expect a broker receipt and the matching message ID from the handler. To use the package in your own .NET 10 project, install `Spool.Client` version `1.0.0-rc.5` and follow the [SDK guide](dotnet-sdk.md).
+From the source checkout, run `dotnet run --project sdk/dotnet/examples/Worker -- http`. Expect a broker receipt and the matching message ID from the handler. To use the package in your own .NET 10 project, install `Spool.Client` version `1.0.0` and follow the [SDK guide](dotnet-sdk.md).
 
 For a raw HTTP client, follow the [publish, receive and complete exchange](http-api.md#example-queue-lifecycle). Use the same key and queue for either client.
 

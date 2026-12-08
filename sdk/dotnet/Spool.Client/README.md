@@ -1,9 +1,9 @@
 # Spool.Client
 
-Publish background jobs and process durable deliveries from .NET 10. Use one API for HTTP or experimental AMQPS.
+Publish background jobs and process durable deliveries from .NET 10. Use one API for HTTP or AMQPS.
 
 ```sh
-dotnet add package Spool.Client --version 1.0.0-rc.5
+dotnet add package Spool.Client --version 1.0.0
 ```
 
 Provision a queue and application key with the [broker quickstart](https://github.com/stecklum/spool/blob/HEAD/docs/quickstart.md). Configure `Spool:Namespace`, `Spool:BaseAddress`, and `Spool:ApiKey` for a worker using the default identity. Bring the key from a secret store.

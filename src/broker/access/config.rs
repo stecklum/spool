@@ -114,7 +114,7 @@ impl AccessConfig {
                     "AMQP requires a nonzero port and absolute TLS certificate and key paths",
                 ));
             }
-            if !cfg!(all(unix, feature = "experimental-amqp")) {
+            if !cfg!(all(unix, feature = "amqp")) {
                 return Err(AccessError::Invalid(
                     "AMQP support is not available in this build",
                 ));
@@ -349,7 +349,7 @@ tls_cert_file = "/etc/spool/tls/fullchain.pem"
 tls_key_file = "/run/secrets/spool-amqp-key.pem"
 "#
         );
-        if cfg!(all(unix, feature = "experimental-amqp")) {
+        if cfg!(all(unix, feature = "amqp")) {
             let amqp = AccessConfig::parse(config.as_bytes())
                 .unwrap()
                 .amqp

@@ -185,7 +185,7 @@ async fn serve_target(
         _ => None,
     };
 
-    #[cfg(feature = "experimental-amqp")]
+    #[cfg(feature = "amqp")]
     if let Some(config) = &auth.amqp {
         let amqp = super::amqp::Listener::bind(config, authentication)?;
         let access = access.clone();
