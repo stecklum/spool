@@ -6,15 +6,14 @@
 
 ## Startup sequence
 
-[`broker::runtime`](../src/broker/runtime.rs) owns the lifetime of the service.
+[`broker::runtime`](../src/broker/runtime.rs) starts the SQLite worker and supervises the broker in both configuration paths. The worker opens the database and applies pending migrations before accepting commands.
 
-1. Parse [broker configuration](configuration.md#broker-settings), register shutdown signals, and bind the HTTP listener.
-2. Validate the actual listener address and start the storage actor. The worker opens SQLite and applies pending migrations before accepting commands.
-3. Validate configured namespaces and monitoring targets against the store. Load the initial OAuth2 signing keys and prepare the optional webhook worker.
-4. Instantiate readiness and statistics snapshots. Register observable gauges and build the versioned router.
-5. Start the server, health monitor, and any configured sampler or webhook worker in the supervisor's `JoinSet`.
+- With `SPOOL_AUTH_CONFIG`, the runtime loads the stored access policy and prepares the private control socket and data listener. It also prepares the management and experimental AMQP listeners when configured.
+- With token-based configuration, the runtime validates the actual HTTP bind address, checks configured namespaces and monitoring targets, and loads the initial OAuth2 signing keys when configured.
 
-An unusable database or optional configuration can prevent startup. A temporary OTLP export failure is handled independently of readiness. A bound TCP listener alone leaves steps 2–5 unconfirmed.
+After configuration and listener setup, the same supervisor runs the HTTP servers, storage health monitor and configured background tasks. The readiness and statistics gauges stay registered while the supervisor drains those tasks. See the [broker configuration](configuration.md#broker-settings) for bind and authentication settings.
+
+An unusable database or optional configuration can prevent startup. A temporary OTLP export failure is handled independently of readiness. Use `/readyz` to confirm that the broker can serve work after binding.
 
 ## Health and readiness
 
@@ -33,7 +32,7 @@ The HTTP duration metric includes time spent waiting for messages. A receive doe
 
 ## Shutdown and failure propagation
 
-On Unix, SIGINT and SIGTERM initiate shutdown. The supervisor also cancels the shared shutdown token when a supervised component fails or returns unexpectedly. This flips readiness immediately and tells Axum to drain the server. An already accepted long poll can wait for its normal deadline and return an empty batch.
+On Unix, both configuration paths handle SIGINT and SIGTERM through the same shutdown function. The supervisor also cancels the shared shutdown token when a supervised component fails or returns unexpectedly. This flips readiness immediately and tells Axum to drain the server. An already accepted long poll can wait for its normal deadline and return an empty batch.
 
 The webhook worker finishes its in-flight batch, the sampler joins its last blocking task, and the health monitor releases its handle. The runtime waits for the component tasks, drops the remaining storage handles and joins the storage thread. Commands already accepted by the actor can still complete after a client disconnects. The process then shuts down telemetry providers with bounded time for each signal.
 
