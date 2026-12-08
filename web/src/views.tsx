@@ -1,7 +1,8 @@
-import { lazy, Suspense, useMemo, useState, type FormEvent } from 'react'
+import { lazy, Suspense, useMemo, useReducer, useState, type FormEvent } from 'react'
 import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Box, ChevronRight, Clock3, Copy, Gauge, GitBranch, Layers3, ListTodo, Plus, Radio, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Trash2, TriangleAlert } from 'lucide-react'
 import { activity, backlog, deliveryProblems, httpTraffic, latency, messageActivity, pollingTraffic, settlements, throughput, waitLatency } from './series'
 import { overviewSeries, type OverviewHistory } from './overview-series'
+import { createMessageViewState, followsFirstPage, messageViewReducer, summarizeRedrive, type RedriveResult } from './message-view-state'
 import { Button, Empty, Field, LiveStatus, Metric, Modal, Notice, Pager, Refresh, Status } from './components'
 import {
   type History, type Item, type Kind, type Message,
@@ -359,36 +360,19 @@ export function DeadLetters({ auth, params }: { auth: Auth; params: URLSearchPar
   </>
 }
 
-const emptyFilters = { subject: '', id: '', state: '', from: '', to: '' }
 const deliveryStates: Record<string, string> = {
   ready: 'Ready now', delayed: 'Delayed retry', available: 'Stored as available', leased: 'Stored as leased',
   expired_lease: 'Expired lease', completed: 'Completed', dead_lettered: 'Dead lettered', ttl_due: 'TTL due',
   attempts_exhausted: 'Attempts exhausted',
 }
 const dateResult = (value: string) => value ? new Date(value).getTime() : undefined
-const redriveLimit = 100
-type RedriveResult = {
-  sourceDeliveryId: string; status: 'created' | 'existing' | 'missing' | 'not_dead_lettered'; removed: boolean; removedNow?: boolean
-  messageId?: string; deliveryId?: string
-}
 
 function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dead?: boolean }) {
-  const [filters, setFilters] = useState(emptyFilters)
-  const [applied, setApplied] = useState(emptyFilters)
-  const [advanced, setAdvanced] = useState(false)
-  const [cursors, setCursors] = useState<string[]>([])
-  const [selected, setSelected] = useState<Pick<Item, 'messageId' | 'deliveryId'>>()
-  const [follow, setFollow] = useState(true)
-  const [marked, setMarked] = useState<Set<string>>(new Set())
-  const [replay, setReplay] = useState<string[]>()
-  const [notice, setNotice] = useState('')
-  const [redriveIssues, setRedriveIssues] = useState('')
-  const [redriveReceipts, setRedriveReceipts] = useState<RedriveResult[]>([])
-  const [selectionError, setSelectionError] = useState('')
-  const [filterError, setFilterError] = useState('')
+  const [state, dispatch] = useReducer(messageViewReducer, undefined, createMessageViewState)
+  const { draft: filters, applied, advanced, cursors, follow, marked, dialog, filterError, selectionError } = state
+  const { notice, issues: redriveIssues, receipts: redriveReceipts } = summarizeRedrive(state.redriveResults)
   const topic = scope.kind === 'topic'
   const firstPage = !cursors.length
-  const following = follow && firstPage && !selected && !replay && !marked.size
   const list = useLoad<Page<Item>>(path('/messages', { ...scope, before: cursors.at(-1), subject: applied.subject,
     id: applied.id, state: dead ? 'dead_lettered' : applied.state, fromMs: dateResult(applied.from), toMs: dateResult(applied.to) }))
   const items = list.data?.items ?? []
@@ -398,56 +382,18 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
   const markedOnPage = eligible.filter(id => marked.has(id)).length
   const allOnPage = eligible.length > 0 && markedOnPage === eligible.length
 
-  function toggleIds(ids: string[], checked: boolean) {
-    const next = new Set(marked)
-    for (const id of ids) {
-      if (checked) next.add(id)
-      else next.delete(id)
-    }
-    if (next.size > redriveLimit) {
-      setSelectionError('Select up to 100 dead letters per redrive.')
-      return
-    }
-    setMarked(next); setSelectionError('')
-  }
-
-  function clearSelection() {
-    setMarked(new Set()); setSelectionError('')
-  }
+  useRefreshInterval(list.refresh, 10_000, followsFirstPage(state))
 
   function redriven(results: RedriveResult[]) {
-    const created = results.filter(result => result.status === 'created').length
-    const existing = results.filter(result => result.status === 'existing').length
-    const removed = results.filter(result => result.removedNow).length
-    const skipped = results.filter(result => result.status === 'missing' || result.status === 'not_dead_lettered')
-    setNotice([
-      created > 0 && `${created} redriven.`,
-      existing > 0 && `${existing} already redriven.`,
-      removed > 0 && `${removed} originals removed.`,
-    ].filter(Boolean).join(' '))
-    setRedriveIssues(skipped.length ? `Skipped ${skipped.length}: ${skipped.map(result =>
-      `#${result.sourceDeliveryId} (${result.status === 'missing' ? 'missing' : 'no longer a dead letter'})`).join(', ')}.` : '')
-    setRedriveReceipts(results.filter(result => result.messageId && result.deliveryId))
-    const submitted = new Set(results.map(result => result.sourceDeliveryId))
-    setMarked(previous => new Set([...previous].filter(id => !submitted.has(id))))
-    setReplay(undefined); setSelectionError(''); list.refresh()
+    dispatch({ type: 'finishRedrive', results })
+    list.refresh()
   }
 
-  useRefreshInterval(list.refresh, 10_000, following)
-
-  function submitFilters(event: FormEvent) {
-    event.preventDefault()
-    if (filters.from && filters.to && new Date(filters.from) > new Date(filters.to)) {
-      setFilterError('The start of the acceptance range must be before its end.')
-      return
-    }
-    setFilterError('')
-    setCursors([])
-    clearSelection()
-    setApplied({ ...filters, subject: filters.subject.trim() })
-  }
-
-  const setFilter = (key: keyof typeof filters, value: string) => setFilters({ ...filters, [key]: value })
+  const setFilter = (key: keyof typeof filters, value: string) => dispatch({ type: 'editFilter', key, value })
+  const toggleIds = (ids: string[], checked: boolean) => dispatch({ type: 'toggleSelection', ids, checked })
+  const showMessage = (item: Pick<Item, 'messageId' | 'deliveryId'>) => dispatch({ type: 'showMessage', item })
+  const confirmRedrive = (ids: string[]) => dispatch({ type: 'confirmRedrive', ids })
+  const closeDialog = () => dispatch({ type: 'closeDialog' })
   const filtered = Object.values(applied).some(Boolean)
   const hasDraft = Object.values(filters).some(Boolean)
   const labels = {
@@ -461,10 +407,13 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
           : follow && !firstPage ? 'Auto-refresh resumes on the first page.' : 'Newest entries first'}</p>
       </div>
       <div className="heading-actions"><label className="check"><input type="checkbox" checked={follow}
-        onChange={event => setFollow(event.target.checked)} /> Live first page</label>
+        onChange={event => dispatch({ type: 'setFollow', follow: event.target.checked })} /> Live first page</label>
         <Refresh run={list.refresh} busy={list.loading || list.refreshing} /></div>
     </div>
-    <form className="message-filters" onSubmit={submitFilters}>
+    <form className="message-filters" onSubmit={event => {
+      event.preventDefault()
+      dispatch({ type: 'applyFilters' })
+    }}>
       <div className="filter-grid">
         <Field label={labels.id}><input inputMode="numeric" pattern="[0-9]*" placeholder="Exact ID" value={filters.id}
           onChange={event => setFilter('id', event.target.value)} /></Field>
@@ -474,11 +423,9 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
           <option value="">All states</option>{Object.entries(deliveryStates).map(([value, label]) =>
             <option value={value} key={value}>{label}</option>)}</select></Field>}
         <button type="button" className="button secondary" aria-expanded={advanced} aria-controls="delivery-date-fields"
-          onClick={() => setAdvanced(!advanced)}><SlidersHorizontal size={15} aria-hidden /> Dates</button>
+          onClick={() => dispatch({ type: 'toggleDates' })}><SlidersHorizontal size={15} aria-hidden /> Dates</button>
         <Button type="submit" variant="primary">Apply filters</Button>
-        {(filtered || hasDraft) && <Button variant="ghost" onClick={() => {
-          setFilters(emptyFilters); setApplied(emptyFilters); setCursors([]); setFilterError(''); clearSelection()
-        }}>Clear filters</Button>}
+        {(filtered || hasDraft) && <Button variant="ghost" onClick={() => dispatch({ type: 'clearFilters' })}>Clear filters</Button>}
       </div>
       <div id="delivery-date-fields" hidden={!advanced}>
         <div className="filter-grid date-filters">
@@ -499,7 +446,7 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
       <div className="table-wrap"><table><thead><tr><th>Original delivery</th><th>Copy delivery</th><th>Copy message</th><th>Outcome</th></tr></thead>
         <tbody>{redriveReceipts.map(result => <tr key={result.sourceDeliveryId}>
           <td>#{result.sourceDeliveryId}</td><td>#{result.deliveryId}</td>
-          <td><button className="table-link" onClick={() => setSelected({ messageId: result.messageId!, deliveryId: result.deliveryId })}>#{result.messageId}</button></td>
+          <td><button className="table-link" onClick={() => showMessage({ messageId: result.messageId, deliveryId: result.deliveryId })}>#{result.messageId}</button></td>
           <td>{result.status === 'created' ? 'Created' : 'Already redriven'}{result.removed && ' · Original removed'}</td>
         </tr>)}</tbody>
       </table></div>
@@ -507,8 +454,8 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
     {canSelect && marked.size > 0 && <div className="selection-bar" role="group" aria-label="Dead-letter selection">
       <strong role="status">{marked.size} selected</strong>
       <div className="row-actions">
-        <Button onClick={clearSelection} variant="ghost">Clear selection</Button>
-        <Button onClick={() => setReplay([...marked])} variant="primary"><RotateCcw size={15} aria-hidden /> Redrive selected</Button>
+        <Button onClick={() => dispatch({ type: 'clearSelection' })} variant="ghost">Clear selection</Button>
+        <Button onClick={() => confirmRedrive([...marked])} variant="primary"><RotateCcw size={15} aria-hidden /> Redrive selected</Button>
       </div>
     </div>}
     <Notice message={selectionError} />
@@ -523,26 +470,26 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
           checked={marked.has(item.deliveryId)} aria-label={`Select delivery ${item.deliveryId}`}
           onChange={event => toggleIds([item.deliveryId!], event.target.checked)} />}</td>}
         <td className="mono">#{item.deliveryId ?? item.messageId}</td>
-        <td><button className="table-link subject-link" onClick={() => setSelected(item)}>{item.subject}</button></td>
+        <td><button className="table-link subject-link" onClick={() => showMessage(item)}>{item.subject}</button></td>
         {dead && <td className="mono">{item.namespace} / {item.target}{item.subscription && `/${item.subscription}`}</td>}
         <td><DeliveryState state={item.state} status={item.status} />
           {item.status === 'delayed' && <small>Available {timestamp(item.availableAtMs)}</small>}</td>
         <td>{item.attempt ?? item.deliveryCount ?? '—'}</td>
         <td>{timestamp(dead ? item.deadLetteredAtMs : item.acceptedAtMs)}</td>
         {dead && <><td>{item.reason?.replaceAll('_', ' ')}</td>
-          <td>{item.redriveMessageId ? <button className="table-link" onClick={() => setSelected({ messageId: item.redriveMessageId!,
+          <td>{item.redriveMessageId ? <button className="table-link" onClick={() => showMessage({ messageId: item.redriveMessageId!,
             deliveryId: item.redriveDeliveryId })}>Delivery #{item.redriveDeliveryId}</button> : '—'}</td></>}
         <td><div className="row-actions">
-          <Button variant="ghost" onClick={() => setSelected(item)}>View</Button>
+          <Button variant="ghost" onClick={() => showMessage(item)}>View</Button>
           {item.deliveryId && canRedrive(item) &&
-            <Button variant="ghost" onClick={() => setReplay([item.deliveryId!])}><RotateCcw size={14} aria-hidden /> Redrive</Button>}
+            <Button variant="ghost" onClick={() => confirmRedrive([item.deliveryId!])}><RotateCcw size={14} aria-hidden /> Redrive</Button>}
         </div></td>
       </tr>)}</tbody></table></div> : list.loading ? <Empty text="Loading messages…" />
       : !list.error && <Empty text={filtered ? 'No entries match the applied filters.' : dead ? 'No dead letters in this scope.' : 'No entries in this resource yet.'} />}
-    {(list.data || cursors.length > 0) && <Pager cursors={cursors} next={list.data?.nextBefore} update={setCursors}
+    {(list.data || cursors.length > 0) && <Pager cursors={cursors} next={list.data?.nextBefore} update={cursors => dispatch({ type: 'changePage', cursors })}
       loading={list.loading || list.refreshing} count={list.data?.items.length} />}
-    {selected && <MessageDialog key={selected.messageId} item={selected} auth={auth} close={() => setSelected(undefined)} />}
-    {replay && <Redrive ids={replay} auth={auth} close={() => setReplay(undefined)} saved={redriven} />}
+    {dialog?.kind === 'message' && <MessageDialog key={dialog.item.messageId} item={dialog.item} auth={auth} close={closeDialog} />}
+    {dialog?.kind === 'redrive' && <Redrive ids={dialog.ids} auth={auth} close={closeDialog} saved={redriven} />}
   </section>
 }
 
