@@ -354,7 +354,7 @@ public sealed partial class BrokerIntegrationTests
             if (!(OperatingSystem.IsMacOS() || OperatingSystem.IsLinux()))
                 Skip = "The broker control socket requires Unix.";
             else if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SPOOL_AMQP_INTEGRATION_BINARY")))
-                Skip = "Set SPOOL_AMQP_INTEGRATION_BINARY to the broker built with experimental-amqp.";
+                Skip = "Set SPOOL_AMQP_INTEGRATION_BINARY to the broker built with amqp.";
         }
     }
 }

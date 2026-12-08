@@ -8,7 +8,7 @@
 
 [`broker::runtime`](../src/broker/runtime.rs) starts the SQLite worker and supervises the broker in both configuration paths. The worker opens the database and applies pending migrations before accepting commands.
 
-- With `SPOOL_AUTH_CONFIG`, the runtime loads the stored access policy and prepares the private control socket and data listener. It also prepares the management and experimental AMQP listeners when configured.
+- With `SPOOL_AUTH_CONFIG`, the runtime loads the stored access policy and prepares the private control socket and data listener. It also prepares the management and AMQP listeners when configured.
 - With token-based configuration, the runtime validates the actual HTTP bind address, checks configured namespaces and monitoring targets, and loads the initial OAuth2 signing keys when configured.
 
 After configuration and listener setup, the same supervisor runs the HTTP servers, storage health monitor and configured background tasks. The readiness and statistics gauges stay registered while the supervisor drains those tasks. See the [broker configuration](configuration.md#broker-settings) for bind and authentication settings.

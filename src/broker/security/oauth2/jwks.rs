@@ -160,7 +160,9 @@ pub(in crate::broker) struct JwksProvider {
 
 impl JwksProvider {
     pub(super) fn new(endpoint: Url) -> Result<Self, OAuth2Error> {
+        let test_loopback = cfg!(test) && endpoint.host_str() == Some("127.0.0.1");
         let client = Client::builder()
+            .https_only(!test_loopback)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_proxy()

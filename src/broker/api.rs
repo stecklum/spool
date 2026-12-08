@@ -1,6 +1,6 @@
 mod authentication;
 mod dto;
-mod error;
+pub(super) mod error;
 #[cfg(unix)]
 pub(super) mod target;
 

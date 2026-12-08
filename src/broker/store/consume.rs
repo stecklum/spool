@@ -192,7 +192,7 @@ impl SqliteMessageStore {
         Ok(())
     }
 
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     pub(crate) fn release(
         &mut self,
         access: &ConsumerAccess,
@@ -205,7 +205,7 @@ impl SqliteMessageStore {
         result
     }
 
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     fn release_with_clock(
         &mut self,
         access: &ConsumerAccess,

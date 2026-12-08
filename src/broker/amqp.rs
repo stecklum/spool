@@ -14,6 +14,10 @@ use ntex_amqp::{
 };
 use ntex_io::IoBoxed;
 use ntex_service::{Pipeline, cfg::SharedCfg, fn_service_st};
+use opentelemetry::{
+    KeyValue,
+    metrics::{Counter, UpDownCounter},
+};
 use rustls::{
     ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
@@ -27,7 +31,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     access::{Access, AmqpConfig, Snapshot},
-    api::target::DataAccess,
+    api::{
+        error::ApiError,
+        target::{DataAccess, DataIdentity},
+    },
     security::{Principal, authorization::ApplicationIdentity, rate_limit::TokenBucket},
     store::actor::MessageStoreHandle,
 };
@@ -111,7 +118,8 @@ impl Listener {
         let budget = Rc::new(RefCell::new(TokenBucket::new(25, 25, Instant::now())));
         let mut connections = JoinSet::new();
         let handshake_slots = Arc::new(Semaphore::new(HANDSHAKES));
-        tracing::info!(address = %listener.local_addr()?, "Experimental AMQP listener started");
+        let metrics = AmqpMetrics::new();
+        tracing::info!(address = %listener.local_addr()?, "AMQP listener started");
         let result = loop {
             let accepted = tokio::select! {
                 biased;
@@ -129,9 +137,11 @@ impl Listener {
                 Err(error) => break Err(error),
             };
             if connections.len() >= CONNECTIONS {
+                metrics.refused("connections");
                 continue;
             }
             let Ok(handshake_slot) = handshake_slots.clone().try_acquire_owned() else {
+                metrics.refused("handshakes");
                 continue;
             };
             let tls = tls.clone();
@@ -141,19 +151,28 @@ impl Listener {
             let store = store.clone();
             let shutdown = shutdown.clone();
             let budget = budget.clone();
+            let metrics = metrics.clone();
             connections.spawn_local(async move {
                 let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
                 let Ok(io) = socket
                     .into_std()
                     .and_then(|socket| ntex_net::from_tcp_stream(socket, config))
                 else {
+                    metrics.handshake("failed", "socket");
                     return;
                 };
                 let io = tokio::select! {
                     _ = shutdown.cancelled() => return,
                     result = timeout_at(deadline, tls.call(io)) => match result {
                         Ok(Ok(io)) => IoBoxed::from(io),
-                        _ => return,
+                        Ok(Err(_)) => {
+                            metrics.handshake("failed", "tls");
+                            return;
+                        }
+                        Err(_) => {
+                            metrics.handshake("failed", "timeout");
+                            return;
+                        }
                     },
                 };
                 let (admitted, ready) = oneshot::channel();
@@ -167,6 +186,7 @@ impl Listener {
                     admitted: RefCell::new(Some((admitted, handshake_slot))),
                     tasks: tasks.clone(),
                     connection: connection.clone(),
+                    metrics: metrics.clone(),
                 };
                 let service = Server::builder(fn_service_st(authenticate))
                     .control(fn_service_st(links::control))
@@ -175,14 +195,19 @@ impl Listener {
                 let io_ref = io.get_ref().clone();
                 let mut policy = access.subscribe();
                 let lifetime = async {
-                    if let Ok(Ok((snapshot, expires_at))) = timeout_at(deadline, ready).await {
-                        let expires_in = expires_at
-                            .duration_since(SystemTime::now())
-                            .unwrap_or_default();
-                        tokio::select! {
-                            _ = sleep(expires_in) => {}
-                            _ = policy.wait_for(|current| !Arc::ptr_eq(current, &snapshot)) => {}
+                    match timeout_at(deadline, ready).await {
+                        Ok(Ok((snapshot, expires_at))) => {
+                            let expires_in = expires_at
+                                .duration_since(SystemTime::now())
+                                .unwrap_or_default();
+                            let reason = tokio::select! {
+                                _ = sleep(expires_in) => "credential_expired",
+                                _ = policy.wait_for(|current| !Arc::ptr_eq(current, &snapshot)) => "policy_changed",
+                            };
+                            tracing::debug!(reason, "AMQP session closed");
                         }
+                        Ok(Err(_)) => {}
+                        Err(_) => metrics.handshake("failed", "timeout"),
                     }
                 };
                 tokio::select! {
@@ -194,6 +219,7 @@ impl Listener {
                 }
                 if let Some(connection) = connection.borrow_mut().take() {
                     connection.force_close();
+                    metrics.active.add(-1, &[]);
                 } else {
                     io_ref.terminate();
                 }
@@ -209,6 +235,46 @@ impl Listener {
             join.map_err(io::Error::other)?;
         }
         result
+    }
+}
+
+#[derive(Clone)]
+struct AmqpMetrics {
+    active: UpDownCounter<i64>,
+    handshakes: Counter<u64>,
+    refused: Counter<u64>,
+}
+
+impl AmqpMetrics {
+    fn new() -> Self {
+        let meter = super::metrics::meter();
+        let active = meter
+            .i64_up_down_counter("spool.broker.amqp.connections.active")
+            .build();
+        active.add(0, &[]);
+        Self {
+            active,
+            handshakes: meter.u64_counter("spool.broker.amqp.handshakes").build(),
+            refused: meter
+                .u64_counter("spool.broker.amqp.connections.refused")
+                .build(),
+        }
+    }
+
+    fn handshake(&self, outcome: &'static str, reason: &'static str) {
+        self.handshakes.add(
+            1,
+            &[
+                KeyValue::new("outcome", outcome),
+                KeyValue::new("reason", reason),
+            ],
+        );
+        tracing::debug!(outcome, reason, "AMQP handshake");
+    }
+
+    fn refused(&self, reason: &'static str) {
+        self.refused.add(1, &[KeyValue::new("reason", reason)]);
+        tracing::debug!(reason, "AMQP connection refused");
     }
 }
 
@@ -228,6 +294,7 @@ struct HandshakeContext {
     admitted: RefCell<Option<HandshakeSlot>>,
     tasks: LinkTasks,
     connection: Rc<RefCell<Option<ConnectionRef>>>,
+    metrics: AmqpMetrics,
 }
 
 async fn authenticate(
@@ -235,41 +302,47 @@ async fn authenticate(
     handshake: Handshake,
 ) -> Result<HandshakeAck<Connection>, HandshakeError> {
     let Handshake::Sasl(handshake) = handshake else {
+        ctx.metrics.handshake("rejected", "sasl_required");
         return Err(HandshakeError::Sasl(SaslCode::Auth));
     };
-    let init = handshake.mechanism("PLAIN").init().await?;
+    let init = handshake.mechanism("PLAIN").init().await.inspect_err(|_| {
+        ctx.metrics.handshake("failed", "sasl_protocol");
+    })?;
     let snapshot = ctx.access.snapshot();
-    let identity = match init.initial_response().and_then(plain_password) {
-        Some(password)
-            if init.mechanism() == "PLAIN"
-                && snapshot.revision != 0
-                && take_token(&ctx.budget)
-                && snapshot.limits.global().is_ok() =>
-        {
-            ctx.authentication
-                .authenticate(&ctx.store, &snapshot, password)
-                .await
-                .ok()
+    let password = init
+        .initial_response()
+        .and_then(plain_password)
+        .filter(|_| init.mechanism() == "PLAIN");
+    let (identity, application) = match authorize(ctx, &snapshot, password).await {
+        Ok(admission) => admission,
+        Err((code, reason)) => {
+            let outcome = if code == SaslCode::Auth {
+                "rejected"
+            } else {
+                "failed"
+            };
+            ctx.metrics.handshake(outcome, reason);
+            init.outcome(code).await?;
+            return Err(HandshakeError::Sasl(code));
         }
-        _ => None,
     };
-    let Some((identity, application)) = identity.and_then(|identity| {
-        let app = identity.principal.application_identity()?;
-        snapshot.limits.application(&app).ok()?;
-        Some((identity, app))
-    }) else {
-        init.outcome(SaslCode::Auth).await?;
-        return Err(HandshakeError::Sasl(SaslCode::Auth));
-    };
-    let open = init.outcome(SaslCode::Ok).await?.open().await?;
+    let open = async { init.outcome(SaslCode::Ok).await?.open().await }
+        .await
+        .inspect_err(|_| {
+            ctx.metrics.handshake("failed", "amqp_open");
+        })?;
     let Some((admitted, _slot)) = ctx.admitted.borrow_mut().take() else {
+        ctx.metrics.handshake("failed", "internal");
         return Err(HandshakeError::Sasl(SaslCode::Sys));
     };
     if identity.expires_at <= SystemTime::now() || !Arc::ptr_eq(&snapshot, &ctx.access.snapshot()) {
+        ctx.metrics.handshake("failed", "admission_changed");
         return Err(HandshakeError::Sasl(SaslCode::Auth));
     }
     let guard = ctx.authentication.guard(snapshot.clone(), &identity);
     *ctx.connection.borrow_mut() = Some(open.sink().get_ref());
+    ctx.metrics.active.add(1, &[]);
+    ctx.metrics.handshake("accepted", "none");
     let _ = admitted.send((snapshot.clone(), identity.expires_at));
     Ok(open.ack(Connection {
         access: LinkAccess {
@@ -286,6 +359,45 @@ async fn authenticate(
         slots: Arc::new(Semaphore::new(LINKS)),
         tasks: ctx.tasks.clone(),
     }))
+}
+
+async fn authorize(
+    ctx: &HandshakeContext,
+    snapshot: &Arc<Snapshot>,
+    password: Option<&str>,
+) -> Result<(DataIdentity, ApplicationIdentity), (SaslCode, &'static str)> {
+    let invalid = (SaslCode::Auth, "credential");
+    let password = password.ok_or(invalid)?;
+    if snapshot.revision == 0 {
+        return Err((SaslCode::SysTemp, "policy_unavailable"));
+    }
+    let limited = (SaslCode::SysTemp, "rate_limit");
+    if !take_token(&ctx.budget) || snapshot.limits.global().is_err() {
+        return Err(limited);
+    }
+    let identity = ctx
+        .authentication
+        .authenticate(&ctx.store, snapshot, password)
+        .await
+        .map_err(|error| match error {
+            ApiError::Unauthorized | ApiError::InvalidAccessToken | ApiError::Forbidden => invalid,
+            ApiError::IdentityProviderUnavailable => (SaslCode::SysTemp, "identity_provider"),
+            // In this path Internal is a storage error while reading an API key.
+            ApiError::BrokerUnavailable | ApiError::Internal => (SaslCode::SysTemp, "storage"),
+            _ => (SaslCode::Sys, "internal"),
+        })?;
+    if identity.expires_at <= SystemTime::now() {
+        return Err(invalid);
+    }
+    if !Arc::ptr_eq(snapshot, &ctx.access.snapshot()) {
+        return Err((SaslCode::SysTemp, "policy_changed"));
+    }
+    let application = identity.principal.application_identity().ok_or(invalid)?;
+    snapshot
+        .limits
+        .application(&application)
+        .map_err(|_| limited)?;
+    Ok((identity, application))
 }
 
 fn plain_password(response: &[u8]) -> Option<&str> {

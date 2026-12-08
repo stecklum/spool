@@ -48,7 +48,7 @@ impl TokenBucket {
         true
     }
 
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     pub(in crate::broker) fn refund(&mut self, count: u32) {
         self.balance = (self.balance + u128::from(count) * TOKEN_UNIT).min(self.capacity);
     }
@@ -124,7 +124,7 @@ impl RateLimits {
         Ok(())
     }
 
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     pub(in crate::broker) fn reserve_requests(
         &self,
         identity: &ApplicationIdentity,
@@ -150,7 +150,7 @@ impl RateLimits {
         true
     }
 
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     pub(in crate::broker) fn refund_requests(&self, identity: &ApplicationIdentity, count: u32) {
         if let Ok(mut global) = self.global.lock() {
             global.refund(count);
@@ -207,7 +207,7 @@ fn token_bucket_enforces_burst_rate_and_fractional_refill() {
     assert!(!bucket.try_take(far));
 }
 
-#[cfg(all(test, unix, feature = "experimental-amqp"))]
+#[cfg(all(test, unix, feature = "amqp"))]
 #[test]
 fn reserve_receive_and_settlement_budget_together() {
     use std::sync::OnceLock;

@@ -34,7 +34,7 @@ impl SqliteMessageStore {
         self.publish_transaction(namespace, message, None)
     }
 
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     pub(in crate::broker) fn publish_with_amqp_receipt(
         &mut self,
         identity: &crate::broker::security::authorization::ApplicationIdentity,

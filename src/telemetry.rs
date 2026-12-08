@@ -28,10 +28,10 @@ fn local_filter() -> EnvFilter {
     })
 }
 
-#[cfg(all(unix, feature = "experimental-amqp"))]
+#[cfg(all(unix, feature = "amqp"))]
 struct ProtocolLogFilter;
 
-#[cfg(all(unix, feature = "experimental-amqp"))]
+#[cfg(all(unix, feature = "amqp"))]
 impl<S: tracing::Subscriber> Layer<S> for ProtocolLogFilter {
     fn event_enabled(
         &self,
@@ -129,7 +129,7 @@ pub(crate) fn init_for_config(
                 !metadata.target().starts_with("opentelemetry")
             }));
     let subscriber = tracing_subscriber::registry().with(local_filter());
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     let subscriber = subscriber.with(ProtocolLogFilter);
     subscriber
         .with(tracing_subscriber::fmt::layer())

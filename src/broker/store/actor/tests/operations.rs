@@ -125,7 +125,7 @@ async fn broker_readiness_tracks_storage_and_shutdown() {
     worker.join().await.unwrap();
 }
 
-#[cfg(all(unix, feature = "experimental-amqp"))]
+#[cfg(all(unix, feature = "amqp"))]
 #[tokio::test]
 async fn amqp_publish_receipt_commands_enforce_access_and_report_storage_operations() {
     use crate::broker::security::{OAuth2Identity, Principal};

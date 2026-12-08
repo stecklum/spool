@@ -23,7 +23,7 @@ use super::{
 
 mod config;
 
-#[cfg(all(unix, feature = "experimental-amqp"))]
+#[cfg(all(unix, feature = "amqp"))]
 pub(super) use config::AmqpConfig;
 pub(crate) use config::{AccessConfig, ApiKeyConfig, DataConfig, OAuthProfile, OidcConfig};
 

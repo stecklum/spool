@@ -4,14 +4,9 @@ on:
   release:
     types: [published]
   workflow_dispatch:
-    inputs:
-      release_tag:
-        description: Resume publication for an existing GitHub release. Leave empty to verify candidates only.
-        type: string
-        required: false
 
 concurrency:
-  group: release-${{ github.event.release.tag_name || inputs.release_tag || github.ref }}
+  group: release-${{ github.event.release.tag_name || github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -40,53 +35,40 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          REQUESTED_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
           EVENT_RELEASE_ID: ${{ github.event.release.id }}
         run: |
-          tag=$REQUESTED_TAG
           commit=$(git rev-parse HEAD)
           test "$commit" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
-          release_id=
-          if [[ "$GITHUB_EVENT_NAME" == release && "$GITHUB_REF" != "refs/tags/$tag" ]]; then
-            echo 'The release must match the event tag.' >&2
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+              printf 'Verify release candidates from %s.\n' "$DEFAULT_BRANCH" >&2
+              exit 1
+            fi
+            printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ || "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]]; then
+            printf 'Invalid release tag %s.\n' "$RELEASE_TAG" >&2
             exit 1
           fi
-          if [[ -n "$tag" ]]; then
-            if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]]; then
-              printf 'Invalid release tag %s.\n' "$tag" >&2
-              exit 1
-            fi
-            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
-              printf 'Resume publication from %s.\n' "$DEFAULT_BRANCH" >&2
-              exit 1
-            fi
-            if ! tagged_commit=$(git rev-parse --verify "refs/tags/$tag^{commit}"); then
-              printf 'Release tag %s was not found.\n' "$tag" >&2
-              exit 1
-            fi
-            if [[ "$GITHUB_EVENT_NAME" == release && "$tagged_commit" != "$commit" ]]; then
-              printf 'Release tag %s moved after the event.\n' "$tag" >&2
-              exit 1
-            fi
-            commit=$tagged_commit
-            if ! git merge-base --is-ancestor "$commit" "origin/$DEFAULT_BRANCH"; then
-              printf 'Release tag %s must point to a commit on %s.\n' "$tag" "$DEFAULT_BRANCH" >&2
-              exit 1
-            fi
-            if [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" != public ]]; then
-              echo 'Publishing requires a public repository.' >&2
-              exit 1
-            fi
-            release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" |
-              jq -er --arg tag "$tag" 'select(.tag_name == $tag and .draft == false and .published_at != null) | .id')
-            if [[ -n "$EVENT_RELEASE_ID" && "$release_id" != "$EVENT_RELEASE_ID" ]]; then
-              printf 'GitHub release for %s changed after the event.\n' "$tag" >&2
-              exit 1
-            fi
-          elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            tag=$GITHUB_REF_NAME
+          if [[ "$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")" != "$commit" ]]; then
+            printf 'Release tag %s moved after the event.\n' "$RELEASE_TAG" >&2
+            exit 1
           fi
-          printf 'commit=%s\ntag=%s\nrelease_id=%s\n' "$commit" "$tag" "$release_id" >> "$GITHUB_OUTPUT"
+          if ! git merge-base --is-ancestor "$commit" "origin/$DEFAULT_BRANCH"; then
+            printf 'Release tag %s must point to a commit on %s.\n' "$RELEASE_TAG" "$DEFAULT_BRANCH" >&2
+            exit 1
+          fi
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" != public ]]; then
+            echo 'Publishing requires a public repository.' >&2
+            exit 1
+          fi
+          release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" |
+            jq -er --arg tag "$RELEASE_TAG" 'select(.tag_name == $tag and .draft == false and .published_at != null) | .id')
+          test "$release_id" = "$EVENT_RELEASE_ID"
+          printf 'commit=%s\ntag=%s\nrelease_id=%s\n' "$commit" "$RELEASE_TAG" "$release_id" >> "$GITHUB_OUTPUT"
 
   package:
     name: Build Spool.Client package
@@ -100,7 +82,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.source.outputs.commit }}
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
@@ -166,7 +147,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.source.outputs.commit }}
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
@@ -189,7 +169,7 @@ jobs:
           name: candidate-sdk
           path: artifacts/nuget
       - name: Build the release broker for SDK integration
-        run: cargo build --release --locked --features experimental-amqp 2>&1 | tee artifacts/reports/rust-release-build.log
+        run: cargo build --release --locked --features amqp 2>&1 | tee artifacts/reports/rust-release-build.log
       - name: Run integration tests against the packed SDK
         run: |
           export NUGET_PACKAGES="$RUNNER_TEMP/spool-packages"
@@ -229,6 +209,7 @@ jobs:
               "Sdk_completes_messaging_lifecycle_against_real_broker",
               "Amqp_and_http_share_authorization_messages_and_lease_settlements",
               "Sdk_switches_transport_with_pending_work_and_receipts",
+              "Amqp_worker_recovers_when_broker_authentication_is_temporarily_unavailable",
           ):
               results = [test for test in tests if test.get("testName", "").endswith(lifecycle)]
               if len(results) != 1 or results[0].get("outcome") != "Passed":
@@ -239,12 +220,13 @@ jobs:
       - name: Build and verify container
         run: |
           docker build --platform "$TARGET_PLATFORM" --provenance=false --tag "$SPOOL_IMAGE" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
             --label "org.opencontainers.image.version=$SPOOL_VERSION" . \
             2>&1 | tee artifacts/reports/container-build.log
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$SPOOL_IMAGE")" = "$TARGET_PLATFORM"
-      - name: Exercise the container from a plain Docker network
+      - name: Exercise HTTP and AMQPS on the release container with the packed SDK
         run: |
+          umask 077
           scratch=$(mktemp -d)
           volume="spool-smoke-${scratch##*.}"
           container=
@@ -254,36 +236,103 @@ jobs:
             rm -rf -- "$scratch"
           }
           trap cleanup EXIT
-          openssl rand -hex 32 > "$scratch/bootstrap"
-          chmod 0444 "$scratch/bootstrap"
+          mkdir "$scratch/config"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=SPOOL release smoke' \
+            -addext 'subjectAltName=IP:127.0.0.1' -keyout "$scratch/config/tls.key" \
+            -out "$scratch/config/tls.crt" 2>"$scratch/openssl.log" || { cat "$scratch/openssl.log"; exit 1; }
+          cat >"$scratch/config/access.toml" <<'TOML'
+          version = 1
+
+          [data.api_keys]
+          enabled = true
+          max_ttl = "1h"
+
+          [control]
+          socket = "/run/spool/admin.sock"
+          allowed_uids = [10001]
+
+          [amqp]
+          bind_addr = "0.0.0.0:5671"
+          tls_cert_file = "/run/fixture/tls.crt"
+          tls_key_file = "/run/fixture/tls.key"
+          TOML
+          cat >"$scratch/config/policy.toml" <<'TOML'
+          version = 1
+
+          [[applications]]
+          namespace = "demo"
+          application = "publisher"
+          publish = ["queue:jobs"]
+
+          [[applications]]
+          namespace = "demo"
+          application = "worker"
+          consume = ["queue:jobs", "subscription:events/audit"]
+          TOML
+          # The test-only credentials are readable by the image UID through this private bind mount.
+          chmod 0755 "$scratch/config"
+          chmod 0444 "$scratch/config/"*
           docker volume create "$volume" >/dev/null
           container=$(docker run --detach --read-only --cap-drop ALL \
-            --security-opt no-new-privileges --tmpfs /tmp --publish 127.0.0.1::3000 \
+            --security-opt no-new-privileges --tmpfs /tmp \
+            --tmpfs /run/spool:uid=10001,gid=10001,mode=0700 \
+            --publish 127.0.0.1::3000 --publish 127.0.0.1::5671 \
             --mount "type=volume,source=$volume,target=/var/lib/spool" \
-            --mount "type=bind,source=$scratch/bootstrap,target=/run/secrets/spool_bootstrap,readonly" \
+            --mount "type=bind,source=$scratch/config,target=/run/fixture,readonly" \
             --env SPOOL_BIND_ADDR=0.0.0.0:3000 --env SPOOL_ALLOW_REMOTE_BIND=1 \
-            --env SPOOL_API_TOKEN_FILE=/run/secrets/spool_bootstrap --env SPOOL_TELEMETRY=off \
+            --env SPOOL_AUTH_CONFIG=/run/fixture/access.toml --env SPOOL_TELEMETRY=off \
             "$SPOOL_IMAGE")
           address="http://$(docker port "$container" 3000/tcp)"
-          if ! curl --noproxy '*' --fail --silent --show-error --retry 30 --retry-all-errors \
-            --retry-delay 1 --retry-max-time 35 --max-time 2 "$address/readyz" >/dev/null; then
-            docker logs "$container"
-            exit 1
-          fi
+          wait_http() {
+            if ! curl --noproxy '*' --fail --silent --show-error --retry 30 --retry-all-errors \
+              --retry-delay 1 --retry-max-time 35 --max-time 2 "$address/$1" >/dev/null; then
+              docker logs "$container"
+              return 1
+            fi
+          }
+          ctl() {
+            docker exec "$container" spoolctl --socket /run/spool/admin.sock "$@"
+          }
+          wait_http livez
+          ctl namespace create demo
+          ctl queue create --namespace demo jobs
+          ctl topic create --namespace demo events
+          ctl subscription create --namespace demo --topic events audit --filter 'job.*'
+          ctl policy apply --file /run/fixture/policy.toml
+          for role in publisher worker; do
+            ctl api-key issue --namespace demo --application "$role" --ttl 10m \
+              --secret-out "/run/spool/$role.key"
+            docker exec "$container" cat "/run/spool/$role.key" >"$scratch/$role.key"
+          done
+          wait_http readyz
           docker exec "$container" sh -ec '
             test "$(id -u):$(id -g)" = 10001:10001
-            test -r /run/secrets/spool_bootstrap
             test -w /var/lib/spool
             test ! -w /
             test -s /etc/ssl/certs/ca-certificates.crt
             test -s /usr/local/share/spool/admin/index.html
             test -s /usr/local/share/spool/admin/assets/third-party-notices.txt
           '
+          NUGET_PACKAGES="$RUNNER_TEMP/spool-packages" \
+            SPOOL_CONTAINER_FIXTURE="$scratch" SPOOL_CONTAINER_HTTP="$address" \
+            SPOOL_CONTAINER_AMQPS="amqps://$(docker port "$container" 5671/tcp)" \
+            dotnet test sdk/dotnet/Spool.Client.Tests --no-restore --configuration Release \
+              -p:SpoolPackageVersion="$SPOOL_VERSION" --filter Category=Container \
+              --results-directory "$PWD/artifacts/reports" --logger 'trx;LogFileName=sdk-container.trx'
+          python3 - <<'PYTHON'
+          from xml.etree import ElementTree
+          results = ElementTree.parse("artifacts/reports/sdk-container.trx").findall(".//{*}UnitTestResult")
+          if len(results) != 1 or results[0].get("outcome") != "Passed":
+              raise SystemExit("The packaged SDK must pass the container test")
+          PYTHON
           docker stop --timeout 60 "$container" >/dev/null
           test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" = 0
-          docker cp "$container:/var/lib/spool/spool.db" "$scratch/spool.db"
-          test -s "$scratch/spool.db"
-          schema=$(sqlite3 "$scratch/spool.db" 'PRAGMA user_version;')
+          mkdir "$scratch/database"
+          docker cp "$container:/var/lib/spool/." "$scratch/database"
+          database="$scratch/database/spool.db"
+          test -s "$database"
+          test "$(sqlite3 "$database" "SELECT count(*) FROM deliveries WHERE state = 'completed';")" = 2
+          schema=$(sqlite3 "$database" 'PRAGMA user_version;')
           [[ "$schema" =~ ^[1-9][0-9]*$ ]]
           printf 'SPOOL_SCHEMA=%s\n' "$schema" >> "$GITHUB_ENV"
       - name: Record artifact identities
@@ -319,7 +368,7 @@ jobs:
   publish:
     name: Publish tested artifacts
     needs: [source, candidate]
-    if: needs.source.outputs.release_id != ''
+    if: github.event_name == 'release' && needs.source.outputs.release_id != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release
@@ -335,7 +384,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.source.outputs.commit }}
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
@@ -524,7 +572,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.publish.outputs.commit }}
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
@@ -570,7 +617,7 @@ jobs:
           dotnet restore "$project" --source https://api.nuget.org/v3/index.json --no-http-cache \
             -p:SpoolPackageVersion="$VERSION"
           dotnet test "$project" --configuration Release --no-restore \
-            -p:SpoolPackageVersion="$VERSION" --filter Category!=Integration
+            -p:SpoolPackageVersion="$VERSION" --filter 'Category!=Integration&Category!=Container&Category!=Compatibility'
 
   announce:
     name: Record verified artifacts in the GitHub release
@@ -597,7 +644,7 @@ jobs:
           notes=$(mktemp)
           trap 'rm -f -- "$notes"' EXIT
           cat >"$notes" <<MARKDOWN
-          SPOOL $VERSION is available for Linux amd64 and arm64. The broker supports HTTP API v1, experimental AMQP 1.0, and SQLite schema $SCHEMA. Spool.Client uses the same API with either transport.
+          SPOOL $VERSION is available for Linux amd64 and arm64. The broker supports HTTP API v1, AMQP 1.0, and SQLite schema $SCHEMA. Spool.Client uses the same API with either transport.
 
           - Source commit: $COMMIT
           - Docker Hub image: $DOCKERHUB_REPOSITORY:$VERSION

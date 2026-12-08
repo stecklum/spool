@@ -170,7 +170,7 @@ enum MessageStoreCommand {
         response: oneshot::Sender<Result<StoredMessage, StoreError>>,
     },
     Publish(PublishCommand),
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     PublishAmqpWithReceipt {
         identity: ApplicationIdentity,
         message: Box<NewMessage>,
@@ -186,7 +186,7 @@ enum MessageStoreCommand {
         request: Box<ReceiveBatchRequest>,
         response: oneshot::Sender<Result<ReceiveBatchResult, StoreError>>,
     },
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     ReceiveAmqp {
         access: ConsumerAccess,
         namespace: EntityName,
@@ -216,7 +216,7 @@ enum MessageStoreCommand {
         settlement: LeaseSettlement,
         response: oneshot::Sender<Result<(), StoreError>>,
     },
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     Release {
         access: ConsumerAccess,
         settlement: LeaseSettlement,
@@ -314,17 +314,17 @@ impl MessageStoreCommand {
             #[cfg(test)]
             Self::Insert { .. } => "insert",
             Self::Publish(_) => "publish",
-            #[cfg(all(unix, feature = "experimental-amqp"))]
+            #[cfg(all(unix, feature = "amqp"))]
             Self::PublishAmqpWithReceipt { .. } => "publish_amqp_with_receipt",
             Self::ReadAmqpPublishReceipt { .. } => "read_amqp_publish_receipt",
             Self::ReceiveBatch { .. } => "receive_batch",
-            #[cfg(all(unix, feature = "experimental-amqp"))]
+            #[cfg(all(unix, feature = "amqp"))]
             Self::ReceiveAmqp { .. } => "receive_batch",
             Self::Complete { .. } => "complete",
             Self::CompleteBatch { .. } => "complete_batch",
             Self::Renew { .. } => "renew",
             Self::Abandon { .. } => "abandon",
-            #[cfg(all(unix, feature = "experimental-amqp"))]
+            #[cfg(all(unix, feature = "amqp"))]
             Self::Release { .. } => "release",
             Self::ListDeadLetters { .. } => "list_dead_letters",
             #[cfg(test)]
@@ -514,7 +514,7 @@ impl MessageStoreHandle {
         .await
     }
 
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     pub(in crate::broker) async fn receive_amqp(
         &self,
         access: ConsumerAccess,
@@ -534,7 +534,7 @@ impl MessageStoreHandle {
         .await
     }
 
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     pub(in crate::broker) fn availability_changed(&self) -> impl Future<Output = ()> + '_ {
         self.availability.notified()
     }
@@ -670,7 +670,7 @@ impl MessageStoreHandle {
         .await
     }
 
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     pub(crate) async fn release(
         &self,
         access: ConsumerAccess,
@@ -714,7 +714,7 @@ impl MessageStoreHandle {
         .await
     }
 
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     pub(in crate::broker) async fn publish_with_amqp_receipt(
         &self,
         identity: ApplicationIdentity,
@@ -1200,7 +1200,7 @@ fn run_command(
             let result = check_access(store).and_then(|()| store.publish(&namespace, *message));
             reply_to_publish(availability, response, result);
         }
-        #[cfg(all(unix, feature = "experimental-amqp"))]
+        #[cfg(all(unix, feature = "amqp"))]
         MessageStoreCommand::PublishAmqpWithReceipt {
             identity,
             message,
@@ -1223,7 +1223,7 @@ fn run_command(
         MessageStoreCommand::ReceiveBatch { request, response } => {
             let _ = response.send(request.reserve(store));
         }
-        #[cfg(all(unix, feature = "experimental-amqp"))]
+        #[cfg(all(unix, feature = "amqp"))]
         MessageStoreCommand::ReceiveAmqp {
             access,
             namespace,
@@ -1290,7 +1290,7 @@ fn run_command(
             }
             let _ = response.send(result);
         }
-        #[cfg(all(unix, feature = "experimental-amqp"))]
+        #[cfg(all(unix, feature = "amqp"))]
         MessageStoreCommand::Release {
             access,
             settlement,
