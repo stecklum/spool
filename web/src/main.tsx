@@ -155,7 +155,7 @@ function Console({ session, refresh, sessionError }: {
         {page === 'topics' && <Resources key={page} kind="topic" auth={auth} params={params} />}
         {page === 'subscriptions' && <Resources key={page} kind="subscription" auth={auth} params={params} />}
         {page === 'dead-letters' && <DeadLetters key={params.toString()} auth={auth} params={params} />}
-        {page === 'diagnostics' && <TelemetryView />}
+        {page === 'diagnostics' && <TelemetryView key={params.toString()} params={params} />}
         {page === 'retention' && <RetentionView auth={auth} />}
         {page === 'configuration' && <ConfigurationView auth={auth} managedPolicy={session.managedPolicy} />}
         {page === 'access' && <AccessView auth={auth} managedPolicy={session.managedPolicy} canIssueKeys={session.canIssueKeys}

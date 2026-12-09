@@ -299,34 +299,8 @@ impl From<StoreError> for ApiError {
             | StoreError::InvalidDeadLetterLimit
             | StoreError::InvalidPageLimit
             | StoreError::InvalidApiKeyLifetime => Self::InvalidRequest,
-            StoreError::WorkerStopped | StoreError::WorkerPanicked => {
-                tracing::error!(
-                    category = "storage_worker_unavailable",
-                    "Broker storage operation failed"
-                );
-                Self::BrokerUnavailable
-            }
-            error => {
-                let category = match error {
-                    StoreError::Publish(_) => "publish",
-                    StoreError::Receive(_) => "receive",
-                    StoreError::ReadLeaseScope(_) => "read_lease_scope",
-                    StoreError::Complete(_) => "complete",
-                    StoreError::Renew(_) => "renew",
-                    StoreError::Prune(_) => "retention",
-                    StoreError::Abandon(_) => "abandon",
-                    StoreError::ReadDeadLetters(_) => "read_dead_letters",
-                    StoreError::ReadApiKey(_) => "read_api_key",
-                    StoreError::InsertApiKey(_) | StoreError::GenerateApiKey(_) => "issue_api_key",
-                    StoreError::RevokeApiKey(_) => "revoke_api_key",
-                    StoreError::ReadNamespace(_) | StoreError::WriteNamespace(_) => "namespace",
-                    StoreError::ReadResource(_) | StoreError::WriteResource(_) => "resource",
-                    StoreError::InvalidStoredData { .. } => "invalid_stored_data",
-                    _ => "storage_operation",
-                };
-                tracing::error!(category, "Broker storage operation failed");
-                Self::Internal
-            }
+            StoreError::WorkerStopped | StoreError::WorkerPanicked => Self::BrokerUnavailable,
+            _ => Self::Internal,
         }
     }
 }

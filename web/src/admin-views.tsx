@@ -405,16 +405,55 @@ export function AuditView() {
   </>
 }
 
-export function TelemetryView() {
+type DiagnosticPage = Page<Diagnostic> & {
+  capture?: { status: 'initializing' | 'fresh' | 'stale' | 'unavailable'; lastPersistedAtMs: number | null; droppedEvents: number }
+}
+const diagnosticComponents = { broker: 'Broker', http: 'HTTP', amqp: 'AMQP', storage: 'Storage', webhook: 'Webhooks' }
+type DiagnosticComponent = keyof typeof diagnosticComponents
+
+function diagnosticTime(value: string | null) {
+  if (!value || !/^\d+$/.test(value)) return ''
+  const date = new Date(Number(value))
+  return Number.isFinite(date.getTime()) && date.getUTCFullYear() <= 9999 ? date.toISOString().slice(0, -1) : ''
+}
+
+function parseDiagnosticTime(value: string) {
+  return value ? Date.parse(value + 'Z') : undefined
+}
+
+export function TelemetryView({ params }: { params: URLSearchParams }) {
   const [kind, setKind] = useState<'log' | 'trace'>('log')
   const [level, setLevel] = useState('')
   const [traceId, setTraceId] = useState('')
   const [appliedTraceId, setAppliedTraceId] = useState('')
+  const [component, setComponent] = useState(() => {
+    const value = params.get('component') ?? ''
+    return Object.hasOwn(diagnosticComponents, value) ? value : ''
+  })
+  const [from, setFrom] = useState(() => diagnosticTime(params.get('fromMs')))
+  const [to, setTo] = useState(() => diagnosticTime(params.get('toMs')))
+  const [timeFilter, setTimeFilter] = useState(() => ({ fromMs: parseDiagnosticTime(from), toMs: parseDiagnosticTime(to) }))
+  const [filterError, setFilterError] = useState('')
   const [before, setBefore] = useState<string>()
   const [detail, setDetail] = useState<Diagnostic>()
   const [live, setLive] = useState(true)
-  const rows = useLoad<Page<Diagnostic>>(path('/telemetry/diagnostics', { kind, level: kind === 'log' ? level : undefined, traceId: appliedTraceId, before }))
+  const rows = useLoad<DiagnosticPage>(path('/telemetry/diagnostics', {
+    kind, component, ...timeFilter, level: kind === 'log' ? level : undefined, traceId: appliedTraceId, before,
+  }))
   useRefreshInterval(rows.refresh, 5000, !before && live && !detail)
+  const capture = rows.data?.capture
+  function applyTimeFilter(event: FormEvent) {
+    event.preventDefault()
+    const fromMs = parseDiagnosticTime(from)
+    const toMs = parseDiagnosticTime(to)
+    if ((fromMs != null && (!Number.isFinite(fromMs) || fromMs < 0))
+      || (toMs != null && (!Number.isFinite(toMs) || toMs < 0))
+      || (fromMs != null && toMs != null && fromMs > toMs)) {
+      setFilterError('Enter valid times with the start at or before the end.')
+      return
+    }
+    setBefore(undefined); setFilterError(''); setTimeFilter({ fromMs, toMs })
+  }
   function filterTrace(id: string) {
     setTraceId(id); setAppliedTraceId(id.toLowerCase()); setBefore(undefined)
   }
@@ -430,12 +469,24 @@ export function TelemetryView() {
         <Refresh run={rows.refresh} /><Button onClick={exportRows} disabled={!rows.data?.items.length}><Download size={15} /> Export page</Button></div>
     </div>
     <Notice message={rows.error} />
-    <section className="panel data-panel"><div className="table-toolbar">
+    {capture && (capture.status !== 'fresh' || capture.droppedEvents > 0) && <p className="scope-banner" role="status">
+      {capture.status === 'initializing' && 'Waiting for the first diagnostics write.'}
+      {capture.status === 'unavailable' && 'Diagnostics capture could not write to local storage.'}
+      {capture.status === 'stale' && 'Diagnostics capture is behind.'}
+      {capture.status !== 'fresh' && capture.lastPersistedAtMs != null && ` Last successful write ${timestamp(capture.lastPersistedAtMs)}.`}
+      {capture.droppedEvents > 0 && ` ${number.format(capture.droppedEvents)} events dropped since broker startup.`}
+    </p>}
+    <section className="panel data-panel" aria-label="Diagnostic events"><div className="table-toolbar">
       <div className="segmented" aria-label="Signal">
-        <button className={kind === 'log' ? 'selected' : ''} onClick={() => { setBefore(undefined); setKind('log') }}>Logs</button>
-        <button className={kind === 'trace' ? 'selected' : ''} onClick={() => { setBefore(undefined); setKind('trace') }}>Trace spans</button>
+        <button aria-pressed={kind === 'log'} className={kind === 'log' ? 'selected' : ''} onClick={() => { setBefore(undefined); setKind('log') }}>Logs</button>
+        <button aria-pressed={kind === 'trace'} className={kind === 'trace' ? 'selected' : ''} onClick={() => { setBefore(undefined); setKind('trace') }}>Trace spans</button>
       </div>
       <div className="heading-actions">
+        <Field label="Component"><select value={component} onChange={event => {
+          setBefore(undefined); setComponent(event.target.value)
+        }}><option value="">All components</option>
+          {Object.entries(diagnosticComponents).map(([id, name]) => <option value={id} key={id}>{name}</option>)}
+        </select></Field>
         {kind === 'log' && <Field label="Severity"><select value={level} onChange={event => { setBefore(undefined); setLevel(event.target.value) }}>
           <option value="">All levels</option><option>INFO</option><option>WARN</option><option>ERROR</option></select></Field>}
         <form className="heading-actions" onSubmit={event => { event.preventDefault(); filterTrace(traceId.trim()) }}>
@@ -446,14 +497,30 @@ export function TelemetryView() {
         </form>
       </div>
     </div>
+      <form className="diagnostic-filters" aria-label="Diagnostic time range" onSubmit={applyTimeFilter}>
+        <Field label="From (UTC)"><input type="datetime-local" step="0.001" value={from} onChange={event => setFrom(event.target.value)} /></Field>
+        <Field label="To (UTC)"><input type="datetime-local" step="0.001" value={to} onChange={event => setTo(event.target.value)} /></Field>
+        <Button type="submit">Apply time range</Button>
+        {(from || to || timeFilter.fromMs != null || timeFilter.toMs != null) && <Button variant="ghost" onClick={() => {
+          setBefore(undefined); setFrom(''); setTo(''); setTimeFilter({ fromMs: undefined, toMs: undefined }); setFilterError('')
+        }}>Clear time range</Button>}
+      </form>
+      <Notice message={filterError} />
+      {(timeFilter.fromMs != null || timeFilter.toMs != null) && <p className="sample-time">
+        {timeFilter.fromMs != null ? timestamp(timeFilter.fromMs) : 'Start of retained history'} to {timeFilter.toMs != null ? timestamp(timeFilter.toMs) : 'now'} (local time)
+      </p>}
       {appliedTraceId && <p className="sample-time">Filtered to trace <code>{appliedTraceId}</code></p>}
       {rows.data?.items.length ? <div className="table-wrap"><table><thead><tr><th>Time</th><th>{kind === 'log' ? 'Severity' : 'Span duration'}</th><th>{kind === 'log' ? 'Message' : 'Span'}</th><th>Trace</th></tr></thead>
         <tbody>{rows.data.items.map(item => <tr key={item.id}><td>{timestamp(item.timeMs)}</td>
           <td>{item.level ? <Status value={item.level.toLowerCase()} /> : item.data.durationMs == null ? '—' : `${number.format(item.data.durationMs)} ms`}</td>
           <td><button className="table-link" onClick={() => setDetail(item)}>{item.data.message ?? item.data.name}</button>
             {item.data.attributes?.['request.duration_ms'] != null && <small>Receive request {number.format(Number(item.data.attributes['request.duration_ms']))} ms including wait</small>}
-            {item.data.fields?.reason && <small>{item.data.fields.reason.replaceAll('_', ' ')}</small>}</td>
-          <td>{item.traceId && <button className="table-link mono" onClick={() => { filterTrace(item.traceId!); setKind('trace') }}>{item.traceId}</button>}</td>
+            {item.data.component && <small>{diagnosticComponents[item.data.component as DiagnosticComponent]}</small>}
+            {item.data.fields?.reason && <small>{item.data.fields.reason.replaceAll('_', ' ')}
+              {item.data.fields.occurrences && ` · ${item.data.fields.occurrences} repeats`}</small>}</td>
+          <td>{item.traceId && <button className="table-link mono" onClick={() => {
+            filterTrace(item.traceId!); setComponent(''); setKind('trace')
+          }}>{item.traceId}</button>}</td>
         </tr>)}</tbody></table></div> : !rows.error && <Empty text={rows.loading ? 'Loading diagnostics…' : 'No diagnostic events match this view.'} />}
       <div className="pager">{before && <Button onClick={() => setBefore(undefined)}>Latest</Button>}<Next cursor={rows.data?.nextBefore} move={setBefore} /></div>
     </section>

@@ -94,10 +94,10 @@ test('administer resources, inspect live deliveries and apply configuration', as
     await expect(latency).toBeVisible()
     await expect(latency.getByRole('button', { name: /^API p95/ }).locator('strong')).toHaveCount(0)
     await page.getByRole('button', { name: 'Reliability', exact: true }).click()
-    await expect(page.getByRole('heading', { name: 'Retries & errors' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Request and component failures' })).toBeVisible()
     await diagnostics.focus()
     await page.keyboard.press('Enter')
-    await expect(page.getByRole('heading', { name: 'Retries & errors' })).toBeHidden()
+    await expect(page.getByRole('heading', { name: 'Request and component failures' })).toBeHidden()
 
     await page.getByRole('link', { name: 'Namespaces' }).click()
     await page.getByRole('button', { name: 'New namespace' }).click()
@@ -439,4 +439,82 @@ test('target console navigation and security controls follow the session scope',
   await expect(page.getByRole('button', { name: 'Issue key' })).toHaveCount(0)
   await page.getByRole('link', { name: 'Sign in again for security changes' }).click()
   expect(freshSignIn).toBe(true)
+})
+
+test('operational signals link to the matching diagnostics window', async ({ page, request }) => {
+  const { broker, recovery, database, stop } = await startConsoleBroker(request)
+  const admin = recovery + '/admin/api/v1'
+  const headers = { Authorization: 'Bearer ' + token }
+  const route = '/v1/namespaces/ops'
+  const target = { kind: 'queue', name: 'jobs' }
+  const publish = { target, subject: 'ops.check', contentType: 'text/plain', payloadBase64: 'aGVsbG8=' }
+  const signals = page.getByRole('region', { name: 'Operational signals' })
+  try {
+    expect((await request.post(broker + '/v1/namespaces', { headers, data: { name: 'ops' } })).status()).toBe(201)
+    expect((await request.post(broker + route + '/queues', { headers, data: { name: 'jobs' } })).status()).toBe(201)
+    expect((await page.request.post(admin + '/session/bootstrap', { headers: { Origin: recovery }, data: { token } })).status()).toBe(204)
+    await page.goto(recovery + '/admin/#overview')
+    await expect(signals.getByText('Disabled')).toBeVisible()
+    await expect(signals.getByText('Latest sample', { exact: false })).toBeVisible({ timeout: 12_000 })
+
+    const receive = (authorization = headers) => request.post(broker + route + '/receive',
+      { headers: authorization, data: { target, limit: 1 } })
+    const empty = await receive()
+    expect(await empty.json()).toMatchObject({ deliveries: [] })
+    expect((await receive({ Authorization: 'Bearer invalid' })).status()).toBe(401)
+    expect((await request.post(broker + route + '/publish', { headers, data: publish })).status()).toBe(201)
+    const delivered = await receive()
+    expect((await delivered.json()).deliveries).toHaveLength(1)
+
+    const triggeredAt = Date.now()
+    const traceId = '1234567890abcdef0000000000000001'
+    const run = promisify(execFile)
+    await run('sqlite3', [database, '.timeout 3000',
+      "CREATE TRIGGER test_publish_failure BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;"])
+    const failed = await request.post(broker + route + '/publish', {
+      headers: { ...headers, traceparent: `00-${traceId}-1234567890abcdef-01` }, data: publish,
+    })
+    expect(failed.status()).toBe(500)
+    await expect(signals.locator('dl div').filter({ hasText: /^5xx/ }).locator('dd')).toHaveText(/^0\.[0-9]+\/s$/,
+      { timeout: 12_000 })
+    await expect(signals.locator('dl div').filter({ hasText: /^Receive with work/ }).locator('dd')).toHaveText(/^0\.[0-9]+\/s$/)
+    await expect(signals.locator('dl div').filter({ hasText: /^Receive empty/ }).locator('dd')).toHaveText(/^0\.[0-9]+\/s$/)
+    await expect(signals.locator('dl div').filter({ hasText: /^Receive failed/ }).locator('dd')).toHaveText(/^0\.[0-9]+\/s$/)
+    await expect(signals.locator('dl div').filter({ hasText: /^Command failures/ }).locator('dd')).toHaveText(/^0\.[0-9]+\/s$/)
+
+    await page.getByLabel('Chart time range').selectOption('60')
+    const sent = page.waitForRequest(request => request.url().includes('/telemetry/diagnostics?'))
+    await signals.getByRole('link', { name: 'View Storage diagnostics' }).click()
+    const params = new URL((await sent).url()).searchParams
+    expect(params.get('component')).toBe('storage')
+    expect(Number(params.get('toMs')) - Number(params.get('fromMs'))).toBe(60 * 60_000)
+    expect(Number(params.get('toMs'))).toBeGreaterThanOrEqual(triggeredAt)
+    await expect(page.getByLabel('Component')).toHaveValue('storage')
+    await expect(page.getByRole('row').filter({ hasText: 'sqlite' })).toHaveCount(1, { timeout: 15_000 })
+
+    const row = page.getByRole('row').filter({ hasText: 'sqlite' })
+    await row.getByRole('button', { name: traceId }).click()
+    await expect(page.getByRole('button', { name: 'Trace spans' })).toHaveAttribute('aria-pressed', 'true')
+    await expect(page.getByLabel('Trace ID')).toHaveValue(traceId)
+    await expect(page.getByLabel('Component')).toHaveValue('')
+    await expect(page.getByRole('button', { name: 'spool.broker.storage.command' })).toBeVisible({ timeout: 12_000 })
+    await page.getByLabel('From (UTC)').fill('2000-01-01T00:00')
+    await page.getByLabel('To (UTC)').fill('2000-01-02T00:00')
+    await page.getByRole('button', { name: 'Apply time range' }).click()
+    await expect(page.getByText('No diagnostic events match this view.')).toBeVisible()
+    await page.route('**/telemetry/diagnostics?**', route => route.fulfill({ json: {
+      items: [], capture: { status: 'stale', lastPersistedAtMs: triggeredAt, droppedEvents: 2 },
+    } }))
+    await page.getByRole('button', { name: 'Refresh' }).click()
+    await expect(page.getByRole('status')).toContainText('Diagnostics capture is behind.')
+    await expect(page.getByRole('status')).toContainText('2 events dropped')
+    await page.setViewportSize({ width: 390, height: 844 })
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+
+    const invalid = await page.request.get(admin + '/telemetry/diagnostics?kind=log&component=storage&fromMs=2&toMs=1')
+    expect(invalid.status()).toBe(400)
+  } finally {
+    await page.goto('about:blank').catch(() => undefined)
+    await stop()
+  }
 })

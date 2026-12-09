@@ -4,7 +4,9 @@ Run one broker per persistent SQLite volume. Use `/livez` to detect a stalled HT
 
 ## Operational logs
 
-The broker logs readiness transitions, startup waiting for an access policy, graceful shutdown, and stale control socket recovery. Policy and settings changes log their revision after the database commit. Queries to operational HTTP routes that take at least one second log the route template, response status and duration. Health probes and receive polls do not generate these slow-request warnings.
+The broker logs readiness transitions, startup waiting for an access policy, graceful shutdown, and stale control socket recovery. Policy and settings changes log their revision after the database commit. Queries to operational HTTP routes that take at least one second log the route template, response status and duration. Health probes, Receive polls and denied authentication or authorization requests are excluded from these slow-request warnings.
+
+The storage actor, AMQP listener and webhook adapter log the first operational failure for each component and reason. Further occurrences in the same 60-second window contribute to a summary. For example, `component=storage reason=sqlite_busy` points to SQLite contention and `component=webhook reason=http_5xx` points to a failing receiver. Expected lease, credential and policy rejections are counted at their applicable boundary. The structured warnings use fixed components and reasons, plus an occurrence count in each summary.
 
 The statistics sampler logs the first failure in a series, then reports the number of failed samples when it recovers. Use Prometheus for request and delivery counts and traces for individual successful operations. Log entries added for these events contain no message bodies, authentication values or configuration documents.
 
@@ -30,12 +32,15 @@ Use OpenTelemetry target gauges to monitor configured queues and subscriptions. 
 | --- | --- |
 | `available`, `leased`, `completed`, `deadLettered` | Counts by persisted delivery state. Dead letters removed during redrive are excluded. |
 | `ready` | Available now, before TTL expiry and below the attempt limit. |
-| `delayed` | Available after a future retry time, still within TTL and under the attempt limit. |
+| `delayed` | Available at a future time, still within TTL and under the attempt limit. Includes scheduled deliveries and delayed retries. |
+| `scheduled` | Waiting for the original schedule with no delivery attempt yet. |
+| `retryDelayed` | Waiting for a retry under the broker's delivery policy. |
+| `oldestReadyAgeMs` | Time since the oldest currently ready delivery became eligible, measured from its availability time. Null when no delivery is ready. |
 | `expiredLeases` | Persisted leased deliveries whose lease expiry passed. |
 | `ttlDue` | Available or leased deliveries awaiting TTL recovery. |
 | `oldestPendingAgeMs` | Age since original acceptance for the oldest available or leased message. Null when there is no pending delivery. |
 
-A delivery can contribute to one physical count and more than one time-based view. Use `available + leased` for the persisted backlog and track `ready` separately. Alert on age only while backlog is positive and the sample is fresh.
+A delivery can contribute to one physical count and more than one time-based view. Use `available + leased` for the persisted backlog and track `ready` separately. Alert on pending age only while backlog is positive and the sample is fresh. For ready age, require a positive ready count and a fresh sample.
 
 ## Telemetry and metrics
 
@@ -49,16 +54,23 @@ A delivery can contribute to one physical count and more than one time-based vie
 | `deliveries.received`, `deliveries.completed`, `deliveries.renewed`, `deliveries.abandoned` | Counter | Committed delivery and settlement transitions. A repeated lease contributes another receive. |
 | `deliveries.retries_scheduled`, `deliveries.dead_lettered`, `deliveries.lease_lost` | Counter | Scheduled retries, terminal transitions by `reason`, and rejected lease settlements. |
 | `storage.command.duration`, `storage.command.queue_wait` | Histogram in seconds | Work inside the actor and time in its queue, respectively. Queue wait excludes time acquiring a channel slot. |
+| `storage.command.failures` | Counter | Technical storage failures by command and reason, including actor unavailability. |
 | `storage.channel.used` | Gauge | Used slots in the 32-entry storage channel, including reserved capacity. |
 | `http.requests`, `http.requests.rejected` | Counter | Requests by route and status. Rejections count 4xx and 503. |
+| `http.client_rejections`, `http.server_errors` | Counter | Disjoint 4xx and 5xx totals by route and status. |
+| `http.receive.outcomes` | Counter | Handled HTTP Receive responses by `outcome=empty\|delivered\|failed`. |
 | `http.request.duration` | Histogram in seconds | HTTP elapsed time, including long polling. |
 | `webhook.attempts`, `webhook.attempt.duration` | Counter and histogram in seconds | Outbound attempts and latency by outcome. |
+| `webhook.failures` | Counter | Failed attempts by response class or technical reason. |
+| `amqp.connections.current`, `amqp.connections.active` | Gauge and UpDownCounter | Current admitted connections and the existing signed connection accounting. Present when the AMQP listener is enabled. |
+| `amqp.handshakes`, `amqp.connections.refused` | Counter | Handshake outcomes and connection or handshake-slot capacity refusals. |
+| `amqp.publish.outcomes` | Counter | Transfer outcomes `accepted\|rejected\|unknown`. An unknown outcome indicates the broker closed the connection because it could not confirm the commit result. |
 | `ready`, `statistics.fresh` | Gauge | Broker readiness, and whether an enabled sampler has a current snapshot. |
-| `target.deliveries`, `target.oldest_pending_age` | Gauge | Fresh per-target delivery counts and age in seconds. Age is omitted for an empty target. |
+| `target.deliveries`, `target.oldest_pending_age`, `target.oldest_ready_age` | Gauge | Fresh per-target delivery counts and ages in seconds. Each age is omitted when its corresponding set is empty. |
 
 The storage histograms and command spans identify AMQP publishes that create a receipt as `operation=publish_amqp_with_receipt` and receipt lookups as `operation=read_amqp_publish_receipt`. Other publishes use `operation=publish`.
 
-Storage counters record transitions after commit. A crash between commit and recording can omit an event. Use persistent counts for current backlog and counters for throughput or failure rates. Metrics reset with the process and serve operational monitoring. The HTTP trace imports incoming W3C context and carries it into the storage span. Outbound webhooks propagate their current context to the receiver.
+Storage counters record transitions after commit. A crash between commit and recording can omit an event. Use persistent counts for current backlog and counters for throughput or failure rates. Metrics reset with the process and serve operational monitoring. The HTTP trace imports incoming W3C context and carries it into the storage span. Successful empty Receive polls produce no end-to-end result span. Outbound webhooks propagate their current context to the receiver.
 
 Useful signals include sustained 429s, low readiness, a growing pending backlog, new dead letters, and sustained growth in actor queue wait. Separate long-poll latency from other API routes before interpreting HTTP tail latency.
 

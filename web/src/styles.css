@@ -96,6 +96,26 @@ code, .mono { font-family: var(--mono); overflow-wrap: anywhere; }
 .telemetry-area > * + * { margin-top: .75rem; }
 .section-toolbar { display: flex; align-items: center; justify-content: space-between; gap: .55rem; flex-wrap: wrap; }
 .section-toolbar h2 { font-size: 1.18rem; }
+.operational-signals { margin-top: 1rem; padding: 1rem; }
+.operational-signals .sample-time { margin: 0; }
+.operational-row { display: grid; grid-template-columns: minmax(5rem, .7fr) minmax(0, 5fr) auto;
+  align-items: baseline; gap: .45rem 1rem; padding-block: .55rem; border-top: 1px solid var(--line); }
+.operational-signals > .section-toolbar { margin-bottom: .45rem; }
+.operational-row:last-child { padding-bottom: 0; }
+.operational-row h3 { font-size: .88rem; }
+.operational-row dl { display: flex; flex-wrap: wrap; gap: .22rem 1.15rem; margin: 0; }
+.operational-row dl div { display: flex; align-items: baseline; gap: .35rem; }
+.operational-row dt, .signal-note { color: var(--muted); font-size: .82rem; }
+.operational-row dd { margin: 0; font-size: .85rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+.operational-row a, .delivery-problems .section-toolbar a { display: inline-flex; align-items: center; gap: .3rem; font-size: .83rem; }
+.diagnostic-filters { display: flex; gap: .6rem 1rem; align-items: end; flex-wrap: wrap; margin-bottom: .8rem; }
+.diagnostic-filters input, .diagnostic-filters select { max-width: 100%; }
+@media (max-width: 560px) {
+  .operational-row { grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
+  .operational-row dl, .operational-row .signal-note { grid-column: 1 / -1; grid-row: 2; }
+  .operational-row a { grid-column: 2; grid-row: 1; }
+  .diagnostic-filters .field { min-width: 0; max-width: 100%; }
+}
 .overview-telemetry { margin-top: 1rem; }
 .overview-toolbar .sample-time { margin: 0; }
 .coverage-note { font-size: .82rem; color: var(--muted); }

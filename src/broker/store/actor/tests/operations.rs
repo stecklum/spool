@@ -276,7 +276,24 @@ fn broker_metrics_record_committed_transitions_only() {
          CREATE TEMP TRIGGER fail_reserve BEFORE UPDATE OF state ON deliveries
              WHEN NEW.state='leased' BEGIN SELECT RAISE(ABORT, 'test receive failure'); END;"
     ).unwrap();
-    assert!(store.publish(&namespace, message(b"fail", None)).is_err());
+    for (payload, key, storage_failure) in [
+        (b"fail" as &[u8], None, true),
+        (b"conflicting duplicate", Some("dedup"), false),
+    ] {
+        let (response, mut result) = oneshot::channel();
+        run_command(
+            &mut store,
+            &Notify::new(),
+            MessageStoreCommand::Publish(PublishCommand {
+                namespace: namespace.clone(),
+                message: Box::new(message(payload, key)),
+                response,
+            }),
+            None,
+        );
+        let error = result.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.diagnostic_reason().is_some(), storage_failure);
+    }
     let access = ConsumerAccess::Trusted;
     assert!(
         store
@@ -361,6 +378,7 @@ fn broker_metrics_record_committed_transitions_only() {
         ("deliveries.abandoned", 1),
         ("deliveries.dead_lettered", 1),
         ("deliveries.retries_scheduled", 1),
+        ("storage.command.failures", 1),
     ] {
         let name = format!("spool.broker.{suffix}");
         let metric = exported
@@ -375,8 +393,22 @@ fn broker_metrics_record_committed_transitions_only() {
         let points: Vec<_> = sum.data_points().collect();
         assert_eq!(points.len(), 1, "{name}");
         assert_eq!(points[0].value(), expected, "{name}");
-        let expected_attributes = usize::from(suffix == "deliveries.dead_lettered");
-        assert_eq!(points[0].attributes().count(), expected_attributes);
+        let keys: Vec<_> = points[0]
+            .attributes()
+            .map(|attribute| attribute.key.as_str())
+            .collect();
+        match suffix {
+            "storage.command.failures" => {
+                let attributes = points[0]
+                    .attributes()
+                    .map(|attribute| (attribute.key.as_str(), attribute.value.as_str()))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                assert_eq!(attributes["operation"], "publish");
+                assert_eq!(attributes["reason"], "sqlite");
+            }
+            "deliveries.dead_lettered" => assert_eq!(keys, ["reason"]),
+            _ => assert!(keys.is_empty(), "{name}: {keys:?}"),
+        }
     }
     provider.shutdown().unwrap();
 }

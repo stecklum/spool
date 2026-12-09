@@ -29,6 +29,11 @@ pub(super) struct BrokerMetrics {
     http_requests: Counter<u64>,
     http_duration: Histogram<f64>,
     http_rejected: Counter<u64>,
+    http_client_rejections: Counter<u64>,
+    http_server_errors: Counter<u64>,
+    receive_outcomes: Counter<u64>,
+    storage_failures: Counter<u64>,
+    webhook_failures: Counter<u64>,
     webhook_attempts: Counter<u64>,
     webhook_duration: Histogram<f64>,
 }
@@ -63,6 +68,11 @@ impl BrokerMetrics {
             http_requests: counter("http.requests"),
             http_duration: duration("http.request.duration", HTTP_BUCKETS),
             http_rejected: counter("http.requests.rejected"),
+            http_client_rejections: counter("http.client_rejections"),
+            http_server_errors: counter("http.server_errors"),
+            receive_outcomes: counter("http.receive.outcomes"),
+            storage_failures: counter("storage.command.failures"),
+            webhook_failures: counter("webhook.failures"),
             webhook_attempts: counter("webhook.attempts"),
             webhook_duration: duration("webhook.attempt.duration", HTTP_BUCKETS),
         }
@@ -79,6 +89,40 @@ impl BrokerMetrics {
         if (400..500).contains(&status) || status == 503 {
             self.http_rejected.add(1, &attributes);
         }
+        if (400..500).contains(&status) {
+            self.http_client_rejections.add(1, &attributes);
+        }
+        if (500..600).contains(&status) {
+            self.http_server_errors.add(1, &attributes);
+        }
+    }
+
+    pub(super) fn receive_result(&self, outcome: &'static str) {
+        self.receive_outcomes
+            .add(1, &[KeyValue::new("outcome", outcome)]);
+    }
+
+    pub(super) fn storage_failure(
+        &self,
+        operation: &'static str,
+        error: &super::store::StoreError,
+    ) {
+        if let Some(reason) = error.diagnostic_reason() {
+            self.storage_failures.add(
+                1,
+                &[
+                    KeyValue::new("operation", operation),
+                    KeyValue::new("reason", reason),
+                ],
+            );
+            super::diagnostics::warn("storage", reason);
+        }
+    }
+
+    pub(super) fn webhook_failure(&self, reason: &'static str) {
+        self.webhook_failures
+            .add(1, &[KeyValue::new("reason", reason)]);
+        super::diagnostics::warn("webhook", reason);
     }
 
     pub(super) fn webhook(&self, outcome: &'static str, elapsed: Duration) {

@@ -38,7 +38,7 @@ export type Message = { messageId: string; namespace: string; subject: string; c
   correlationId?: string; deduplicationKey?: string; payloadBase64?: string; deliveries: Delivery[]; nextBefore?: string }
 export type Values = Record<string, number | null>
 export type Point = { timeMs: number; values: Values }
-export type Sample = { timeMs: number; scope: string; ready: boolean; global?: Point;
+export type Sample = { timeMs: number; scope: string; ready?: boolean; readinessReason?: string | null; amqpEnabled?: boolean; global?: Point;
   target?: Values; targetAtMs?: number; targetStatus?: 'fresh' | 'unavailable' | 'missing'; targetHistoryEnabled?: boolean }
 export type History = { scope: string; bucketMs: number; points: Point[] }
 export type Document = { authorizationToml: string; oauth2Toml: string; monitoringToml: string;
@@ -47,7 +47,7 @@ export type Revision = { revision: number; document: Document }
 export type ApiKey = { keyId: string; application: string; createdAtMs: number; revokedAtMs?: number; expiresAtMs?: number;
   status: 'valid' | 'no_policy' | 'expired' | 'revoked' | 'disabled' }
 export type Diagnostic = { id: string; timeMs: number; kind: string; traceId?: string; level?: string;
-  data: { message?: string; target?: string; name?: string; parentSpanId?: string; spanId?: string;
+  data: { message?: string; component?: string; target?: string; name?: string; parentSpanId?: string; spanId?: string;
     durationMs?: number; fields?: Record<string, string>; attributes?: Record<string, string> } }
 
 export class ApiError extends Error {

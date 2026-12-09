@@ -1,7 +1,10 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{
+        Arc, Mutex, OnceLock, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -23,7 +26,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    AdminError,
+    AdminError, DiagnosticQuery,
     configuration::Active,
     inspect::{self, Reader, Scope},
     now_ms,
@@ -51,14 +54,18 @@ fn signals() -> &'static Signals {
 struct Signals {
     metrics: RwLock<Option<Sample>>,
     diagnostics: Mutex<VecDeque<Diagnostic>>,
+    dropped: AtomicU64,
 }
 
 fn enqueue(event: Diagnostic) {
     if let Ok(mut queue) = signals().diagnostics.try_lock() {
         if queue.len() == MAX_PENDING {
             queue.pop_front();
+            signals().dropped.fetch_add(1, Ordering::Relaxed);
         }
         queue.push_back(event);
+    } else {
+        signals().dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -80,14 +87,20 @@ struct Diagnostic {
 #[derive(Debug)]
 pub(crate) struct MetricTap;
 
+fn string_attribute<'a>(
+    mut attributes: impl Iterator<Item = &'a KeyValue>,
+    key: &str,
+) -> Option<&'a str> {
+    attributes.find_map(|attribute| match &attribute.value {
+        opentelemetry::Value::String(value) if attribute.key.as_str() == key => {
+            Some(value.as_str())
+        }
+        _ => None,
+    })
+}
+
 fn http_group<'a>(attributes: impl Iterator<Item = &'a KeyValue>) -> &'static str {
-    let route = attributes
-        .filter(|attribute| attribute.key.as_str() == "http.route")
-        .find_map(|attribute| match &attribute.value {
-            opentelemetry::Value::String(route) => Some(route.as_str()),
-            _ => None,
-        });
-    match route {
+    match string_attribute(attributes, "http.route") {
         Some("/livez" | "/readyz") => "http.probe",
         Some(super::super::api::RECEIVE_HTTP_ROUTE) => "http.receive",
         Some(route) if route.starts_with("/v1/") => "http.operation",
@@ -170,13 +183,38 @@ impl PushMetricExporter for MetricTap {
                             "http.requests.rejected" => {
                                 format!("{}.rejected/s", http_group(point.attributes()))
                             }
+                            "http.client_rejections" | "http.server_errors" => {
+                                if http_group(point.attributes()) == "http.probe" {
+                                    continue;
+                                }
+                                format!("{name}/s")
+                            }
+                            "http.receive.outcomes" | "amqp.publish.outcomes" => {
+                                let Some(outcome) = string_attribute(point.attributes(), "outcome")
+                                else {
+                                    continue;
+                                };
+                                format!("{name}.{outcome}/s")
+                            }
+                            "amqp.handshakes" => {
+                                if string_attribute(point.attributes(), "outcome") == Some("failed")
+                                {
+                                    *values
+                                        .entry("amqp.handshakes.failed/s".into())
+                                        .or_default() += point.value() as f64 / seconds;
+                                }
+                                format!("{name}/s")
+                            }
                             _ => format!("{name}/s"),
                         };
                         *values.entry(key).or_default() += point.value() as f64 / seconds;
                     }
                 }
                 AggregatedMetrics::U64(MetricData::Gauge(gauge))
-                    if matches!(name, "ready" | "storage.channel.used") =>
+                    if matches!(
+                        name,
+                        "ready" | "storage.channel.used" | "amqp.connections.current"
+                    ) =>
                 {
                     if let Some(point) = gauge.data_points().next() {
                         values.insert(name.to_owned(), point.value() as f64);
@@ -221,8 +259,26 @@ impl PushMetricExporter for MetricTap {
             "http.operation.rejected/s",
             "http.receive.rejected/s",
             "webhook.attempts/s",
+            "webhook.failures/s",
+            "storage.command.failures/s",
+            "http.client_rejections/s",
+            "http.server_errors/s",
+            "http.receive.outcomes.empty/s",
+            "http.receive.outcomes.delivered/s",
+            "http.receive.outcomes.failed/s",
         ] {
             values.entry(rate.to_owned()).or_insert(0.0);
+        }
+        if values.contains_key("amqp.connections.current") {
+            for rate in [
+                "amqp.handshakes.failed/s",
+                "amqp.connections.refused/s",
+                "amqp.publish.outcomes.accepted/s",
+                "amqp.publish.outcomes.rejected/s",
+                "amqp.publish.outcomes.unknown/s",
+            ] {
+                values.entry(rate.to_owned()).or_insert(0.0);
+            }
         }
         for name in OVERVIEW_COUNTERS {
             values.entry(format!("{name}/count")).or_insert(0.0);
@@ -284,6 +340,13 @@ impl SpanExporter for TraceTap {
                     )
                 })
                 .collect::<BTreeMap<_, _>>();
+            let component = match span.name.as_ref() {
+                name if name.starts_with("spool.broker.storage.") => "storage",
+                name if name.starts_with("spool.broker.webhook.") => "webhook",
+                name if name.starts_with("spool.broker.amqp.") => "amqp",
+                "spool.broker.http_request" | "spool.broker.receive.result" => "http",
+                _ => "broker",
+            };
             enqueue(Diagnostic {
                 time_ms: millis(span.start_time),
                 kind: "trace",
@@ -292,7 +355,7 @@ impl SpanExporter for TraceTap {
                 data: json!({"name":span.name,"spanId":span.span_context.span_id().to_string(),
                     "parentSpanId":span.parent_span_id.to_string(),
                     "durationMs":span.end_time.duration_since(span.start_time).unwrap_or_default().as_secs_f64()*1000.0,
-                    "attributes":attributes}),
+                    "attributes":attributes,"component":component}),
             });
         }
         Ok(())
@@ -333,6 +396,8 @@ impl LogExporter for LogTap {
                             | "Broker statistics sampling recovered"
                             | "Broker statistics sampling failed"
                             | "Slow broker HTTP request"
+                            | "Broker operational failure"
+                            | "Broker operational failures repeated"
                     ) =>
                 {
                     message.as_str().to_owned()
@@ -348,7 +413,10 @@ impl LogExporter for LogTap {
                             AnyValue::String(value),
                         ) => Some(value.as_str().chars().take(100).collect::<String>()),
                         (
-                            "http.response.status_code" | "failed_samples" | "revision",
+                            "http.response.status_code"
+                            | "failed_samples"
+                            | "revision"
+                            | "occurrences",
                             AnyValue::Int(value),
                         ) => Some(value.to_string()),
                         ("duration_ms", AnyValue::Double(value)) => Some(format!("{value:.2}")),
@@ -357,6 +425,15 @@ impl LogExporter for LogTap {
                     Some((key.as_str(), value))
                 })
                 .collect::<BTreeMap<_, _>>();
+            // A sidecar failure is reflected in capture status and external logs.
+            // Re-enqueuing the warning would load the same writer that failed.
+            let component = match fields.get("component").map(String::as_str) {
+                Some("telemetry") => continue,
+                Some(known @ ("storage" | "amqp" | "webhook" | "http")) => known,
+                _ if message == "Slow broker HTTP request" => "http",
+                _ if message == "Broker storage operation failed" => "storage",
+                _ => "broker",
+            };
             enqueue(Diagnostic {
                 time_ms: record.timestamp().map(millis).unwrap_or_else(now_ms),
                 kind: "log",
@@ -364,7 +441,7 @@ impl LogExporter for LogTap {
                     .trace_context()
                     .map(|context| context.trace_id.to_string()),
                 level: Some(level),
-                data: json!({"target":target.as_ref(),"message":message,"fields":fields}),
+                data: json!({"target":target.as_ref(),"message":message,"fields":fields,"component":component}),
             });
         }
         Ok(())
@@ -377,11 +454,29 @@ fn millis(time: SystemTime) -> i64 {
         .as_millis() as i64
 }
 
+#[derive(Default)]
+struct Capture {
+    last_persisted_at_ms: Option<i64>,
+    failed: bool,
+}
+
+impl Capture {
+    fn status(&self, now: i64) -> &'static str {
+        match (self.failed, self.last_persisted_at_ms) {
+            (true, _) => "unavailable",
+            (false, None) => "initializing",
+            (false, Some(last)) if now.saturating_sub(last) > 15_000 => "stale",
+            _ => "fresh",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Telemetry {
     path: PathBuf,
     reader: Reader,
     history_slots: Arc<Semaphore>,
+    capture: Arc<RwLock<Capture>>,
     live: Arc<Mutex<BTreeMap<String, (i64, Value)>>>,
 }
 
@@ -393,6 +488,7 @@ impl Telemetry {
             path: path.into(),
             reader,
             history_slots: Arc::new(Semaphore::new(2)),
+            capture: Arc::new(RwLock::new(Capture::default())),
             live: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
@@ -507,13 +603,19 @@ impl Telemetry {
                 .lock()
                 .map(|mut queue| queue.drain(..).collect::<Vec<_>>())
                 .unwrap_or_default();
+            let pending = events.len() as u64;
             let path = self.path.clone();
             let result = tokio::task::spawn_blocking(move || persist(&path, rows, events)).await;
-            if !matches!(result, Ok(Ok(()))) {
-                tracing::warn!(
-                    category = "local_telemetry",
-                    "Console telemetry history could not be written"
-                );
+            let succeeded = matches!(result, Ok(Ok(())));
+            if let Ok(mut capture) = self.capture.write() {
+                capture.failed = !succeeded;
+                if succeeded {
+                    capture.last_persisted_at_ms = Some(now_ms());
+                }
+            }
+            if !succeeded {
+                signals().dropped.fetch_add(pending, Ordering::Relaxed);
+                super::super::diagnostics::warn("telemetry", "sidecar_write");
             }
         }
     }
@@ -564,26 +666,74 @@ impl Telemetry {
             .await
     }
 
-    pub(super) async fn diagnostics(
-        &self,
-        kind: String,
-        level: Option<String>,
-        trace: Option<String>,
-        before: i64,
-    ) -> Result<Value, AdminError> {
-        self.query(move|db|{
-            let mut stmt=db.prepare("SELECT id,time_ms,kind,trace_id,level,data FROM diagnostic
-                WHERE kind=?1 AND (?2 IS NULL OR level=?2) AND (?3 IS NULL OR trace_id=?3)
-                AND id<?4 AND time_ms>=?5 ORDER BY id DESC LIMIT 101")?;
-            let mut items=stmt.query_map(params![kind,level,trace,before,now_ms()-HISTORY_MS],|row|Ok(json!({
-                "id":row.get::<_,i64>(0)?.to_string(),"timeMs":row.get::<_,i64>(1)?,
-                "kind":row.get::<_,String>(2)?,"traceId":row.get::<_,Option<String>>(3)?,
-                "level":row.get::<_,Option<String>>(4)?,"data":value(row.get::<_,String>(5)?)
-            })))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            let next=if items.len()==101 {items.pop();items.last().map(|item|item["id"].clone())} else {None};
-            Ok(json!({"items":items,"nextBefore":next}))
-        }).await
+    pub(super) async fn diagnostics(&self, query: DiagnosticQuery) -> Result<Value, AdminError> {
+        let now = now_ms();
+        let capture = {
+            let capture = self.capture.read().map_err(|_| AdminError::Unavailable)?;
+            let capture = json!({
+                "status": capture.status(now),
+                "lastPersistedAtMs": capture.last_persisted_at_ms,
+                "droppedEvents": signals().dropped.load(Ordering::Relaxed),
+            });
+            capture
+        };
+        let result = self.query(move |db| diagnostics_on(&db, query, now)).await;
+        let mut response = match result {
+            Ok(response) => response,
+            Err(AdminError::Unavailable)
+                if matches!(
+                    capture["status"].as_str(),
+                    Some("initializing" | "unavailable")
+                ) =>
+            {
+                json!({"items":[],"nextBefore":null})
+            }
+            Err(error) => return Err(error),
+        };
+        response["capture"] = capture;
+        Ok(response)
     }
+}
+
+fn diagnostics_on(db: &Connection, query: DiagnosticQuery, now: i64) -> rusqlite::Result<Value> {
+    let from = query
+        .from_ms
+        .unwrap_or_default()
+        .max(now.saturating_sub(HISTORY_MS));
+    let mut stmt = db.prepare(
+        "SELECT id,time_ms,kind,trace_id,level,data FROM diagnostic
+        WHERE kind=?1 AND (?2 IS NULL OR level=?2) AND (?3 IS NULL OR trace_id=?3)
+        AND id<?4 AND time_ms>=?5 AND (?6 IS NULL OR time_ms<=?6)
+        AND (?7 IS NULL OR json_extract(data, '$.component')=?7)
+        ORDER BY id DESC LIMIT 101",
+    )?;
+    let mut items = stmt
+        .query_map(
+            params![
+                query.kind,
+                query.level,
+                query.trace_id,
+                query.before.unwrap_or(i64::MAX),
+                from,
+                query.to_ms,
+                query.component
+            ],
+            |row| {
+                Ok(json!({
+                    "id":row.get::<_,i64>(0)?.to_string(),"timeMs":row.get::<_,i64>(1)?,
+                    "kind":row.get::<_,String>(2)?,"traceId":row.get::<_,Option<String>>(3)?,
+                    "level":row.get::<_,Option<String>>(4)?,"data":value(row.get::<_,String>(5)?)
+                }))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let next = if items.len() == 101 {
+        items.pop();
+        items.last().map(|item| item["id"].clone())
+    } else {
+        None
+    };
+    Ok(json!({"items":items,"nextBefore":next}))
 }
 
 fn overview_bucket_ms(minutes: i64) -> Option<i64> {

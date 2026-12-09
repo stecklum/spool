@@ -123,6 +123,32 @@ pub(crate) enum StoreError {
 }
 
 impl StoreError {
+    pub(super) fn diagnostic_reason(&self) -> Option<&'static str> {
+        use rusqlite::ErrorCode;
+
+        let reason = match self {
+            Self::InvalidStoredData { .. } | Self::EncodeHeaders(_) => "invalid_stored_data",
+            Self::ThreadStart(_) | Self::WorkerStopped | Self::WorkerPanicked | Self::Join(_) => {
+                "worker_unavailable"
+            }
+            Self::SystemTime(_) | Self::TimestampOutOfRange => "clock",
+            Self::GenerateApiKey(_) => "credential_generation",
+            error => match std::error::Error::source(error)?.downcast_ref::<rusqlite::Error>()? {
+                rusqlite::Error::SqliteFailure(code, _) => match code.code {
+                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => "sqlite_busy",
+                    ErrorCode::DiskFull => "disk_full",
+                    ErrorCode::SystemIoFailure | ErrorCode::CannotOpen | ErrorCode::ReadOnly => {
+                        "sqlite_io"
+                    }
+                    ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => "sqlite_corrupt",
+                    _ => "sqlite",
+                },
+                _ => "sqlite",
+            },
+        };
+        Some(reason)
+    }
+
     fn invalid_stored_data(field: &'static str, source: Option<MessageError>) -> Self {
         Self::InvalidStoredData { field, source }
     }
