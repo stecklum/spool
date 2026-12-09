@@ -323,7 +323,7 @@ impl Sessions {
         oidc: &Oidc,
         headers: &HeaderMap,
         query: Callback,
-    ) -> Result<Identity, AdminError> {
+    ) -> Result<(Identity, bool), AdminError> {
         let token = read_cookie(headers, FLOW_COOKIE)?;
         let flow = self
             .flows
@@ -342,7 +342,8 @@ impl Sessions {
             .code
             .filter(|code| !code.is_empty() && code.len() <= 4096)
             .ok_or(AdminError::Unauthorized)?;
-        oidc.exchange(&code, &flow).await
+        let identity = oidc.exchange(&code, &flow).await?;
+        Ok((identity, flow.step_up.is_some()))
     }
 }
 
@@ -917,6 +918,7 @@ mod tests {
         let sessions = Sessions::default();
         for code in [
             "wrong-state",
+            "cancelled",
             "wrong-nonce",
             "weak-acr",
             "expired-authentication",
@@ -964,12 +966,13 @@ mod tests {
                 cookie.split(';').next().unwrap().parse().unwrap(),
             );
             let callback = || Callback {
-                code: Some(code.into()),
+                code: (code != "cancelled").then(|| code.into()),
                 state: Some(state.clone()),
             };
             let result = sessions.finish_oidc(&oidc, &headers, callback()).await;
             if matches!(code, "valid" | "ordinary-login") {
-                let identity = result.unwrap();
+                let (identity, reauthenticated) = result.unwrap();
+                assert_eq!(reauthenticated, privileged);
                 assert_eq!(identity.issuer, "https://issuer.example/");
                 assert_eq!(identity.subject, "auth0|operator");
                 assert_eq!(oidc.has_recent_authentication(&identity), privileged);

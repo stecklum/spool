@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo, useReducer, useState, type FormEvent } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useReducer, useRef, useState, type FormEvent } from 'react'
 import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Box, ChevronRight, Clock3, Copy, Gauge, GitBranch, Layers3, ListTodo, Plus, Radio, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Trash2, TriangleAlert } from 'lucide-react'
 import { activity, amqpPublishOutcomes, backlog, deliveryEligibility, deliveryProblems, httpTraffic, latency, messageActivity, operationalFailures, pollingTraffic, receiveOutcomes, settlements, throughput, waitLatency } from './series'
 import { overviewSeries, type OverviewHistory } from './overview-series'
@@ -30,27 +30,48 @@ const diagnosticGroups = {
   Reliability: [
     { title: 'Delivery failure rates', description: 'Retry, dead-letter and lease loss events per second', series: activity },
     { title: 'Request and component failures', description: 'Failures per second. HTTP excludes health probes.', series: operationalFailures },
-    { title: 'AMQP admission failures', description: 'Failed handshakes and capacity refusals per second', amqp: true,
-      series: [{ key: 'amqp.handshakes.failed/s', label: 'Handshakes failed' },
+    { title: 'AMQP admission failures', description: 'Handshake rejections, technical failures and capacity refusals per second', amqp: true,
+      series: [{ key: 'amqp.handshakes.rejected/s', label: 'Rejected handshakes' },
+        { key: 'amqp.handshakes.failed/s', label: 'Handshakes failed' },
         { key: 'amqp.connections.refused/s', label: 'Capacity refusals' }] },
     { title: 'Lease & publish activity', description: 'Lease renewals, abandons and deduplication per second', series: settlements },
   ],
 }
 
 function useSeries(scope: Scope, live: Live, minutes: number) {
-  const history = useLoad<History>(path('/telemetry/history', { ...scope, minutes }))
+  const history = useLoad<History>(path('/telemetry/history', { ...scope, minutes, aggregation: 'peaks' }))
+  useRefreshInterval(history.refresh, 60_000)
+  const previousStatus = useRef(live.status)
+  useEffect(() => {
+    if (previousStatus.current === 'stale' && live.status === 'live') history.refresh()
+    previousStatus.current = live.status
+  }, [live.status, history.refresh])
   const end = live.sample?.timeMs
+  const peakIntervalMs = history.data?.aggregation === 'peaks' ? history.data.bucketMs : undefined
   const points = useMemo(() => {
     const floor = (end ?? Date.now()) - minutes * 60_000
     const values = new Map<number, Point>()
     for (const point of [...(history.data?.points ?? []), ...live.points]) {
-      if (point.timeMs >= floor) values.set(point.timeMs, point)
+      const timeMs = peakIntervalMs ? Math.floor(point.timeMs / peakIntervalMs) * peakIntervalMs : point.timeMs
+      if (timeMs + (peakIntervalMs ?? 0) < floor) continue
+      if (peakIntervalMs == null) {
+        values.set(timeMs, point)
+        continue
+      }
+      const peak = values.get(timeMs) ?? { timeMs, values: {} }
+      for (const [key, value] of Object.entries(point.values)) {
+        const previous = peak.values[key]
+        if (value != null && (previous == null || value > previous)) peak.values[key] = value
+      }
+      values.set(timeMs, peak)
     }
     return [...values.values()].sort((a, b) => a.timeMs - b.timeMs)
-  }, [history.data, live.points, minutes, end])
+  }, [history.data, live.points, minutes, end, peakIntervalMs])
+  const start = end == null ? undefined : end - minutes * 60_000
   return {
-    points, cadence: history.data?.bucketMs, error: history.error, refresh: history.refresh,
-    loading: history.loading, bounds: end == null ? undefined : [end - minutes * 60_000, end] as const,
+    points, cadence: history.data?.bucketMs, peakIntervalMs, error: history.error,
+    loading: history.loading, bounds: start == null || end == null ? undefined
+      : [peakIntervalMs ? Math.floor(start / peakIntervalMs) * peakIntervalMs : start, end] as const,
   }
 }
 function Range({ minutes, change }: { minutes: number; change: (minutes: number) => void }) {
@@ -73,6 +94,7 @@ const operationalSignals = [
   ] },
   { component: 'amqp', title: 'AMQP', readings: [
     ['Connections', 'amqp.connections.current', ''], ['Failed handshakes', 'amqp.handshakes.failed/s', '/s'],
+    ['Rejected handshakes', 'amqp.handshakes.rejected/s', '/s'],
     ['Capacity refusals', 'amqp.connections.refused/s', '/s'],
   ] },
   { component: 'storage', title: 'Storage', readings: [
@@ -285,17 +307,25 @@ function ResourceCatalog({ kind, auth, namespace }: { kind: Kind; auth: Auth; na
         loading={list.loading || list.refreshing} count={list.data?.items.length} />}
     </section>
     {editor && <ResourceEditor {...editor} auth={auth} close={() => setEditor(undefined)}
-      saved={() => { setMessage(`Resource ${editor.mode === 'delete' ? 'deleted' : 'saved'}.`); list.refresh(); setEditor(undefined) }} />}
+      saved={() => {
+        setMessage(`Resource ${editor.mode === 'delete' ? 'deleted' : 'saved'}.`)
+        list.refresh()
+        setEditor(current => current === editor ? undefined : current)
+      }} />}
   </>
 }
 
 function ResourceEditor({ resource, mode, auth, close, saved }: { resource: Resource; mode: 'create' | 'update' | 'delete'; auth: Auth; close: () => void; saved: () => void }) {
-  const [form, setForm] = useState(resource)
+  const [form, setForm] = useState({
+    kind: resource.kind, namespace: resource.namespace, name: resource.name, topic: resource.topic,
+  })
   const [filters, setFilters] = useState(resource.filters.join('\n'))
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const submit = async (event: FormEvent) => {
-    event.preventDefault(); setBusy(true); setError('')
+    event.preventDefault()
+    if (busy) return
+    setBusy(true); setError('')
     try {
       await request('/resources', mode === 'create' ? 'POST' : mode === 'update' ? 'PUT' : 'DELETE', {
         ...form, namespace: form.kind === 'namespace' ? form.name : form.namespace,
@@ -304,29 +334,32 @@ function ResourceEditor({ resource, mode, auth, close, saved }: { resource: Reso
       saved()
     } catch (error) { setError((error as Error).message) } finally { setBusy(false) }
   }
-  return <Modal title={mode === 'delete' ? `Delete ${resource.kind}` : mode === 'update' ? 'Edit subject filters' : `New ${resource.kind}`} close={close}>
+  return <Modal title={mode === 'delete' ? `Delete ${resource.kind}` : mode === 'update' ? 'Edit subject filters' : `New ${resource.kind}`} close={close} busy={busy}>
     <form className="stack" onSubmit={submit}>
-      {mode === 'delete' ? <p>Delete <strong>{resource.name}</strong>? The resource must be empty and unreferenced.</p> :
-        <>
-          {resource.kind !== 'namespace' && <Field label="Namespace">
-            {mode === 'create' && !canAccess(auth, 'admin') ?
-              <select required value={form.namespace} onChange={event => setForm({ ...form, namespace: event.target.value })}>
-                <option value="">Choose a namespace</option>
-                {namespacesWithRole(auth, 'admin').map(namespace => <option key={namespace}>{namespace}</option>)}
-              </select> :
-              <input required disabled={mode !== 'create'} value={form.namespace}
-                onChange={event => setForm({ ...form, namespace: event.target.value })} />}
-          </Field>}
-          {resource.kind === 'subscription' && <Field label="Topic"><input required disabled={mode !== 'create'}
-            value={form.topic ?? ''} onChange={event => setForm({ ...form, topic: event.target.value })} /></Field>}
-          <Field label="Name"><input required disabled={mode !== 'create'} value={form.name}
-            onChange={event => setForm({ ...form, name: event.target.value })} /></Field>
-          {resource.kind === 'subscription' && <Field label="Subject filters, one per line"><textarea required rows={4} value={filters}
-            onChange={event => setFilters(event.target.value)} /></Field>}
-        </>}
+      <fieldset className="stack dialog-fields" disabled={busy}>
+        {mode === 'delete' ? <p>Delete <strong>{resource.name}</strong>? The resource must be empty and unreferenced.</p> :
+          <>
+            {resource.kind !== 'namespace' && <Field label="Namespace">
+              {mode === 'create' && !canAccess(auth, 'admin') ?
+                <select required value={form.namespace} onChange={event => setForm({ ...form, namespace: event.target.value })}>
+                  <option value="">Choose a namespace</option>
+                  {namespacesWithRole(auth, 'admin').map(namespace => <option key={namespace}>{namespace}</option>)}
+                </select> :
+                <input required disabled={mode !== 'create'} value={form.namespace}
+                  onChange={event => setForm({ ...form, namespace: event.target.value })} />}
+            </Field>}
+            {resource.kind === 'subscription' && <Field label="Topic"><input required disabled={mode !== 'create'}
+              value={form.topic ?? ''} onChange={event => setForm({ ...form, topic: event.target.value })} /></Field>}
+            <Field label="Name"><input required disabled={mode !== 'create'} value={form.name}
+              onChange={event => setForm({ ...form, name: event.target.value })} /></Field>
+            {resource.kind === 'subscription' && <Field label="Subject filters, one per line"><textarea required rows={4} value={filters}
+              onChange={event => setFilters(event.target.value)} /></Field>}
+          </>}
+      </fieldset>
       <Notice message={error} />
-      <div className="form-actions"><Button onClick={close}>Cancel</Button>
-        <Button type="submit" disabled={busy} variant={mode === 'delete' ? 'danger' : 'primary'}>{mode === 'delete' ? 'Delete resource' : 'Save resource'}</Button></div>
+      <div className="form-actions"><Button onClick={close} disabled={busy}>Cancel</Button>
+        <Button type="submit" disabled={busy} variant={mode === 'delete' ? 'danger' : 'primary'}>
+          {mode === 'delete' ? busy ? 'Deleting…' : 'Delete resource' : busy ? 'Saving…' : 'Save resource'}</Button></div>
     </form>
   </Modal>
 }
@@ -465,7 +498,7 @@ function Messages({ scope, auth, view, dead = false }: {
   const topic = scope.kind === 'topic'
   const firstPage = !cursors.length
   const list = useLoad<Page<Item>>(path('/messages', { ...scope, before: cursors.at(-1), subject: applied.subject,
-    id: applied.id, state: dead ? 'dead_lettered' : applied.state, fromMs: dateResult(applied.from), toMs: dateResult(applied.to) }))
+    id: applied.id, state: dead ? 'dead_lettered' : applied.state, sort: dead ? 'dead_lettered' : undefined, fromMs: dateResult(applied.from), toMs: dateResult(applied.to) }))
   const items = list.data?.items ?? []
   const canRedrive = (item: Item) => item.state === 'dead_lettered' && canAccess(auth, 'operator', item.namespace)
   const eligible = items.flatMap(item => item.deliveryId && canRedrive(item) ? [item.deliveryId] : [])
@@ -489,14 +522,14 @@ function Messages({ scope, auth, view, dead = false }: {
   const hasDraft = Object.values(filters).some(Boolean)
   const labels = {
     id: topic ? 'Message ID' : 'Delivery ID', subject: 'Subject', state: topic ? 'Delivery state' : 'State',
-    from: 'Accepted after', to: 'Accepted before',
+    from: dead ? 'Dead-lettered after' : 'Accepted after', to: dead ? 'Dead-lettered before' : 'Accepted before',
   }
   return <section className="panel data-panel messages" aria-label={topic ? 'Published messages' : 'Deliveries'} aria-busy={list.loading}>
     <div className="table-toolbar">
       <div><h2 id="broker-results" tabIndex={-1}>{topic ? 'Published messages' : 'Deliveries'}</h2>
         <p>{follow && marked.size ? 'Auto-refresh paused while items are selected.'
           : follow && !firstPage ? 'Auto-refresh resumes on the first page.'
-            : applied.state === 'scheduled' ? 'Earliest scheduled first' : 'Newest entries first'}</p>
+            : dead ? 'Most recent failure first' : applied.state === 'scheduled' ? 'Earliest scheduled first' : 'Newest entries first'}</p>
       </div>
       <div className="heading-actions"><label className="check"><input type="checkbox" checked={follow}
         onChange={event => dispatch({ type: 'setFollow', follow: event.target.checked })} /> Live first page</label>
@@ -592,11 +625,20 @@ function Messages({ scope, auth, view, dead = false }: {
 function decodePayload(message: Message): { bytes: Uint8Array<ArrayBuffer>; text?: string; mode: string } | null {
   if (message.payloadBase64 == null) return null
   const bytes = Uint8Array.from(atob(message.payloadBase64), char => char.charCodeAt(0))
-  const media = message.contentType.toLowerCase().split(';')[0]
-  if (media === 'application/json' || media.endsWith('+json') || media.startsWith('text/')) {
-    const text = new TextDecoder().decode(bytes)
-    if (media === 'application/json' || media.endsWith('+json')) {
-      try { return { bytes, text: JSON.stringify(JSON.parse(text), null, 2), mode: 'JSON' } } catch { return { bytes, text, mode: 'Text' } }
+  const media = message.contentType.split(';', 1)[0].trim().toLowerCase()
+  const json = media === 'application/json' || media.endsWith('+json')
+  if (json || media.startsWith('text/')) {
+    const parameters = message.contentType.matchAll(/;\s*([^=;\s]+)\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;\s]+))/g)
+    const charset = Array.from(parameters).find(([, name]) => name.toLowerCase() === 'charset')
+    let text: string
+    try {
+      text = new TextDecoder(charset ? (charset[2] ?? charset[3]).replace(/\\(.)/g, '$1') : 'utf-8', { fatal: true }).decode(bytes)
+    } catch {
+      return { bytes, mode: 'Text preview unavailable' }
+    }
+    if (json) {
+      try { return { bytes, text: JSON.stringify(JSON.parse(text), null, 2), mode: 'JSON' } }
+      catch { return { bytes, text, mode: 'Text' } }
     }
     return { bytes, text, mode: 'Text' }
   }

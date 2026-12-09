@@ -40,7 +40,7 @@ export type Values = Record<string, number | null>
 export type Point = { timeMs: number; values: Values }
 export type Sample = { timeMs: number; scope: string; ready?: boolean; readinessReason?: string | null; amqpEnabled?: boolean; global?: Point;
   target?: Values; targetAtMs?: number; targetStatus?: 'fresh' | 'unavailable' | 'missing'; targetHistoryEnabled?: boolean }
-export type History = { scope: string; bucketMs: number; points: Point[] }
+export type History = { scope: string; bucketMs: number; points: Point[]; aggregation?: 'peaks' }
 export type Document = { authorizationToml: string; oauth2Toml: string; monitoringToml: string;
   webhook: { namespace: string; target: string; url: string } | null; historyTargets: { namespace: string; target: string }[] }
 export type Revision = { revision: number; document: Document }
@@ -51,7 +51,7 @@ export type Diagnostic = { id: string; timeMs: number; kind: string; traceId?: s
     durationMs?: number; fields?: Record<string, string>; attributes?: Record<string, string> } }
 
 export class ApiError extends Error {
-  constructor(public readonly status: number, message: string) { super(message) }
+  constructor(public readonly status: number, message: string, public readonly code?: string) { super(message) }
 }
 export async function request<T>(route: string, method = 'GET', body?: unknown, csrf?: string, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
@@ -80,7 +80,8 @@ export async function request<T>(route: string, method = 'GET', body?: unknown, 
       503: 'The broker is temporarily unavailable. Try again shortly.',
     }
     throw new ApiError(response.status, typeof error?.message === 'string' ? error.message
-      : fallback[response.status] ?? `The broker returned HTTP ${response.status}.`)
+      : fallback[response.status] ?? `The broker returned HTTP ${response.status}.`,
+    typeof error?.code === 'string' ? error.code : undefined)
   }
   return response.status === 204 ? undefined as T : response.json()
 }
@@ -118,13 +119,12 @@ export function useLoad<T>(route: string | null) {
     refresh,
   }
 }
-export function useLive(scope: Scope = {}, enabled = true) {
+export function useLive(scope: Scope = {}) {
   const route = path('/telemetry/live', scope)
   const [state, setState] = useState<{ route: string; sample?: Sample; status: 'connecting' | 'live' | 'stale'; points: Point[] }>({
     route: '', status: 'connecting', points: [],
   })
   useEffect(() => {
-    if (!enabled) return
     const events = new EventSource(base + route)
     let lastReceived = performance.now()
     events.addEventListener('sample', event => {
@@ -146,8 +146,8 @@ export function useLive(scope: Scope = {}, enabled = true) {
       if (performance.now() - lastReceived >= 15_000) markStale()
     }, 5000)
     return () => { events.close(); window.clearInterval(watchdog) }
-  }, [route, enabled])
-  return enabled && state.route === route ? state : { status: 'connecting' as const, points: [] as Point[], sample: undefined }
+  }, [route])
+  return state.route === route ? state : { status: 'connecting' as const, points: [] as Point[], sample: undefined }
 }
 export function useRefreshInterval(refresh: () => void, interval: number, enabled = true) {
   useEffect(() => {

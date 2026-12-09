@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react'
 import { AlertCircle, ArrowLeft, ArrowRight, CheckCircle2, Radio, RefreshCw, X } from 'lucide-react'
-import { number } from './api'
+import { base, number } from './api'
 
 export function Notice({ message, success = false }: { message?: string; success?: boolean }) {
   return message ? <div role={success ? 'status' : 'alert'} className={`notice ${success ? 'positive' : ''}`}>
@@ -33,8 +33,14 @@ export function Pager({ cursors, next, update, loading, count }: {
     </div>
   </div>
 }
-export function Modal({ title, children, close, drawer = false }: {
-  title: string; children: ReactNode; close: () => void; drawer?: boolean
+export function ReauthenticateLink() {
+  return <a className="button secondary" href={base + '/session/reauthenticate'} target="_blank" rel="noopener">
+    Sign in again for security changes (opens in a new tab)
+  </a>
+}
+
+export function Modal({ title, children, close, drawer = false, busy = false }: {
+  title: string; children: ReactNode; close: () => void; drawer?: boolean; busy?: boolean
 }) {
   const panel = useRef<HTMLDialogElement>(null)
   const titleId = useId()
@@ -44,9 +50,9 @@ export function Modal({ title, children, close, drawer = false }: {
     return () => { dialog?.close() }
   }, [])
   return <dialog ref={panel} className={drawer ? 'drawer' : undefined}
-    onCancel={event => { event.preventDefault(); close() }} aria-labelledby={titleId}>
+    onCancel={event => { event.preventDefault(); if (!busy) close() }} aria-labelledby={titleId} aria-busy={busy || undefined}>
     <div className="modal-head"><h2 id={titleId}>{title}</h2>
-      <button className="icon-button" aria-label="Close" onClick={close}><X size={20} /></button>
+      <button className="icon-button" aria-label="Close" onClick={close} disabled={busy}><X size={20} /></button>
     </div>
     <div className="modal-body">{children}</div>
   </dialog>
