@@ -63,7 +63,7 @@ export function messageViewReducer(state: MessageViewState, action: MessageViewA
       const draft = action.type === 'showScheduled' ? { ...emptyFilters, state: 'scheduled' }
         : action.type === 'clearFilters' ? emptyFilters : state.draft
       if (draft.from && draft.to && new Date(draft.from) > new Date(draft.to)) {
-        return { ...state, filterError: 'The start of the acceptance range must be before its end.' }
+        return { ...state, filterError: 'The start of the date range must be before its end.' }
       }
       return {
         ...state, draft, applied: { ...draft, subject: draft.subject.trim() },

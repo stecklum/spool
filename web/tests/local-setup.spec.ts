@@ -74,7 +74,12 @@ test('set up a fresh container profile, use its starter queue and reset the admi
     expect((await page.request.post(admin + '/keys', {
       headers: { Origin: origin }, data: { namespace: 'default', application: 'starter' },
     })).status()).toBe(403)
+    await page.route('**/admin/api/v1/keys', async route => {
+      await route.fulfill({ status: 429, json: { code: 'busy', message: 'Try again shortly.' } })
+    }, { times: 1 })
     await page.getByRole('button', { name: 'Create application key' }).click()
+    await expect(page.getByRole('alert')).toHaveText('Try again shortly.')
+    await page.getByRole('button', { name: 'Retry key issuance' }).click()
     const keyField = page.getByLabel('Application API key')
     await expect(keyField).toBeVisible()
     const credential = { Authorization: 'Bearer ' + await keyField.inputValue() }

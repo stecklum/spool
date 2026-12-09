@@ -22,7 +22,7 @@ For a native development build, run `npm --prefix web ci` and `npm --prefix web 
 | Operator | Viewer access plus audited payload viewing and download, dead-letter redrive and retention previews. |
 | Admin | Operator access plus resource management, subscription filters, application keys where enabled, and retention execution within the granted scope. |
 
-Assign a role to an exact OIDC issuer and subject at broker or namespace scope. Broker-wide readiness, telemetry and diagnostics require a broker-scoped role. Global configuration, console role visibility and audit history require a broker-scoped admin. Manage role assignments through the local policy. Browser sessions use HttpOnly and SameSite cookies and add the Secure flag on HTTPS origins. Mutations validate the browser origin and a session-bound CSRF token. Sessions use the configured idle and absolute timeouts and end on restart or after a policy change. Before changing keys or applying configuration, use **Sign in again for security changes** to provide fresh MFA evidence for the same account.
+Assign a role to an exact OIDC issuer and subject at broker or namespace scope. Broker-wide readiness, telemetry and diagnostics require a broker-scoped role. Global configuration, console role visibility and audit history require a broker-scoped admin. Manage role assignments through the local policy. Browser sessions use HttpOnly and SameSite cookies and add the Secure flag on HTTPS origins. Mutations validate the browser origin and a session-bound CSRF token. Sessions use the configured idle and absolute timeouts and end on restart or after a policy change. Before changing keys or applying configuration, use **Sign in again for security changes** to provide fresh MFA evidence for the same account. Complete the confirmation in the new tab, then return to the original tab to continue with your draft.
 
 ## Work with resources and deliveries
 
@@ -33,7 +33,7 @@ Assign a role to an exact OIDC issuer and subject at broker or namespace scope. 
 - Editing a subscription filter affects future publications. A resource must be empty and unreferenced before deletion. Access shows key status checked against the broker clock and application policy. The issuance dialog shows the configured lifetime and the new key's expiration. API-key secrets are returned once when issued. Revocation retains the key record and its audit history.
 - In **Dead letters**, select individual rows or all dead letters on a page. You can accumulate up to 100 selections across pages, then choose **Redrive selected**. Each new copy gets a fresh delivery and attempt budget at its original queue or exact subscription, with the original payload and TTL duration.
 - **Redrive and keep** leaves the originals in the delivery lists. **Redrive and remove** sends the copies and removes the originals from their queue or subscription, the dead-letter list, and current dead-letter counts in the same transaction. The audit log and message history record the removal. Repeating the operation returns the existing copy. Choosing **Redrive and remove** later can remove a previously kept original without sending another copy.
-- The dead-letter list shows when each delivery failed and links to its redrive copy when present. Redrive receipts identify each source and copy, including originals removed from the list. Search the audit log by actor, action or target.
+- The dead-letter list shows the most recent failures first. Its date filters use the time the delivery was dead-lettered. Each entry links to its redrive copy when present. Redrive receipts identify each source and copy, including originals removed from the list. Search the audit log by actor, action or target.
 - **Retention** supports a dry run and explicit application. The [retention rules](operations.md#retention) protect open and deduplicated messages. The store checks eligibility again when the operator applies a preview.
 
 ## Apply and restore configuration
@@ -56,13 +56,13 @@ The console retains up to 24 hours of recent metrics and diagnostics in a separa
 
 The overview totals events across the selected chart intervals, including the current interval. Published messages and completed deliveries count different operations because a topic can create several deliveries from one publish. An incomplete interval may contain some events. The coverage indicator identifies these intervals, and the totals include only recorded samples. Earlier samples that contain rates remain available under **Traffic and storage diagnostics**, along with Receive polling, health probes and latency.
 
-Throughput shows counter rates. Percentiles shown in the console are estimates derived from histogram buckets. The console works with `SPOOL_TELEMETRY=off`. Set `SPOOL_TELEMETRY=otlp` to also send signals to your own collector.
+Throughput shows counter rates. Detailed charts show the highest observed value per series in each displayed interval to retain short spikes. The chart history reloads periodically and after the live connection recovers. Percentiles shown in the console are estimates derived from histogram buckets. The console works with `SPOOL_TELEMETRY=off`. Set `SPOOL_TELEMETRY=otlp` to also send signals to your own collector.
 
 ## Investigate a diagnostic event
 
 **Diagnostics** requires a broker-scoped Viewer or higher. Choose logs or trace spans, optionally filter by component, and enter a time range in UTC. The API accepts `component`, `fromMs` and `toMs` on `GET /admin/api/v1/telemetry/diagnostics` alongside the existing `kind`, `level`, `traceId` and `before` filters. The time bounds are inclusive Unix milliseconds. Component filtering is available for events captured by this version.
 
-Choose a trace ID from a log to look up all captured spans for that trace in the selected time range. The trace-ID filter also works on logs. Open a row for structured details or export the filtered page. Local trace sampling can leave a trace ID without matching spans. Use the external backend for additional context if configured.
+Choose a trace ID from a log to look up all still-retained spans for that trace. The lookup clears the selected time range so it can include spans that began earlier. The trace-ID filter also works on logs. Open a row for structured details or export the filtered page. Local trace sampling can leave a trace ID without matching spans. Use the external backend for additional context if configured.
 
 The page flags stalled or unavailable capture and reports diagnostic drops since broker startup. Earlier captured events can remain readable while writes are unavailable. A missing event can also result from the 24-hour or row retention limits.
 

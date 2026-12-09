@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { ArrowRight, Copy, Eye, EyeOff } from 'lucide-react'
-import { request, type Session } from './api'
+import { ApiError, request, type Session } from './api'
 import { Button, Field, Modal, Notice } from './components'
 
 function Password({ value, change, creating, id, label = 'Admin password' }: {
@@ -111,16 +111,23 @@ curl -fsS "$base/deliveries/$DELIVERY_ID/complete" \\
   -H 'Content-Type: application/json' \\
   -d "{\\"leaseToken\\":\\"$LEASE_TOKEN\\"}"`
 
-export function StarterQueue({ csrf, finish }: { csrf: string; finish: () => void }) {
+export function StarterQueue({ csrf, finish }: { csrf: string; finish: (destination?: 'access') => void }) {
   const [issued, setIssued] = useState<{ apiKey: string }>()
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const [attempted, setAttempted] = useState(false)
+  const [checkKeys, setCheckKeys] = useState(false)
   async function issue() {
-    setBusy(true); setAttempted(true); setError('')
+    if (busy) return
+    setBusy(true); setError('')
     try {
       setIssued(await request('/keys', 'POST', { namespace: 'default', application: 'starter' }, csrf))
-    } catch (failure) { setError((failure as Error).message) }
+    } catch (failure) {
+      const confirmedRejection = failure instanceof ApiError
+        && failure.status >= 400 && failure.status < 500 && failure.status !== 408
+      setCheckKeys(!confirmedRejection)
+      setError(confirmedRejection ? failure.message
+        : 'Could not confirm key issuance. Check the key list before issuing another key.')
+    }
     finally { setBusy(false) }
   }
 
@@ -135,9 +142,12 @@ export function StarterQueue({ csrf, finish }: { csrf: string; finish: () => voi
         <Command text={examples} label="Copy examples" /></details>
     </> : <p>Create a key with permission to publish to and consume from this queue.</p>}
     <div className="setup-actions">
-      {!issued && !attempted && <Button variant="primary" disabled={busy} onClick={() => void issue()}>Create application key</Button>}
-      <Button variant={issued ? 'primary' : 'ghost'} disabled={busy} onClick={finish}>
-        {issued ? 'Open queue' : attempted ? 'Open console' : 'Skip for now'} <ArrowRight size={17} />
+      {!issued && !checkKeys && <Button variant="primary" disabled={busy} onClick={() => void issue()}>
+        {busy ? 'Issuing key…' : error ? 'Retry key issuance' : 'Create application key'}
+      </Button>}
+      {checkKeys && <Button variant="primary" onClick={() => finish('access')}>Open API keys</Button>}
+      <Button variant={issued ? 'primary' : 'ghost'} disabled={busy} onClick={() => finish()}>
+        {issued ? 'Open queue' : checkKeys ? 'Open console' : 'Skip for now'} <ArrowRight size={17} />
       </Button>
     </div>
   </>

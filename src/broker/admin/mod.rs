@@ -776,6 +776,17 @@ async fn callback(
     State(state): State<Console>,
     headers: HeaderMap,
     Query(query): Query<session::Callback>,
+) -> Response {
+    match complete_oidc(&state, &headers, query).await {
+        Ok(response) => response,
+        Err(_) => Redirect::to("/admin/?auth=failed").into_response(),
+    }
+}
+
+async fn complete_oidc(
+    state: &Console,
+    headers: &HeaderMap,
+    query: session::Callback,
 ) -> Result<Response, AdminError> {
     let oidc = state
         .shared
@@ -783,10 +794,10 @@ async fn callback(
         .oidc
         .as_ref()
         .ok_or(AdminError::Missing)?;
-    let identity = state
+    let (identity, reauthenticated) = state
         .shared
         .sessions
-        .finish_oidc(oidc, &headers, query)
+        .finish_oidc(oidc, headers, query)
         .await?;
     let policy = state.shared.target.as_ref().map(Access::snapshot);
     if state
@@ -796,7 +807,7 @@ async fn callback(
     {
         return Err(AdminError::Forbidden);
     }
-    record(&state, &identity, "login", "oidc".to_owned()).await?;
+    record(state, &identity, "login", "oidc".to_owned()).await?;
     if let Some((access, policy)) = state.shared.target.as_ref().zip(policy.as_ref())
         && access.snapshot().revision != policy.revision
     {
@@ -807,9 +818,14 @@ async fn callback(
         false,
         true,
         policy.as_ref().map(|policy| policy.revision),
-        &headers,
+        headers,
     )?;
-    with_cookie(Redirect::to("/admin/"), &cookie)
+    let destination = if reauthenticated {
+        "/admin/?auth=renewed"
+    } else {
+        "/admin/"
+    };
+    with_cookie(Redirect::to(destination), &cookie)
 }
 #[derive(Deserialize)]
 struct Bootstrap {
@@ -1579,6 +1595,7 @@ struct HistoryQuery {
 #[serde(rename_all = "snake_case")]
 enum HistoryAggregation {
     Overview,
+    Peaks,
 }
 async fn history(
     State(state): State<Console>,
@@ -1607,7 +1624,8 @@ async fn history(
         Some(HistoryAggregation::Overview) => {
             return Err(AdminError::Invalid("Overview history is broker-wide."));
         }
-        None => telemetry.history(query.scope, minutes).await?,
+        Some(HistoryAggregation::Peaks) => telemetry.history(query.scope, minutes, true).await?,
+        None => telemetry.history(query.scope, minutes, false).await?,
     };
     Ok(Json(result))
 }

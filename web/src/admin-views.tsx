@@ -1,9 +1,9 @@
 import { useState, type FormEvent } from 'react'
 import { Check, Download, Plus, RotateCcw, Shield, Trash2 } from 'lucide-react'
-import { Button, Empty, Field, Modal, Next, Notice, Pager, Refresh, Status } from './components'
+import { Button, Empty, Field, Modal, Next, Notice, Pager, Refresh, ReauthenticateLink, Status } from './components'
 import { ApiError, canAccess, namespacesWithRole, number, path, request, timestamp, useLoad, useRefreshInterval, type Auth, type ApiKey, type Diagnostic, type Document, type Page, type Revision, type Role } from './api'
 
-type Configuration = { configuration: Revision; deployment: Record<string, string>; limits: Record<string, number>; monitoringFile?: string | null }
+type Configuration = { configuration: Revision; deployment: Record<string, string | boolean>; limits: Record<string, number>; monitoringFile?: string | null }
 type Statistics = { status: 'fresh' | 'stale' | 'unavailable' | 'disabled'; sampledAtUnixMs: number | null;
   targets: { namespace: string; target: string }[] }
 type RevisionInfo = { revision: number; savedAtMs: number; actor: string }
@@ -13,7 +13,7 @@ const configSources = [
   ['monitoringToml', 'Statistics monitoring', 'Choose the targets sampled for operational metrics.'],
 ] as const
 
-export function ConfigurationView({ auth, managedPolicy }: { auth: Auth; managedPolicy: boolean }) {
+export function ConfigurationView({ auth, managedPolicy, federated }: { auth: Auth; managedPolicy: boolean; federated: boolean }) {
   const sources = managedPolicy ? configSources.slice(2) : configSources
   const view = useLoad<Configuration>('/configuration')
   const statistics = useLoad<Statistics>('/statistics')
@@ -28,6 +28,7 @@ export function ConfigurationView({ auth, managedPolicy }: { auth: Auth; managed
   const [conflict, setConflict] = useState(false)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
+  const [needsSignIn, setNeedsSignIn] = useState(false)
   const current = saved ?? view.data?.configuration
   const active = draft ?? current
   const document = active?.document
@@ -52,7 +53,7 @@ export function ConfigurationView({ auth, managedPolicy }: { auth: Auth; managed
   }
   async function submit(action: 'validate' | 'apply' | 'restore') {
     if (!active) return
-    setBusy(action); setError(''); setSuccess('')
+    setBusy(action); setError(''); setSuccess(''); setNeedsSignIn(false)
     try {
       if (action === 'validate') {
         await request('/configuration/validate', 'POST', active.document, auth.csrf)
@@ -69,7 +70,10 @@ export function ConfigurationView({ auth, managedPolicy }: { auth: Auth; managed
       if (failure instanceof ApiError && failure.status === 409 && action !== 'validate') {
         setConfirmation(undefined); setRestore(undefined); setConflict(true)
         setError('Someone changed the active revision. Your draft is still here. Copy any edits you want to keep, then reload the saved configuration.')
-      } else setError((failure as Error).message)
+      } else {
+        setError((failure as Error).message)
+        setNeedsSignIn(failure instanceof ApiError && failure.code === 'reauthentication_required')
+      }
     } finally { setBusy(undefined) }
   }
   return <>
@@ -131,7 +135,7 @@ export function ConfigurationView({ auth, managedPolicy }: { auth: Auth; managed
       </section>
       <section className="panel settings-panel"><h2>Deployment</h2><p>Settings supplied by the running installation.</p>
         <dl className="definition">{Object.entries({ ...view.data?.deployment, ...view.data?.limits }).map(([name, value]) =>
-          <div key={name}><dt>{name.replace(/([a-z])([A-Z])/g, '$1 $2')}</dt><dd>{value}</dd></div>)}</dl>
+          <div key={name}><dt>{name === 'amqpEnabled' ? 'AMQP' : name.replace(/([a-z])([A-Z])/g, '$1 $2')}</dt><dd>{typeof value === 'boolean' ? value ? 'Enabled' : 'Disabled' : value}</dd></div>)}</dl>
     </section>
     </fieldset>}
     <section className="panel data-panel"><div className="table-toolbar"><h2>Revision history</h2></div>
@@ -147,6 +151,7 @@ export function ConfigurationView({ auth, managedPolicy }: { auth: Auth; managed
     {restore !== undefined && <Modal title={`Restore revision ${restore}?`} close={() => { if (!busy) setRestore(undefined) }}>
       <p>The broker will validate the saved configuration and create a new active revision.{changed && ' Restoring will discard the current draft.'}</p>
       <Notice message={error} />
+      {needsSignIn && federated && <ReauthenticateLink />}
       <div className="row-actions"><Button onClick={() => setRestore(undefined)} disabled={!!busy}>Cancel</Button>
         <Button onClick={() => void submit('restore')} variant="primary" disabled={!!busy}>{busy === 'restore' ? 'Restoring…' : 'Restore revision'}</Button></div>
     </Modal>}
@@ -156,6 +161,7 @@ export function ConfigurationView({ auth, managedPolicy }: { auth: Auth; managed
         ? 'The broker will validate the draft and make it active as a new revision. You can restore a previous revision from the history.'
         : 'Reloading will replace your local edits with the active configuration.'}</p>
       {confirmation === 'apply' && <Notice message={error} />}
+      {confirmation === 'apply' && needsSignIn && federated && <ReauthenticateLink />}
       <div className="row-actions"><Button onClick={() => setConfirmation(undefined)} disabled={!!busy}>Cancel</Button>
         <Button variant="primary" disabled={!!busy} onClick={() => confirmation === 'reload' ? reload() : void submit('apply')}>
           {confirmation === 'reload' ? 'Discard and reload' : busy === 'apply' ? 'Applying…' : 'Apply revision'}
@@ -209,6 +215,7 @@ export function AccessView({ auth, managedPolicy, canIssueKeys, keyTtlSeconds, l
   const [key, setKey] = useState<ApiKey>()
   const [issued, setIssued] = useState<Issued>()
   const [error, setError] = useState('')
+  const [needsSignIn, setNeedsSignIn] = useState(false)
   const [busy, setBusy] = useState(false)
   const brokerAdmin = canAccess(auth, 'admin')
   const adminNamespaces = namespacesWithRole(auth, 'admin')
@@ -217,10 +224,14 @@ export function AccessView({ auth, managedPolicy, canIssueKeys, keyTtlSeconds, l
   const keys = useLoad<Page<ApiKey>>(canManageKeys ? path('/keys', { namespace, after }) : null)
   useRefreshInterval(keys.refresh, 15_000, canManageKeys && !action)
   const namespaces = useLoad<Page<{ name: string }>>(brokerAdmin ? '/resources?kind=namespace' : null)
-  function open(next: NonNullable<typeof action>) { setError(''); setAction(next) }
+  function open(next: NonNullable<typeof action>) {
+    setError(''); setNeedsSignIn(false); setIssued(undefined); setAction(next)
+  }
   function close() { setError(''); setAction(undefined); setIssued(undefined) }
   async function submit(event: FormEvent) {
-    event.preventDefault(); setBusy(true); setError('')
+    event.preventDefault()
+    if (busy || !action) return
+    setBusy(true); setError(''); setNeedsSignIn(false)
     try {
       if (action === 'issue') {
         setIssued(await request<Issued>('/keys', 'POST', { namespace, application }, auth.csrf))
@@ -232,7 +243,10 @@ export function AccessView({ auth, managedPolicy, canIssueKeys, keyTtlSeconds, l
         await request('/roles', 'PUT', { subject, role: action === 'remove' ? null : role }, auth.csrf)
         close(); roles.refresh()
       }
-    } catch (failure) { setError((failure as Error).message) }
+    } catch (failure) {
+      setError((failure as Error).message)
+      setNeedsSignIn(failure instanceof ApiError && failure.code === 'reauthentication_required')
+    }
     finally { setBusy(false) }
   }
   return <>
@@ -272,24 +286,28 @@ export function AccessView({ auth, managedPolicy, canIssueKeys, keyTtlSeconds, l
             <Button variant="ghost" onClick={() => { setSubject(item.subject); open('remove') }}>Remove</Button></div></td>}</tr>)}</tbody>
       </table></div> : <Empty text="No console roles assigned." />}
     </section>}
-    {action && <Modal title={action === 'issue' ? 'Issue API key' : action === 'revoke' ? 'Revoke API key' : action === 'remove' ? 'Remove console role' : 'Assign console role'} close={close}>
+    {action && <Modal title={action === 'issue' ? 'Issue API key' : action === 'revoke' ? 'Revoke API key' : action === 'remove' ? 'Remove console role' : 'Assign console role'} close={close} busy={busy}>
       <Notice message={error} />
-      {issued ? <div className="stack"><p>Save this credential now. It is shown once.</p>
+      {needsSignIn && managedPolicy && !local && <ReauthenticateLink />}
+      {action === 'issue' && issued ? <div className="stack"><p>Save this credential now. It is shown once.</p>
         <p>Key ID <code>{issued.keyId}</code>{issued.expiresAtMs != null && ` · Expires ${timestamp(issued.expiresAtMs)}`}</p>
-        <Field label="API key"><textarea readOnly value={issued.apiKey} rows={3} className="code-input" /></Field>
+        <div className="field"><label htmlFor="issued-api-key">API key</label>
+          <textarea id="issued-api-key" readOnly value={issued.apiKey} rows={3} className="code-input" /></div>
         <Button onClick={close}>Done</Button>
       </div> : <form className="stack" onSubmit={submit}>
-        {action === 'issue' && <><Field label="Application"><input value={application} required onChange={event => setApplication(event.target.value)} /></Field>
-          {keyTtlSeconds != null && <p>The key expires {keyLifetime(keyTtlSeconds)} after issuance.</p>}</>}
-        {action === 'revoke' && <p>Revoke key <code>{key?.keyId}</code> for {key?.application}?</p>}
-        {action === 'remove' && <p>Remove access for <code>{subject}</code>?</p>}
-        {action === 'role' && <>
-          <Field label="OIDC subject"><input value={subject} required maxLength={256} onChange={event => setSubject(event.target.value)} /></Field>
-          <Field label="Role"><select value={role} onChange={event => setRole(event.target.value as Role)}>
-            <option value="viewer">Viewer</option><option value="operator">Operator</option><option value="admin">Admin</option></select></Field>
-        </>}
-        <div className="row-actions"><Button onClick={close}>Cancel</Button><Button disabled={busy} type="submit"
-          variant={action === 'revoke' || action === 'remove' ? 'danger' : 'primary'}>{action === 'revoke' ? 'Revoke' : action === 'remove' ? 'Remove' : 'Save'}</Button></div>
+        <fieldset className="stack dialog-fields" disabled={busy}>
+          {action === 'issue' && <><Field label="Application"><input value={application} required onChange={event => setApplication(event.target.value)} /></Field>
+            {keyTtlSeconds != null && <p>The key expires {keyLifetime(keyTtlSeconds)} after issuance.</p>}</>}
+          {action === 'revoke' && <p>Revoke key <code>{key?.keyId}</code> for {key?.application}?</p>}
+          {action === 'remove' && <p>Remove access for <code>{subject}</code>?</p>}
+          {action === 'role' && <>
+            <Field label="OIDC subject"><input value={subject} required maxLength={256} onChange={event => setSubject(event.target.value)} /></Field>
+            <Field label="Role"><select value={role} onChange={event => setRole(event.target.value as Role)}>
+              <option value="viewer">Viewer</option><option value="operator">Operator</option><option value="admin">Admin</option></select></Field>
+          </>}
+        </fieldset>
+        <div className="row-actions"><Button onClick={close} disabled={busy}>Cancel</Button><Button disabled={busy} type="submit"
+          variant={action === 'revoke' || action === 'remove' ? 'danger' : 'primary'}>{busy ? 'Working…' : action === 'issue' ? 'Issue key' : action === 'revoke' ? 'Revoke' : action === 'remove' ? 'Remove' : 'Save'}</Button></div>
       </form>}
     </Modal>}
   </>
@@ -520,6 +538,8 @@ export function TelemetryView({ params }: { params: URLSearchParams }) {
               {item.data.fields.occurrences && ` · ${item.data.fields.occurrences} repeats`}</small>}</td>
           <td>{item.traceId && <button className="table-link mono" onClick={() => {
             filterTrace(item.traceId!); setComponent(''); setKind('trace')
+            setFrom(''); setTo(''); setFilterError('')
+            setTimeFilter({ fromMs: undefined, toMs: undefined })
           }}>{item.traceId}</button>}</td>
         </tr>)}</tbody></table></div> : !rows.error && <Empty text={rows.loading ? 'Loading diagnostics…' : 'No diagnostic events match this view.'} />}
       <div className="pager">{before && <Button onClick={() => setBefore(undefined)}>Latest</Button>}<Next cursor={rows.data?.nextBefore} move={setBefore} /></div>

@@ -19,7 +19,7 @@ test('only applying valid message filters resets pagination and selection', () =
   )
   expect(draft.applied.subject).toBe('')
   const invalid = messageViewReducer(draft, { type: 'applyFilters' })
-  expect(invalid.filterError).toContain('acceptance range')
+  expect(invalid.filterError).toContain('date range')
   expect(invalid.cursors).toEqual(['200'])
   expect([...invalid.marked]).toEqual(['120'])
   expect(invalid.applied).toEqual(draft.applied)

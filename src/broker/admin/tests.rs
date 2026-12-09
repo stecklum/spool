@@ -734,6 +734,22 @@ namespace = "demo"
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
+    let callback = call(
+        &Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+        &server,
+        Method::GET,
+        "/admin/api/v1/session/callback?error=access_denied",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(callback.status(), StatusCode::SEE_OTHER);
+    assert_eq!(callback.headers()[header::LOCATION], "/admin/?auth=failed");
+
     let namespaces = "/admin/api/v1/resources?kind=namespace";
     let items = json_body(
         call(

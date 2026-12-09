@@ -356,32 +356,40 @@ test('discover scheduled deliveries and distinguish retry, readiness and missing
   }
 })
 
-test('target console navigation and security controls follow the session scope', async ({ page }) => {
+test('target console navigation and security controls follow the session scope', async ({ page, context }) => {
   const console = 'https://spool-ops.example.net'
   let brokerRole: 'admin' | null = null
   let freshSignIn = false
   let requestedRoles = false
+  let appliedCsrf: string | undefined
 
-  await page.route(console + '/admin/**', async route => {
+  await context.route(console + '/admin/**', async route => {
     const { pathname } = new URL(route.request().url())
     const api = '/admin/api/v1'
     if (pathname === api + '/session') {
       return route.fulfill({ json: {
-        signedIn: true, actor: 'operator', csrf: 'test-csrf', role: 'admin',
+        signedIn: true, actor: 'operator', csrf: freshSignIn ? 'renewed-csrf' : 'test-csrf', role: 'admin',
         brokerRole, namespaceRoles: { demo: 'admin', readonly: 'viewer' },
         managedPolicy: true, canIssueKeys: !brokerRole, keyTtlSeconds: 86400,
       } })
     }
     if (pathname === api + '/session/reauthenticate') {
       freshSignIn = true
-      return route.fulfill({ status: 200, body: 'Sign in again' })
+      return route.fulfill({ status: 200, body: 'Identity provider fixture' })
     }
     if (pathname === api + '/configuration') {
+      if (route.request().method() === 'PUT') {
+        if (!freshSignIn) return route.fulfill({ status: 403, json: {
+          code: 'reauthentication_required', message: 'Sign in again before making this change.',
+        } })
+        appliedCsrf = route.request().headers()['x-csrf-token']
+        return route.fulfill({ json: { revision: 2, document: route.request().postDataJSON().document } })
+      }
       return route.fulfill({ json: {
         configuration: { revision: 1, document: {
           authorizationToml: '', oauth2Toml: '', monitoringToml: '', webhook: null, historyTargets: [],
         } },
-        deployment: {}, limits: {},
+        deployment: { amqpEnabled: false }, limits: {},
       } })
     }
     if (pathname === api + '/roles') {
@@ -433,12 +441,39 @@ test('target console navigation and security controls follow the session scope',
   await expect(page.getByRole('textbox', { name: 'Statistics monitoring' })).toBeVisible()
   await expect(page.getByText(/Last successful sample .*1 sampled targets/)).toBeVisible()
   await expect(page.getByRole('textbox', { name: 'Application authorization' })).toHaveCount(0)
+  await expect(page.getByText('Disabled', { exact: true })).toBeVisible()
+  const draft = 'targets = []'
+  await page.getByLabel('Statistics monitoring').fill(draft)
+  await page.getByRole('button', { name: 'Apply changes' }).click()
+  const confirmation = page.getByRole('dialog')
+  await confirmation.getByRole('button', { name: 'Apply revision' }).click()
+  await expect(confirmation.getByRole('alert')).toHaveText('Sign in again before making this change.')
+  const newTab = context.waitForEvent('page')
+  await confirmation.getByRole('link', { name: /Sign in again for security changes/ }).click()
+  const result = await newTab
+  await expect(result).toHaveURL(/session\/reauthenticate$/)
+  await result.goto(console + '/admin/?auth=renewed')
+  await expect(result.getByRole('heading', { name: 'Security confirmation complete' })).toBeVisible()
+  expect(freshSignIn).toBe(true)
+  await result.close()
+  await expect(page).toHaveURL(/#configuration$/)
+  await expect(page.getByLabel('Statistics monitoring')).toHaveValue(draft)
+  await confirmation.getByRole('button', { name: 'Apply revision' }).click()
+  await expect(page.getByRole('status').filter({ hasText: 'Revision 2 is active.' })).toBeVisible()
+  expect(appliedCsrf).toBe('renewed-csrf')
+
   await page.getByRole('link', { name: 'Access', exact: true }).click()
   await expect(page.getByRole('cell', { name: 'demo' })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Assign role' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Issue key' })).toHaveCount(0)
-  await page.getByRole('link', { name: 'Sign in again for security changes' }).click()
-  expect(freshSignIn).toBe(true)
+  await page.setViewportSize({ width: 320, height: 800 })
+  await page.getByRole('button', { name: 'Open navigation' }).click()
+  await page.getByRole('link', { name: 'Access', exact: true }).press('Enter')
+  await expect(page.getByRole('button', { name: 'Open navigation' })).toBeFocused()
+
+  await page.goto(console + '/admin/?auth=failed')
+  await expect(page.getByRole('heading', { name: 'Sign-in could not be completed' })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Open console' })).toHaveAttribute('href', '/admin/')
 })
 
 test('operational signals link to the matching diagnostics window', async ({ page, request }) => {
@@ -493,7 +528,11 @@ test('operational signals link to the matching diagnostics window', async ({ pag
     await expect(page.getByRole('row').filter({ hasText: 'sqlite' })).toHaveCount(1, { timeout: 15_000 })
 
     const row = page.getByRole('row').filter({ hasText: 'sqlite' })
+    const traceRequest = page.waitForRequest(request => new URL(request.url()).searchParams.get('traceId') === traceId)
     await row.getByRole('button', { name: traceId }).click()
+    const traceParams = new URL((await traceRequest).url()).searchParams
+    expect(traceParams.has('fromMs')).toBe(false)
+    expect(traceParams.has('toMs')).toBe(false)
     await expect(page.getByRole('button', { name: 'Trace spans' })).toHaveAttribute('aria-pressed', 'true')
     await expect(page.getByLabel('Trace ID')).toHaveValue(traceId)
     await expect(page.getByLabel('Component')).toHaveValue('')
@@ -517,4 +556,183 @@ test('operational signals link to the matching diagnostics window', async ({ pag
     await page.goto('about:blank').catch(() => undefined)
     await stop()
   }
+})
+
+test('resource mutations exclude display fields and write dialogs keep their response', async ({ page, request }) => {
+  const { broker, recovery, stop } = await startConsoleBroker(request)
+  const admin = recovery + '/admin/api/v1'
+  const headers = { Authorization: 'Bearer ' + token }
+  const route = '/v1/namespaces/review'
+  let allowResponse: (() => void) | undefined
+  try {
+    for (const [url, data] of [
+      ['/v1/namespaces', { name: 'review' }],
+      [route + '/queues', { name: 'empty' }],
+      [route + '/topics', { name: 'events' }],
+      [route + '/topics/events/subscriptions', { name: 'audit', filters: ['original.*'] }],
+    ] as const) {
+      expect((await request.post(broker + url, { headers, data })).status()).toBe(201)
+    }
+    expect((await page.request.post(admin + '/session/bootstrap', { headers: { Origin: recovery }, data: { token } })).status()).toBe(204)
+    await page.goto(recovery + '/admin/#queues?namespace=review')
+    const queue = page.getByRole('row').filter({ hasText: 'empty' })
+    await expect(queue.getByRole('cell', { name: '0', exact: true })).toHaveCount(2)
+    await queue.getByRole('button', { name: 'Delete' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Delete resource' }).click()
+    await expect(queue).toHaveCount(0)
+
+    await page.goto(recovery + '/admin/#subscriptions?namespace=review')
+    const subscription = page.getByRole('row').filter({ hasText: 'original.*' })
+    await subscription.getByRole('button', { name: 'Edit filters' }).click()
+    const editor = page.getByRole('dialog')
+    await editor.getByLabel('Subject filters, one per line').fill('changed.*')
+    await editor.getByRole('button', { name: 'Save resource' }).click()
+    await expect(page.getByRole('cell', { name: 'changed.*' })).toBeVisible()
+
+    await page.goto(recovery + '/admin/#access')
+    await page.getByLabel('Namespace').fill('review')
+    await expect(page.getByText('No API keys to display.')).toBeVisible()
+    await page.getByRole('button', { name: 'Issue key', exact: true }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByLabel('Application').fill('review-client')
+    let committed!: (status: number) => void
+    const receipt = new Promise<number>(resolve => { committed = resolve })
+    const gate = new Promise<void>(resolve => { allowResponse = resolve })
+    await page.route('**/admin/api/v1/keys', async route => {
+      const response = await route.fetch()
+      committed(response.status())
+      await gate
+      await route.fulfill({ response })
+    }, { times: 1 })
+    await dialog.getByRole('button', { name: 'Issue key' }).click()
+    expect(await receipt).toBe(200)
+    await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeDisabled()
+    await expect(dialog.getByRole('button', { name: 'Close' })).toBeDisabled()
+    await page.keyboard.press('Escape')
+    await expect(dialog).toBeVisible()
+    allowResponse?.()
+    await expect(dialog.getByRole('textbox', { name: /^API key/ })).toBeVisible()
+    await dialog.getByRole('button', { name: 'Done' }).click()
+    await page.getByRole('row').filter({ hasText: 'review-client' }).getByRole('button', { name: 'Revoke' }).click()
+    await expect(dialog.getByRole('button', { name: 'Revoke', exact: true })).toBeVisible()
+    await expect(dialog.getByRole('textbox', { name: /^API key/ })).toHaveCount(0)
+  } finally {
+    allowResponse?.()
+    await page.goto('about:blank').catch(() => undefined)
+    await stop()
+  }
+})
+
+test('dead-letter dates and cursors order failures and the drawer honors payload encoding', async ({ page, request }) => {
+  const { broker, recovery, database, stop } = await startConsoleBroker(request)
+  const admin = recovery + '/admin/api/v1'
+  const route = '/v1/namespaces/review'
+  const headers = { Authorization: 'Bearer ' + token }
+  const run = promisify(execFile)
+  try {
+    expect((await request.post(broker + '/v1/namespaces', { headers, data: { name: 'review' } })).status()).toBe(201)
+    expect((await request.post(broker + route + '/queues', { headers, data: { name: 'jobs' } })).status()).toBe(201)
+    for (const subject of ['failed.recent', 'failed.yesterday', 'failed.tied']) {
+      const response = await request.post(broker + route + '/publish', { headers, data: {
+        target: { kind: 'queue', name: 'jobs' }, subject,
+        contentType: 'text/plain; charset=iso-8859-1', payloadBase64: Buffer.from('Jörg', 'latin1').toString('base64'),
+      } })
+      expect(response.status()).toBe(201)
+    }
+    const now = Date.now()
+    await run('sqlite3', [database, '.timeout 3000',
+      `UPDATE messages SET accepted_at_unix_ms=${now - 8 * 86400_000};
+       UPDATE deliveries SET state='dead_lettered', attempt_count=5, dead_letter_reason='max_attempts',
+          dead_lettered_at_unix_ms=CASE id WHEN 2 THEN ${now - 86400_000} ELSE ${now - 60_000} END;`])
+    expect((await page.request.post(admin + '/session/bootstrap', { headers: { Origin: recovery }, data: { token } })).status()).toBe(204)
+    const endpoint = admin + '/messages?namespace=review&state=dead_lettered&sort=dead_lettered&limit=1'
+    let cursor = ''
+    for (const id of ['3', '1', '2']) {
+      const response = await page.request.get(endpoint + (cursor ? '&before=' + encodeURIComponent(cursor) : ''))
+      const data = await response.json()
+      expect(data.items[0].deliveryId).toBe(id)
+      cursor = data.nextBefore
+    }
+    expect(cursor).toBeNull()
+
+    await page.goto(recovery + '/admin/#dead-letters?namespace=review')
+    const subjects = page.getByRole('button', { name: /^failed\./ })
+    await expect(subjects).toHaveText(['failed.tied', 'failed.recent', 'failed.yesterday'])
+    await page.getByRole('button', { name: 'Dates' }).click()
+    const since = await page.evaluate(time => {
+      const date = new Date(time)
+      return new Date(time - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
+    }, now - 60 * 60_000)
+    await page.getByLabel('Dead-lettered after').fill(since)
+    await page.getByRole('button', { name: 'Apply filters' }).click()
+    await expect(subjects).toHaveText(['failed.tied', 'failed.recent'])
+    await page.getByRole('button', { name: 'failed.recent' }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByRole('button', { name: 'Show payload' }).click()
+    await expect(dialog.getByLabel('Payload text')).toHaveText('Jörg')
+  } finally {
+    await page.goto('about:blank').catch(() => undefined)
+    await stop()
+  }
+})
+
+test('returning to Overview waits for a new sample and open charts reload peak history', async ({ page }) => {
+  const console = 'https://spool-ops.example.net'
+  const started = Date.now()
+  let peakRequests = 0
+  await page.clock.install({ time: started })
+  await page.addInitScript(() => {
+    const streams: EventTarget[] = []
+    class ReplayStream extends EventTarget {
+      constructor() { super(); streams.push(this) }
+      close() {}
+    }
+    Object.assign(window, { EventSource: ReplayStream, replayStreams: streams })
+  })
+  await page.route(console + '/admin/**', async route => {
+    const { pathname, searchParams } = new URL(route.request().url())
+    const api = '/admin/api/v1'
+    if (pathname === api + '/session') return route.fulfill({ json: {
+      signedIn: true, actor: 'operator', csrf: 'test-csrf', role: 'viewer', brokerRole: 'viewer', namespaceRoles: {},
+      managedPolicy: true, canIssueKeys: false,
+    } })
+    if (pathname === api + '/telemetry/history') {
+      if (searchParams.get('aggregation') === 'peaks') {
+        peakRequests += 1
+        return route.fulfill({ json: { scope: 'broker', bucketMs: 10_000, aggregation: 'peaks', points: [] } })
+      }
+      return route.fulfill({ json: { points: [], bucketMs: 30_000 } })
+    }
+    if (pathname.startsWith(api + '/')) return route.fulfill({ json: { items: [] } })
+    const asset = pathname === '/admin/' ? 'index.html' : pathname.slice('/admin/'.length)
+    await route.fulfill({ path: resolve('dist', asset) })
+  })
+  await page.goto(console + '/admin/#overview')
+  function sample(timeMs: number) {
+    return page.evaluate(time => {
+      const { replayStreams } = window as Window & { replayStreams: EventTarget[] }
+      replayStreams.at(-1)?.dispatchEvent(new MessageEvent('sample', { data: JSON.stringify({
+        timeMs: time, scope: 'broker', ready: true, amqpEnabled: true,
+        global: { timeMs: time, values: { 'amqp.handshakes.rejected/s': 2 } },
+      }) }))
+    }, timeMs)
+  }
+  await expect(page.getByText('Connecting', { exact: true })).toBeVisible()
+  await expect.poll(() => page.evaluate(() => (window as Window & { replayStreams: EventTarget[] }).replayStreams.length))
+    .toBe(1)
+  await sample(started)
+  await expect(page.getByText('Broker ready', { exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Operational signals' })
+    .locator('dl div').filter({ hasText: 'Rejected handshakes' }).locator('dd')).toHaveText('2/s')
+
+  await page.getByRole('link', { name: 'Queues', exact: true }).click()
+  await page.getByRole('link', { name: 'Overview', exact: true }).click()
+  await expect(page.getByText('Connecting', { exact: true })).toBeVisible()
+  await expect(page.getByText('Broker ready', { exact: true })).toHaveCount(0)
+
+  await page.getByLabel('Chart time range').selectOption('60')
+  await page.getByText('Traffic and storage diagnostics', { exact: true }).click()
+  await expect.poll(() => peakRequests).toBe(1)
+  await page.clock.fastForward(61_000)
+  await expect.poll(() => peakRequests).toBeGreaterThan(1)
 })

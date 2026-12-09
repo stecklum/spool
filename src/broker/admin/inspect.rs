@@ -176,6 +176,7 @@ pub(super) struct MessageQuery {
     #[serde(flatten)]
     pub scope: Scope,
     pub before: Option<String>,
+    pub sort: Option<MessageSort>,
     #[serde(default, deserialize_with = "super::query_number")]
     pub limit: Option<usize>,
     #[serde(default, deserialize_with = "super::query_number")]
@@ -188,7 +189,14 @@ pub(super) struct MessageQuery {
     pub to_ms: Option<i64>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum MessageSort {
+    DeadLettered,
+}
+
 pub(super) enum MessagePage {
+    DeadLettered { before: Option<(i64, i64)> },
     Newest { before: i64 },
     Scheduled { after: Option<(i64, i64)> },
 }
@@ -232,7 +240,25 @@ impl MessageQuery {
             return Err(AdminError::Invalid("Invalid message filters or page size."));
         }
         let invalid = || AdminError::Invalid("Invalid message cursor.");
-        if self.state.as_deref() == Some("scheduled") {
+        if self.sort.is_some() {
+            if self.scope.kind.as_deref() == Some("topic")
+                || self.state.as_deref() != Some("dead_lettered")
+            {
+                return Err(AdminError::Invalid(
+                    "Dead-letter ordering requires dead-lettered deliveries.",
+                ));
+            }
+            let before = self.before.as_deref().map(|cursor| {
+                let (time, id) = cursor.strip_prefix("d:")?.split_once(':')?;
+                Some((
+                    time.parse::<i64>().ok().filter(|value| *value >= 0)?,
+                    positive_number(id)?,
+                ))
+            });
+            Ok(MessagePage::DeadLettered {
+                before: before.map(|key| key.ok_or_else(invalid)).transpose()?,
+            })
+        } else if self.state.as_deref() == Some("scheduled") {
             let after = self.before.as_deref().map(|cursor| {
                 let (time, id) = cursor.strip_prefix("s:")?.split_once(':')?;
                 Some((positive_number(time)?, positive_number(id)?))
@@ -302,6 +328,16 @@ pub(super) fn messages(
     let mut sql =
         format!("SELECT {select}, {display}, m.scheduled_at_unix_ms FROM {source} WHERE ?1>=0");
     match page {
+        MessagePage::DeadLettered { before } => {
+            sql.push_str(" AND d.state='dead_lettered' AND d.dead_lettered_at_unix_ms IS NOT NULL AND r.removed_at_ms IS NULL");
+            if let Some((time, id)) = before {
+                let time = push(&mut values, time);
+                let id = push(&mut values, id);
+                sql.push_str(&format!(
+                    " AND (d.dead_lettered_at_unix_ms,d.id)<(?{time},?{id})"
+                ));
+            }
+        }
         MessagePage::Newest { before } => {
             let cursor = push(&mut values, before);
             sql.push_str(&format!(" AND {row_id}<?{cursor}"));
@@ -320,7 +356,7 @@ pub(super) fn messages(
     const VISIBLE_DELIVERY: &str = "d.state<>'dead_lettered' OR NOT EXISTS (
         SELECT 1 FROM admin_redrives r WHERE r.source_delivery=d.id AND r.removed_at_ms IS NOT NULL
     )";
-    if !topics {
+    if !topics && !matches!(page, MessagePage::DeadLettered { .. }) {
         sql.push_str(" AND (d.state<>'dead_lettered' OR r.removed_at_ms IS NULL)");
     }
     sql.push_str(&query.scope.conditions(table, &mut values));
@@ -341,7 +377,10 @@ pub(super) fn messages(
             push(&mut values, subject)
         ));
     }
-    if let Some(state) = query.state {
+    if let Some(state) = query
+        .state
+        .filter(|_| !matches!(page, MessagePage::DeadLettered { .. }))
+    {
         let matches_state = match state.as_str() {
             "available" | "leased" | "completed" | "dead_lettered" => {
                 format!("d.state=?{}", push(&mut values, state))
@@ -356,20 +395,20 @@ pub(super) fn messages(
             sql.push_str(&format!(" AND ({matches_state})"));
         }
     }
+    let time_field = if matches!(page, MessagePage::DeadLettered { .. }) {
+        "d.dead_lettered_at_unix_ms"
+    } else {
+        "m.accepted_at_unix_ms"
+    };
     if let Some(from) = query.from_ms {
-        sql.push_str(&format!(
-            " AND m.accepted_at_unix_ms>=?{}",
-            push(&mut values, from)
-        ));
+        sql.push_str(&format!(" AND {time_field}>=?{}", push(&mut values, from)));
     }
     if let Some(to) = query.to_ms {
-        sql.push_str(&format!(
-            " AND m.accepted_at_unix_ms<=?{}",
-            push(&mut values, to)
-        ));
+        sql.push_str(&format!(" AND {time_field}<=?{}", push(&mut values, to)));
     }
     let limit = query.limit.unwrap_or(50);
     let order = match page {
+        MessagePage::DeadLettered { .. } => "d.dead_lettered_at_unix_ms DESC, d.id DESC".to_owned(),
         MessagePage::Newest { .. } => format!("{row_id} DESC"),
         MessagePage::Scheduled { .. } => format!("m.scheduled_at_unix_ms ASC, {row_id} ASC"),
     };
@@ -384,6 +423,7 @@ pub(super) fn messages(
         let schedule: Option<i64> = row.get(20)?;
         let id = delivery.unwrap_or(message);
         let cursor = match page {
+            MessagePage::DeadLettered { .. } => format!("d:{}:{id}", row.get::<_, i64>(16)?),
             MessagePage::Newest { .. } => id.to_string(),
             MessagePage::Scheduled { .. } => format!("s:{}:{id}", row.get::<_, i64>(20)?),
         };
