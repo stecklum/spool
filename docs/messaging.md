@@ -29,7 +29,8 @@ A subscription accepts 1–32 unique filters of up to 128 bytes each. An exact f
 | Headers | Up to 32 pairs, with a combined name and value budget of 8 KiB. Names use lowercase letters, digits, underscore or hyphen and are 1–64 bytes. Values are up to 1,024 bytes with no control characters. Duplicate names and reserved `authorization`, `cookie`, `set-cookie`, `traceparent` and `tracestate` names are rejected. |
 | Correlation ID | Optional 1–128 printable ASCII bytes. Use it to correlate a message with an application operation. |
 | Deduplication key | Optional 1–128 ASCII letters, digits, dots, underscores or hyphens. Reuse it for retries of one logical publish. |
-| Time to live | Optional 1,000–604,800,000 milliseconds. The expiry is based on the broker's acceptance time. |
+| Scheduled delivery | Optional Unix timestamp in milliseconds. A new message can be scheduled in the next 30 days. |
+| Time to live | Optional 1,000–604,800,000 milliseconds. It starts at the scheduled time or at acceptance for immediate messages. |
 
 The name `spool-deduplication-key` is reserved for AMQP protocol metadata. Use the dedicated deduplication field when publishing over HTTP or through an SDK.
 
@@ -39,9 +40,15 @@ A received message has the original publish target, payload, headers and accepta
 
 [`broker::publish`](../src/broker/publish.rs) models the publish outcome and receipt. The store commits the message, fan-out and any deduplication link together. A fresh publish returns `created`. A replay under the same namespace, target kind, target name and key returns `existing` with the original ID, acceptance time and delivery count if the content matches.
 
-Content comparison includes subject, MIME type, payload bytes, headers, correlation ID and TTL. A different value under the same key returns `deduplication_conflict`. Replaying an accepted message preserves its original expiry and fan-out. Assign a new key to intentional new work.
+Content comparison includes subject, MIME type, payload bytes, headers, correlation ID, TTL and the scheduled time. A different value under the same key returns `deduplication_conflict`. Replaying an accepted message preserves its original expiry and fan-out. Assign a new key to intentional new work.
 
 An application can lose the response after the broker commits a publish. A producer with a deduplication key can repeat the identical operation to recover the receipt. An outbox can persist the payload and key together with the producer's business transaction.
+
+## Schedule a delivery
+
+The broker commits the message and its fan-out at publish time. The receipt confirms that storage commit. The first reservation can occur at or after the scheduled time. If the broker is offline when the schedule becomes due, the persisted delivery becomes available after restart, subject to its expiry. An accepted message can be replayed with the same schedule and deduplication key after its scheduled time has passed.
+
+The schedule applies to the first delivery attempt. Each subsequent retry uses the regular backoff. A dead-letter redrive has immediate availability and a fresh TTL duration.
 
 ## Delivery lifecycle
 

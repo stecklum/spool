@@ -1039,7 +1039,7 @@ async fn messages(
     Query(query): Query<MessageQuery>,
 ) -> Result<Json<Value>, AdminError> {
     let (_, _, grants) = state.identify(&headers, false, true)?;
-    query.validate()?;
+    let page = query.validate()?;
     if let Some(namespace) = &query.scope.namespace {
         grants.require(Role::Viewer, Some(namespace))?;
     }
@@ -1048,7 +1048,7 @@ async fn messages(
         state
             .shared
             .reader
-            .read(move |db| inspect::messages(db, query, allowed))
+            .read(move |db| inspect::messages(db, query, page, allowed))
             .await?,
     ))
 }

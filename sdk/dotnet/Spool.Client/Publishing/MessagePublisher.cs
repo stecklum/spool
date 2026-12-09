@@ -8,6 +8,8 @@ public sealed class PublishOptions
     public string? CorrelationId { get; init; }
     public string? DeduplicationKey { get; init; }
     public TimeSpan? TimeToLive { get; init; }
+    /// <summary>The earliest time the broker may deliver the message. TimeToLive starts at this time.</summary>
+    public DateTimeOffset? ScheduledAt { get; init; }
 }
 
 public sealed class MessagePublisher
@@ -53,7 +55,8 @@ public sealed class MessagePublisher
             Headers = options.Headers,
             CorrelationId = options.CorrelationId,
             DeduplicationKey = options.DeduplicationKey,
-            TimeToLive = options.TimeToLive
+            TimeToLive = options.TimeToLive,
+            ScheduledAt = options.ScheduledAt
         }, cancellationToken);
     }
 

@@ -46,7 +46,7 @@ fn publish_ttl_at(
     let receipt = created(store.publish(namespace, message.clone()).unwrap());
     let sql_id = message_id_to_sql(receipt.message_id()).unwrap();
     store.connection.execute(
-        "UPDATE messages SET accepted_at_unix_ms = ?1, expires_at_unix_ms = ?1 + ttl_ms WHERE id = ?2",
+        "UPDATE messages SET accepted_at_unix_ms = ?1, acceptance_expires_at_unix_ms = ?1 + ttl_ms WHERE id = ?2",
         params![accepted_at, sql_id],
     ).unwrap();
     store
@@ -196,7 +196,7 @@ fn store_migrates_from_v5_preserving_existing_deliveries() {
 
     for sql in [
         "UPDATE messages SET ttl_ms = 1000 WHERE id = 1",
-        "UPDATE messages SET ttl_ms = 1000, expires_at_unix_ms = 92000 WHERE id = 1",
+        "UPDATE messages SET ttl_ms = 1000, acceptance_expires_at_unix_ms = 92000 WHERE id = 1",
         "UPDATE deliveries SET state = 'dead_lettered' WHERE id = 1",
         "UPDATE deliveries SET dead_letter_reason = 'max_attempts', dead_lettered_at_unix_ms = 100000 WHERE id = 1",
     ] {

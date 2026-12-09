@@ -10,10 +10,11 @@ INSERT INTO messages (
     deduplication_key,
     accepted_at_unix_ms,
     ttl_ms,
-    expires_at_unix_ms
+    acceptance_expires_at_unix_ms,
+    scheduled_at_unix_ms
 )
 VALUES (
     ?1, ?2, ?3, ?4, ?5,
     ?6, ?7, ?8, ?9, ?10,
-    ?11, ?12
+    ?11, ?12, ?13
 );

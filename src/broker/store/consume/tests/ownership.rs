@@ -61,7 +61,7 @@ fn delivery_ownership_is_preserved_and_cleared_across_transitions() {
     ]
     .map(|body| publish_queue_at(&mut store, &ns, &target, body, 90_000));
     store.connection.execute(
-        "UPDATE messages SET accepted_at_unix_ms = 90000, ttl_ms = 15000, expires_at_unix_ms = 105000 WHERE id = ?1",
+        "UPDATE messages SET accepted_at_unix_ms = 90000, ttl_ms = 15000, acceptance_expires_at_unix_ms = 105000 WHERE id = ?1",
         [message_id_to_sql(jobs[3].1).unwrap()],
     ).unwrap();
     store

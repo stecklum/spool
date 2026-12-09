@@ -88,7 +88,8 @@ impl SqliteMessageStore {
                     error @ (StoreError::NamespaceNotFound
                     | StoreError::TargetNotFound
                     | StoreError::NoMatchingSubscriptions
-                    | StoreError::DeduplicationConflict),
+                    | StoreError::DeduplicationConflict
+                    | StoreError::InvalidSchedule),
                 ) => {
                     savepoint.rollback().map_err(StoreError::Publish)?;
                     Err(error)
@@ -220,6 +221,7 @@ fn has_same_content(original: &NewMessage, incoming: &NewMessage) -> bool {
         && original.content_type() == incoming.content_type()
         && original.payload() == incoming.payload()
         && original.ttl() == incoming.ttl()
+        && original.scheduled_at_unix_ms() == incoming.scheduled_at_unix_ms()
         && original.metadata().headers() == incoming.metadata().headers()
         && original.metadata().correlation_id() == incoming.metadata().correlation_id()
 }
@@ -280,7 +282,7 @@ pub(super) fn insert_deliveries(
                 kind,
                 name,
                 subscription,
-                inserted.accepted_at_unix_ms,
+                inserted.available_at_unix_ms,
                 inserted.expires_at_unix_ms,
             ])
             .map_err(StoreError::Publish)?;

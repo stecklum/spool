@@ -32,6 +32,7 @@ pub(in crate::broker) enum ApiError {
     InvalidLeaseToken,
     InvalidPayloadEncoding,
     InvalidRequest,
+    InvalidSchedule,
     LeaseLost,
     NamespaceAlreadyExists,
     NamespaceNotFound,
@@ -116,6 +117,11 @@ impl ApiError {
                 StatusCode::BAD_REQUEST,
                 "invalid_payload_encoding",
                 "The payload must be standard Base64 with padding.",
+            ),
+            Self::InvalidSchedule => (
+                StatusCode::BAD_REQUEST,
+                "invalid_schedule",
+                "Schedule a new message for a time in the next 30 days.",
             ),
             Self::InvalidRequest => (
                 StatusCode::BAD_REQUEST,
@@ -280,6 +286,7 @@ impl From<StoreError> for ApiError {
             StoreError::TopicNotFound => Self::TopicNotFound,
             StoreError::ResourceAlreadyExists => Self::ResourceAlreadyExists,
             StoreError::DeduplicationConflict => Self::DeduplicationConflict,
+            StoreError::InvalidSchedule => Self::InvalidSchedule,
             StoreError::NoMatchingSubscriptions => Self::NoMatchingSubscriptions,
             StoreError::Forbidden => Self::Forbidden,
             StoreError::AccessChanged => Self::AccessChanged,

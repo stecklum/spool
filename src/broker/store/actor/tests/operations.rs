@@ -269,7 +269,7 @@ fn broker_metrics_record_committed_transitions_only() {
         .publish(&namespace, message(b"ttl", None).with_ttl(ttl))
         .unwrap();
     store.connection.execute_batch(
-        "UPDATE messages SET accepted_at_unix_ms=0, expires_at_unix_ms=1000 WHERE ttl_ms IS NOT NULL;
+        "UPDATE messages SET accepted_at_unix_ms=0, acceptance_expires_at_unix_ms=1000 WHERE ttl_ms IS NOT NULL;
          CREATE TEMP TRIGGER fail_publish BEFORE INSERT ON deliveries
              WHEN (SELECT payload FROM messages WHERE id=NEW.message_id)=X'6661696c'
              BEGIN SELECT RAISE(ABORT, 'test publish failure'); END;

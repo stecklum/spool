@@ -8,6 +8,8 @@ use ntex_amqp::{
 };
 use ntex_bytes::Bytes;
 
+const SCHEDULE_ANNOTATION: &str = "x-opt-spool-scheduled-at";
+
 use crate::broker::{
     delivery::LeasedDelivery,
     message::{
@@ -33,6 +35,7 @@ pub(super) fn decode(
     let mut ttl = None;
     let mut properties = None;
     let mut receipt_id = None;
+    let mut schedule = None;
     let mut application_properties = None;
     let mut payload = None;
     let mut last_section = 0;
@@ -43,15 +46,26 @@ pub(super) fn decode(
                     ttl = header.ttl();
                     1
                 }
-                Section::MessageAnnotations(annotations) if sdk => {
-                    let [(key, Variant::String(id))] = &annotations.0[..] else {
-                        return Err(invalid_metadata());
-                    };
-                    if key.as_str() != "x-opt-spool-receipt-id" {
+                Section::MessageAnnotations(annotations) => {
+                    if annotations.0.is_empty() {
                         return Err(invalid_metadata());
                     }
-                    receipt_id =
-                        Some(uuid::Uuid::parse_str(id.as_str()).map_err(|_| invalid_metadata())?);
+                    for (key, value) in annotations.0 {
+                        match (key.as_str(), value) {
+                            ("x-opt-spool-receipt-id", Variant::String(id))
+                                if sdk && receipt_id.is_none() =>
+                            {
+                                receipt_id = Some(
+                                    uuid::Uuid::parse_str(id.as_str())
+                                        .map_err(|_| invalid_metadata())?,
+                                );
+                            }
+                            (SCHEDULE_ANNOTATION, Variant::Long(time)) if schedule.is_none() => {
+                                schedule = Some(time);
+                            }
+                            _ => return Err(invalid_metadata()),
+                        }
+                    }
                     2
                 }
                 Section::Properties(value) => {
@@ -104,6 +118,9 @@ pub(super) fn decode(
     if let Some(ttl) = ttl {
         message =
             message.with_ttl(MessageTtl::try_from(u64::from(ttl)).map_err(|_| invalid_metadata())?);
+    }
+    if let Some(time) = schedule {
+        message = message.with_schedule(time);
     }
     Ok((message, receipt_id))
 }

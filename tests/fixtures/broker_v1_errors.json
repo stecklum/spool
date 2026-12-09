@@ -36,6 +36,15 @@
     "mutationOutcome": "Rejected"
   },
   {
+    "status": 400,
+    "body": {
+      "code": "invalid_schedule",
+      "message": "Schedule a new message for a time in the next 30 days."
+    },
+    "sdkException": "SpoolApiException",
+    "mutationOutcome": "Rejected"
+  },
+  {
     "status": 401,
     "body": {
       "code": "unauthorized",

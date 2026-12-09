@@ -278,6 +278,7 @@ function ResourceDetail({ resource, auth, listNamespace }: { resource: Resource;
   const scope = scopeFor(resource)
   const live = useLive(scope)
   const [minutes, setMinutes] = useState(15)
+  const messages = useMessageView()
   const series = useSeries(scope, live, minutes)
   const counts = live.status === 'live' && live.sample?.targetStatus === 'fresh' ? live.sample.target : undefined
   if (live.sample?.targetStatus === 'missing') return <>
@@ -313,9 +314,19 @@ function ResourceDetail({ resource, auth, listNamespace }: { resource: Resource;
       <Metric label="Dead letters" value={counts?.deadLettered} icon={<Radio size={17} />} />
     </div>
     <dl className="delivery-breakdown" aria-label="Delivery lifecycle totals">
-      {([['Delayed retry', 'delayed'], ['Expired leases', 'expiredLeases'], ['TTL due', 'ttlDue'], ['Completed', 'completed']] as const)
+      {resource.kind !== 'topic' && <>
+        <div><dt>Scheduled</dt><dd>{counts?.scheduled == null ? '—' : number.format(counts.scheduled)}</dd></div>
+        <div><dt>Next scheduled</dt><dd>{counts?.nextScheduledAtMs != null
+          ? <MessageTime value={counts.nextScheduledAtMs} />
+          : counts?.scheduled === 0 ? 'No scheduled deliveries' : 'Unavailable'}</dd></div>
+      </>}
+      {([['Delayed retry', 'retryDelayed'], ['Expired leases', 'expiredLeases'], ['TTL due', 'ttlDue'], ['Completed', 'completed']] as const)
         .map(([label, key]) => <div key={key}><dt>{label}</dt><dd>{counts?.[key] == null ? '—' : number.format(counts[key]!)}</dd></div>)}
     </dl>
+    {resource.kind !== 'topic' && (counts?.scheduled ?? 0) > 0 && <Button variant="ghost" onClick={() => {
+      messages[1]({ type: 'showScheduled' })
+      document.getElementById('broker-results')?.focus()
+    }}>View scheduled <ArrowDownToLine size={15} aria-hidden /></Button>}
     <p className="sample-time">{counts ? `Counts sampled ${timestamp(live.sample?.targetAtMs)}`
       : live.points.length ? `Counts unavailable. Last sample ${timestamp(live.points.at(-1)?.timeMs)}.`
         : live.sample?.targetStatus === 'unavailable' ? 'The broker could not sample this resource.' : 'Waiting for a resource sample.'}
@@ -332,7 +343,7 @@ function ResourceDetail({ resource, auth, listNamespace }: { resource: Resource;
         <Chart title="Oldest pending delivery" description="Time since acceptance in milliseconds, when pending deliveries exist" series={oldest} {...series} cadence={series.cadence ?? 15000} />
       </div></Suspense>
     </section>
-    <Messages scope={scope} auth={auth} />
+    <Messages scope={scope} auth={auth} view={messages} />
   </>
 }
 
@@ -356,19 +367,30 @@ export function DeadLetters({ auth, params }: { auth: Auth; params: URLSearchPar
     {target && <div className="scope-banner"><span>Target <strong>{namespace} / {target}</strong></span>
       <a className="button ghost" href={path('#dead-letters', { namespace })}>All dead letters in {namespace}</a>
     </div>}
-    <Messages key={params.toString()} scope={{ namespace: namespace || undefined, kind, name, subscription }} auth={auth} dead />
+    <DeadLetterMessages key={params.toString()} scope={{ namespace: namespace || undefined, kind, name, subscription }} auth={auth} />
   </>
 }
 
 const deliveryStates: Record<string, string> = {
-  ready: 'Ready now', delayed: 'Delayed retry', available: 'Stored as available', leased: 'Stored as leased',
+  ready: 'Ready now', scheduled: 'Scheduled', retry_delayed: 'Delayed retry', available: 'Stored as available', leased: 'Stored as leased',
   expired_lease: 'Expired lease', completed: 'Completed', dead_lettered: 'Dead lettered', ttl_due: 'TTL due',
   attempts_exhausted: 'Attempts exhausted',
 }
 const dateResult = (value: string) => value ? new Date(value).getTime() : undefined
 
-function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dead?: boolean }) {
-  const [state, dispatch] = useReducer(messageViewReducer, undefined, createMessageViewState)
+function useMessageView() {
+  return useReducer(messageViewReducer, undefined, createMessageViewState)
+}
+
+function DeadLetterMessages({ scope, auth }: { scope: Scope; auth: Auth }) {
+  const view = useMessageView()
+  return <Messages scope={scope} auth={auth} view={view} dead />
+}
+
+function Messages({ scope, auth, view, dead = false }: {
+  scope: Scope; auth: Auth; view: ReturnType<typeof useMessageView>; dead?: boolean
+}) {
+  const [state, dispatch] = view
   const { draft: filters, applied, advanced, cursors, follow, marked, dialog, filterError, selectionError } = state
   const { notice, issues: redriveIssues, receipts: redriveReceipts } = summarizeRedrive(state.redriveResults)
   const topic = scope.kind === 'topic'
@@ -404,7 +426,8 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
     <div className="table-toolbar">
       <div><h2 id="broker-results" tabIndex={-1}>{topic ? 'Published messages' : 'Deliveries'}</h2>
         <p>{follow && marked.size ? 'Auto-refresh paused while items are selected.'
-          : follow && !firstPage ? 'Auto-refresh resumes on the first page.' : 'Newest entries first'}</p>
+          : follow && !firstPage ? 'Auto-refresh resumes on the first page.'
+            : applied.state === 'scheduled' ? 'Earliest scheduled first' : 'Newest entries first'}</p>
       </div>
       <div className="heading-actions"><label className="check"><input type="checkbox" checked={follow}
         onChange={event => dispatch({ type: 'setFollow', follow: event.target.checked })} /> Live first page</label>
@@ -473,9 +496,12 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
         <td><button className="table-link subject-link" onClick={() => showMessage(item)}>{item.subject}</button></td>
         {dead && <td className="mono">{item.namespace} / {item.target}{item.subscription && `/${item.subscription}`}</td>}
         <td><DeliveryState state={item.state} status={item.status} />
-          {item.status === 'delayed' && <small>Available {timestamp(item.availableAtMs)}</small>}</td>
+          {item.status === 'scheduled' && <small>Scheduled for <MessageTime value={item.scheduledAtMs} /></small>}
+          {item.status === 'delayed' && <small>Retry at <MessageTime value={item.availableAtMs} /></small>}</td>
         <td>{item.attempt ?? item.deliveryCount ?? '—'}</td>
-        <td>{timestamp(dead ? item.deadLetteredAtMs : item.acceptedAtMs)}</td>
+        <td>{timestamp(dead ? item.deadLetteredAtMs : item.acceptedAtMs)}
+          {!dead && item.status !== 'scheduled' && item.scheduledAtMs != null &&
+            <small>Scheduled for <MessageTime value={item.scheduledAtMs} /></small>}</td>
         {dead && <><td>{item.reason?.replaceAll('_', ' ')}</td>
           <td>{item.redriveMessageId ? <button className="table-link" onClick={() => showMessage({ messageId: item.redriveMessageId!,
             deliveryId: item.redriveDeliveryId })}>Delivery #{item.redriveDeliveryId}</button> : '—'}</td></>}
@@ -485,7 +511,8 @@ function Messages({ scope, auth, dead = false }: { scope: Scope; auth: Auth; dea
             <Button variant="ghost" onClick={() => confirmRedrive([item.deliveryId!])}><RotateCcw size={14} aria-hidden /> Redrive</Button>}
         </div></td>
       </tr>)}</tbody></table></div> : list.loading ? <Empty text="Loading messages…" />
-      : !list.error && <Empty text={filtered ? 'No entries match the applied filters.' : dead ? 'No dead letters in this scope.' : 'No entries in this resource yet.'} />}
+      : !list.error && <Empty text={filtered ? applied.state === 'scheduled' ? 'No scheduled entries match the applied filters.'
+        : 'No entries match the applied filters.' : dead ? 'No dead letters in this scope.' : 'No entries in this resource yet.'} />}
     {(list.data || cursors.length > 0) && <Pager cursors={cursors} next={list.data?.nextBefore} update={cursors => dispatch({ type: 'changePage', cursors })}
       loading={list.loading || list.refreshing} count={list.data?.items.length} />}
     {dialog?.kind === 'message' && <MessageDialog key={dialog.item.messageId} item={dialog.item} auth={auth} close={closeDialog} />}
@@ -506,8 +533,19 @@ function decodePayload(message: Message): { bytes: Uint8Array<ArrayBuffer>; text
   }
   return { bytes, mode: 'Binary' }
 }
+const messageTimeFormat = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric', month: 'short', day: 'numeric',
+  hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short',
+})
+
+function MessageTime({ value }: { value?: number | null }) {
+  if (value == null) return <>—</>
+  const time = new Date(value)
+  return <time dateTime={time.toISOString()}>{messageTimeFormat.format(time)}</time>
+}
+
 function DeliveryState({ state, status }: { state?: string; status: string }) {
-  return <><Status value={status} />
+  return <><Status value={status} label={status === 'delayed' ? 'Delayed retry' : undefined} />
     {state && state !== status && <small>Stored as {state.replaceAll('_', ' ')}</small>}</>
 }
 
@@ -543,8 +581,10 @@ function MessageDialog({ item, auth, close }: { item: Pick<Item, 'messageId' | '
       <div className="message-overview"><div><h3>{message.subject}</h3>
         <p>{message.namespace}{item.deliveryId && ` · Selected delivery #${item.deliveryId}`}</p></div></div>
       <dl className="definition message-definition">
-        {Object.entries({ 'Content type': message.contentType, Accepted: timestamp(message.acceptedAtMs),
-          Expires: message.expiresAtMs && timestamp(message.expiresAtMs), 'TTL (ms)': message.ttlMs,
+        {Object.entries({ Accepted: <MessageTime value={message.acceptedAtMs} />,
+          'Scheduled for': message.scheduledAtMs != null ? <MessageTime value={message.scheduledAtMs} /> : null,
+          Expires: message.expiresAtMs != null ? <MessageTime value={message.expiresAtMs} /> : null,
+          'TTL (ms)': message.ttlMs, 'Content type': message.contentType,
           Correlation: message.correlationId, Deduplication: message.deduplicationKey }).filter(([, value]) => value != null)
           .map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
       </dl>
@@ -576,7 +616,8 @@ function MessageDialog({ item, auth, close }: { item: Pick<Item, 'messageId' | '
             <td className="mono">#{delivery.id}</td><td>{delivery.target}{delivery.subscription ? '/' + delivery.subscription : ''}</td>
             <td><DeliveryState state={delivery.state} status={delivery.removedAtMs ? 'removed_after_redrive' : delivery.status} />
               {delivery.reason && <small>{delivery.reason.replaceAll('_', ' ')}</small>}</td><td>{delivery.attempt}</td>
-            <td>{delivery.state === 'available' && <div>Available {timestamp(delivery.availableAtMs)}</div>}
+            <td>{delivery.state === 'available' && <div>{delivery.status === 'scheduled' ? 'Scheduled for'
+              : delivery.status === 'delayed' ? 'Retry at' : 'Available since'} <MessageTime value={delivery.availableAtMs} /></div>}
               {delivery.leaseExpiresAtMs != null && <div>Lease end {timestamp(delivery.leaseExpiresAtMs)}</div>}
               {delivery.completedAtMs != null && <div>Completed {timestamp(delivery.completedAtMs)}</div>}
               {delivery.deadLetteredAtMs != null && <div>Dead-lettered {timestamp(delivery.deadLetteredAtMs)}</div>}

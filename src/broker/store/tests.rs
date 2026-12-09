@@ -104,14 +104,11 @@ fn local_defaults_refuse_existing_configured_database() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");
     let old_version = 16;
-    let mut store = SqliteMessageStore::open(&path).unwrap();
-    let namespace = "configured".parse().unwrap();
-    store.create_namespace(&namespace).unwrap();
-    store
-        .connection
-        .execute_batch("DROP TABLE local_installation; PRAGMA user_version=16;")
+    let connection = database_at_version(&path, old_version);
+    connection
+        .execute("INSERT INTO namespaces(name) VALUES ('configured')", [])
         .unwrap();
-    drop(store);
+    drop(connection);
 
     assert!(matches!(
         SqliteMessageStore::open_profile(&path, true),
@@ -177,6 +174,20 @@ fn failed_migration_rolls_back_schema_changes_and_keeps_version() {
         .query_row("SELECT marker FROM deliveries", [], |row| row.get(0))
         .unwrap();
     assert_eq!(marker, "keep");
+}
+
+fn database_at_version(path: &Path, version: i64) -> Connection {
+    let mut connection = Connection::open(path).unwrap();
+    connection
+        .pragma_update(None, "foreign_keys", true)
+        .unwrap();
+    let tx = connection.transaction().unwrap();
+    for sql in &super::migrations::MIGRATIONS[..usize::try_from(version).unwrap()] {
+        tx.execute_batch(sql).unwrap();
+    }
+    tx.pragma_update(None, "user_version", version).unwrap();
+    tx.commit().unwrap();
+    connection
 }
 
 fn version_six_database(path: &Path) -> Connection {
@@ -269,7 +280,9 @@ pub(super) fn broker_data_snapshot(
         "SELECT * FROM topics ORDER BY namespace, name",
         "SELECT * FROM subscriptions ORDER BY namespace, topic_name, name",
         "SELECT * FROM subscription_filters ORDER BY namespace, topic_name, subscription_name, position",
-        "SELECT * FROM messages ORDER BY id",
+        "SELECT id, namespace, target_kind, target_name, subject, content_type, payload, headers_json,
+         correlation_id, deduplication_key, accepted_at_unix_ms, ttl_ms, expires_at_unix_ms
+         FROM messages ORDER BY id",
         HISTORICAL_DELIVERIES,
         "SELECT * FROM publish_deduplication ORDER BY namespace, target_kind, target_name, deduplication_key",
     ]
@@ -1269,5 +1282,47 @@ fn migration_013_keeps_previously_redriven_dead_letters_visible() {
         )
         .unwrap(),
         4
+    );
+}
+
+#[test]
+fn migration_18_preserves_schema_17_messages_leases_and_receipts() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.db");
+    let connection = database_at_version(&path, 17);
+    connection.execute_batch(
+        "INSERT INTO namespaces(name) VALUES ('demo');
+         INSERT INTO queues(namespace,name) VALUES ('demo','jobs');
+         INSERT INTO messages(namespace,target_kind,target_name,subject,content_type,payload,
+             headers_json,accepted_at_unix_ms,ttl_ms,expires_at_unix_ms,deduplication_key)
+         VALUES ('demo','queue','jobs','jobs.test','text/plain',X'00','[]',10000,5000,15000,'stable');
+         INSERT INTO deliveries(namespace,message_id,target_kind,target_name,state,attempt_count,
+             available_at_unix_ms,message_expires_at_unix_ms,lease_token,lease_expires_at_unix_ms,lease_owner_application)
+         VALUES ('demo',1,'queue','jobs','leased',1,10000,15000,zeroblob(16),15000,'worker');
+         INSERT INTO publish_deduplication VALUES ('demo','queue','jobs','stable',1);
+         INSERT INTO amqp_publish_receipts
+             VALUES ('legacy-receipt','demo','worker','queue','jobs',1,10000,1,1,40000);"
+    ).unwrap();
+    let original = broker_data_snapshot(&connection);
+    let extra_state = "SELECT message_expires_at_unix_ms, lease_owner_application FROM deliveries";
+    let lease = snapshot_rows(&connection, extra_state);
+    drop(connection);
+
+    let upgraded = SqliteMessageStore::open(&path).unwrap();
+    assert_eq!(broker_data_snapshot(&upgraded.connection), original);
+    assert_eq!(snapshot_rows(&upgraded.connection, extra_state), lease);
+    assert_eq!(
+        snapshot_rows(&upgraded.connection, "SELECT id FROM amqp_publish_receipts").len(),
+        1,
+    );
+    let ns = "demo".parse().unwrap();
+    let message = upgraded
+        .get_message(&ns, message_id_from_sql(1).unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(message.message().scheduled_at_unix_ms(), None);
+    crate::broker::crash_support::assert_database_integrity(
+        &upgraded.connection,
+        LATEST_SCHEMA_VERSION,
     );
 }

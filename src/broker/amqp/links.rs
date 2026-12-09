@@ -226,6 +226,9 @@ async fn publish_messages(
                         Err(AmqpError::new(Condition::PreconditionFailed)
                             .text("deduplication conflict"))
                     }
+                    Err(StoreError::InvalidSchedule) => {
+                        Err(AmqpError::invalid_field().text("schedule must be in the next 30 days"))
+                    }
                     Err(StoreError::NoMatchingSubscriptions) => {
                         Err(AmqpError::not_found().text("no matching subscription"))
                     }

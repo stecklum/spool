@@ -853,3 +853,57 @@ async fn webhook_example_receiver_smoke_test() {
     drop(adapter);
     fixture.shutdown().await;
 }
+
+#[tokio::test]
+async fn webhook_waits_until_the_first_scheduled_delivery() {
+    let fixture = Fixture::start().await;
+    let (sent, mut received) = mpsc::unbounded_channel();
+    let server = TestServer::start(Router::new().route(
+        "/deliver",
+        post(move || {
+            let sent = sent.clone();
+            async move {
+                sent.send(SystemTime::now()).unwrap();
+                StatusCode::NO_CONTENT
+            }
+        }),
+    ))
+    .await;
+    let schedule = unix_ms(SystemTime::now()) + 1_500;
+    let input = NewMessage::try_new(
+        fixture.publish_target.clone(),
+        "delivery.scheduled".parse().unwrap(),
+        "text/plain".parse().unwrap(),
+        Bytes::from_static(b"scheduled"),
+        MessageMetadata::try_new(
+            MessageHeaders::try_from_entries(Vec::new()).unwrap(),
+            None,
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap()
+    .with_schedule(schedule);
+    let PublishOutcome::Created(receipt) = fixture
+        .store
+        .publish(fixture.namespace.clone(), input)
+        .await
+        .unwrap()
+    else {
+        panic!("expected publish")
+    };
+    let adapter = fixture.adapter(&server.endpoint, WebhookSettings::default());
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(adapter.run(shutdown.clone()));
+    let attempted_at = timeout(TEST_TIMEOUT, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(unix_ms(attempted_at) >= schedule);
+    shutdown.cancel();
+    timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
+    fixture.assert_delivery(receipt.message_id(), "completed", 1);
+
+    fixture.shutdown().await;
+    server.shutdown().await;
+}

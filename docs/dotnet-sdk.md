@@ -44,11 +44,27 @@ Each run publishes a demo job, prints its receipt and confirms that the handler 
 
 ## Publishing and retry
 
-`MessagePublisher.PublishJsonAsync<T>` serializes typed values with .NET JSON web defaults. To supply bytes or use your own serialization, call `PublishAsync` with the content type and payload. `PublishOptions` carries headers, a correlation ID, a deduplication key and a TTL. Set `PublishOptions.DeduplicationKey` for deduplication. The reserved `spool-deduplication-key` header is rejected on both transports, regardless of letter case.
+`MessagePublisher.PublishJsonAsync<T>` serializes typed values with .NET JSON web defaults. To supply bytes or use your own serialization, call `PublishAsync` with the content type and payload. `PublishOptions` carries headers, a correlation ID, a deduplication key, a TTL and an optional first delivery time. Set `PublishOptions.DeduplicationKey` for deduplication. The reserved `spool-deduplication-key` header is rejected on both transports, regardless of letter case.
 
 A successful publish returns a `PublishReceipt` with the actual outcome, the original message ID and accepted time, and the number of deliveries created for that message. A topic with no matching subscription rejects the publish. AMQP persists its receipt in the same transaction as the message and deliveries. After wire acceptance, the SDK retrieves the receipt through the authenticated control endpoint. The publishing identity can read the receipt for five minutes while it has access to the target.
 
 The SDK snapshots the envelope for retries. A submitted publish without a definitive result has an `Unknown` outcome. On AMQP the SDK can make up to three transfer attempts within 20 seconds when a deduplication key makes retry safe. After acceptance, retry is limited to reading the receipt. `SpoolPublishReceiptUnavailableException` carries `Outcome = Accepted` and a `ReceiptId`. After the control endpoint recovers, call `MessagePublisher.RecoverPublishReceiptAsync(receiptId)` within the five-minute retention window with the same publishing identity. The SDK reads the stored receipt over HTTP, including after a broker restart on the same database. Recovery also works for messages published without a deduplication key. After cancellation, `SpoolOperationCanceledException` reports `Accepted` with a `ReceiptId` when the AMQP acceptance was already confirmed and `Unknown` when a submitted transfer still had no confirmed outcome. For caller-initiated retry, keep the target, key, payload bytes and metadata together, for example in an outbox entry.
+
+The same publish schedules a delivery over HTTP or AMQPS. Set the timestamp once for a logical job and keep it when retrying the publish.
+
+```csharp
+var sendAt = DateTimeOffset.UtcNow.AddHours(1);
+await publisher.PublishJsonAsync(
+    PublishTarget.Queue("jobs"), "reports.requested", new ReportRequested(reportId),
+    new PublishOptions
+    {
+        ScheduledAt = sendAt,
+        TimeToLive = TimeSpan.FromMinutes(30),
+        DeduplicationKey = reportId
+    });
+```
+
+The broker accepts the job now and can deliver it at or after `sendAt`. The 30-minute TTL starts at `sendAt`. Use a broker version that supports scheduled delivery before setting `ScheduledAt`.
 
 ## Handler processing and settlement
 

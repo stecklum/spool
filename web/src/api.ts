@@ -25,7 +25,7 @@ export type Scope = { namespace?: string; kind?: string; name?: string; subscrip
 export type Page<T> = { items: T[]; nextAfter?: string; nextBefore?: string; sampledAtMs?: number | null }
 export type Item = {
   messageId: string; deliveryId?: string; subject: string; contentType: string; status: string;
-  state?: string; acceptedAtMs: number; expiresAtMs?: number; namespace: string; target: string;
+  state?: string; acceptedAtMs: number; expiresAtMs?: number; scheduledAtMs?: number | null; namespace: string; target: string;
   subscription?: string; attempt?: number; deliveryCount?: number; bytes: number; reason?: string
   availableAtMs?: number; leaseExpiresAtMs?: number; deadLetteredAtMs?: number
   redriveMessageId?: string; redriveDeliveryId?: string
@@ -34,7 +34,7 @@ export type Delivery = { id: string; kind: string; target: string; subscription?
   attempt: number; availableAtMs: number; leaseExpiresAtMs?: number; completedAtMs?: number;
   deadLetteredAtMs?: number; reason?: string; leaseOwner?: string; removedAtMs?: number }
 export type Message = { messageId: string; namespace: string; subject: string; contentType: string;
-  headers: [string, string][]; acceptedAtMs: number; expiresAtMs?: number; ttlMs?: number;
+  headers: [string, string][]; acceptedAtMs: number; expiresAtMs?: number; scheduledAtMs?: number | null; ttlMs?: number;
   correlationId?: string; deduplicationKey?: string; payloadBase64?: string; deliveries: Delivery[]; nextBefore?: string }
 export type Values = Record<string, number | null>
 export type Point = { timeMs: number; values: Values }

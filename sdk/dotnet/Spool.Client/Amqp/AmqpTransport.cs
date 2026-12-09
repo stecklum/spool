@@ -111,7 +111,8 @@ internal sealed class AmqpPublisher(
             Headers = Array.AsReadOnly(message.Headers.ToArray()),
             CorrelationId = message.CorrelationId,
             DeduplicationKey = message.DeduplicationKey,
-            TimeToLive = message.TimeToLive
+            TimeToLive = message.TimeToLive,
+            ScheduledAt = message.ScheduledAt
         };
         using var budget = new CancellationTokenSource(PublishBudget, time);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, budget.Token);
@@ -201,6 +202,8 @@ internal sealed class AmqpPublisher(
         outcome == SpoolFailureOutcome.Unknown ? Unknown() : (error.PublishErrorCode, error.Condition) switch
         {
             ("deduplication_conflict", _) => new SpoolDeduplicationConflictException(),
+            ("invalid_schedule", _) => new SpoolApiException(HttpStatusCode.BadRequest,
+                "invalid_schedule", SpoolFailureOutcome.Rejected),
             ("no_matching_subscriptions", _) => new SpoolApiException(HttpStatusCode.Conflict,
                 "no_matching_subscriptions", SpoolFailureOutcome.Rejected),
             (_, "amqp:unauthorized-access") => new SpoolForbiddenException { Outcome = error.Outcome },

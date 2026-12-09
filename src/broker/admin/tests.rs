@@ -790,6 +790,47 @@ namespace = "demo"
             );
         }
     }
+    for (namespace, queue) in [("demo", "jobs-000"), ("private", "jobs")] {
+        use crate::broker::message::{MessageHeaders, MessageMetadata, NewMessage, PublishTarget};
+        let metadata = MessageMetadata::try_new(
+            MessageHeaders::try_from_entries(Vec::new()).unwrap(),
+            None,
+            None,
+        )
+        .unwrap();
+        let publication = NewMessage::try_new(
+            PublishTarget::Queue(queue.parse().unwrap()),
+            "job.scheduled".parse().unwrap(),
+            "text/plain".parse().unwrap(),
+            bytes::Bytes::from_static(b"job"),
+            metadata,
+        )
+        .unwrap()
+        .with_schedule(now_ms() + 60_000);
+        store
+            .publish(namespace.parse().unwrap(), publication)
+            .await
+            .unwrap();
+    }
+    let scheduled = json_body(
+        call(
+            &client,
+            &server,
+            Method::GET,
+            "/admin/api/v1/messages?state=scheduled",
+            Some(&session),
+            None,
+            None,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(scheduled["items"].as_array().unwrap().len(), 1);
+    assert_eq!(scheduled["items"][0]["namespace"], "demo");
+    assert_eq!(scheduled["items"][0]["status"], "scheduled");
+    assert!(scheduled["items"][0]["scheduledAtMs"].is_i64());
+
     let session_info = json_body(
         call(
             &client,
@@ -811,7 +852,7 @@ namespace = "demo"
     assert!(session_info["brokerRole"].is_null());
     for route in [
         "/admin/api/v1/resources?kind=queue&namespace=private&counts=true",
-        "/admin/api/v1/messages?namespace=private",
+        "/admin/api/v1/messages?namespace=private&state=scheduled",
         "/admin/api/v1/keys?namespace=demo",
         "/admin/api/v1/telemetry/live?namespace=private",
         "/admin/api/v1/telemetry/history",

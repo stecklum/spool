@@ -6,7 +6,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use super::{StoreError, administration::Audit, system_time_to_unix_ms};
 
 // user_version counts the scripts already applied, so new migrations go at the end.
-const MIGRATIONS: &[&str] = &[
+pub(super) const MIGRATIONS: &[&str] = &[
     include_str!("migrations/001_initial.sql"),
     include_str!("migrations/002_resources.sql"),
     include_str!("migrations/003_publishing.sql"),
@@ -24,6 +24,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/015_auth_policy.sql"),
     include_str!("migrations/016_amqp_publish_receipts.sql"),
     include_str!("migrations/017_local_installation.sql"),
+    include_str!("migrations/018_scheduled_delivery.sql"),
 ];
 
 #[cfg(test)]

@@ -51,9 +51,9 @@ export function Modal({ title, children, close, drawer = false }: {
     <div className="modal-body">{children}</div>
   </dialog>
 }
-export function Status({ value }: { value: string }) {
+export function Status({ value, label }: { value: string; label?: string }) {
   return <span className={`state ${value.replace(/[^a-z_]/g, '')}`}>
-    <span aria-hidden />{value.replaceAll('_', ' ')}
+    <span aria-hidden />{label ?? value.replaceAll('_', ' ')}
   </span>
 }
 export function Metric({ label, value, unit, icon }: { label: string; value?: number | null; unit?: string; icon: ReactNode }) {

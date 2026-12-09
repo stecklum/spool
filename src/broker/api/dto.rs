@@ -91,6 +91,7 @@ pub(super) struct PublishRequest {
     correlation_id: Option<String>,
     deduplication_key: Option<String>,
     ttl_ms: Option<u64>,
+    scheduled_at_unix_ms: Option<i64>,
 }
 
 impl TryFrom<PublishRequest> for NewMessage {
@@ -116,6 +117,9 @@ impl TryFrom<PublishRequest> for NewMessage {
             NewMessage::try_new(target, subject, content_type, payload.into(), metadata)?;
         if let Some(ttl) = request.ttl_ms {
             message = message.with_ttl(MessageTtl::try_from(ttl)?);
+        }
+        if let Some(schedule) = request.scheduled_at_unix_ms {
+            message = message.with_schedule(schedule);
         }
         Ok(message)
     }

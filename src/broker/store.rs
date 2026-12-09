@@ -81,6 +81,7 @@ pub(crate) enum StoreError {
     TargetNotFound,
     NoMatchingSubscriptions,
     DeduplicationConflict,
+    InvalidSchedule,
     Publish(Error),
     #[cfg(test)]
     PublishGroup(std::sync::Arc<StoreError>),
@@ -176,6 +177,7 @@ impl Display for StoreError {
             Self::NoMatchingSubscriptions => {
                 f.write_str("no subscription matches the message subject")
             }
+            Self::InvalidSchedule => write!(f, "schedule must be in the next 30 days"),
             Self::DeduplicationConflict => {
                 f.write_str("deduplication key already refers to different message content")
             }
@@ -279,6 +281,7 @@ impl std::error::Error for StoreError {
             | Self::TargetNotFound
             | Self::NoMatchingSubscriptions
             | Self::DeduplicationConflict
+            | Self::InvalidSchedule
             | Self::InvalidDeadLetterLimit
             | Self::Forbidden
             | Self::InvalidReceiveLimit
@@ -308,6 +311,7 @@ struct RawStoredMessage {
     deduplication_key: Option<String>,
     accepted_at_unix_ms: i64,
     ttl_ms: Option<i64>,
+    scheduled_at_unix_ms: Option<i64>,
     expires_at_unix_ms: Option<i64>,
 }
 
@@ -325,6 +329,7 @@ impl RawStoredMessage {
             deduplication_key: row.get("deduplication_key")?,
             accepted_at_unix_ms: row.get("accepted_at_unix_ms")?,
             ttl_ms: row.get("ttl_ms")?,
+            scheduled_at_unix_ms: row.get("scheduled_at_unix_ms")?,
             expires_at_unix_ms: row.get("expires_at_unix_ms")?,
         })
     }
@@ -367,6 +372,12 @@ impl TryFrom<RawStoredMessage> for StoredMessage {
             NewMessage::try_new(target, subject, content_type, raw.payload.into(), metadata)
                 .map_err(|error| StoreError::invalid_stored_data("payload", Some(error)))?;
 
+        let available_at = initial_availability(raw.accepted_at_unix_ms, raw.scheduled_at_unix_ms)
+            .map_err(|_| StoreError::invalid_stored_data("scheduled_at_unix_ms", None))?;
+        if let Some(schedule) = raw.scheduled_at_unix_ms {
+            message = message.with_schedule(schedule);
+        }
+
         match (raw.ttl_ms, raw.expires_at_unix_ms) {
             (None, None) => {}
             (Some(ttl_ms), Some(expires_at)) => {
@@ -374,7 +385,7 @@ impl TryFrom<RawStoredMessage> for StoredMessage {
                     .map_err(|_| MessageError::InvalidTtl)
                     .and_then(MessageTtl::try_from)
                     .map_err(|error| StoreError::invalid_stored_data("ttl_ms", Some(error)))?;
-                if raw.accepted_at_unix_ms.checked_add(ttl_ms) != Some(expires_at) {
+                if available_at.checked_add(ttl_ms) != Some(expires_at) {
                     return Err(StoreError::invalid_stored_data("expires_at_unix_ms", None));
                 }
                 message = message.with_ttl(ttl);
@@ -539,10 +550,22 @@ impl SqliteMessageStore {
     }
 }
 
+const MAX_SCHEDULE_AHEAD_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+fn initial_availability(accepted: i64, schedule: Option<i64>) -> Result<i64, StoreError> {
+    match schedule {
+        Some(time) if time <= accepted || time.saturating_sub(accepted) > MAX_SCHEDULE_AHEAD_MS => {
+            Err(StoreError::InvalidSchedule)
+        }
+        Some(time) => Ok(time),
+        None => Ok(accepted),
+    }
+}
+
 struct InsertedMessage {
     id: MessageId,
     accepted_at: SystemTime,
-    accepted_at_unix_ms: i64,
+    available_at_unix_ms: i64,
     expires_at_unix_ms: Option<i64>,
 }
 
@@ -558,13 +581,19 @@ fn insert_message_on(
         .map(|ttl| i64::try_from(ttl.as_millis()))
         .transpose()
         .map_err(|_| StoreError::TimestampOutOfRange)?;
-    let expires_at_unix_ms = ttl_ms
-        .map(|ttl| {
-            accepted_at_unix_ms
-                .checked_add(ttl)
-                .ok_or(StoreError::TimestampOutOfRange)
-        })
-        .transpose()?;
+    let schedule = message.scheduled_at_unix_ms();
+    let available_at_unix_ms = initial_availability(accepted_at_unix_ms, schedule)?;
+    let expiration = |start: i64| {
+        ttl_ms
+            .map(|ttl| {
+                start
+                    .checked_add(ttl)
+                    .ok_or(StoreError::TimestampOutOfRange)
+            })
+            .transpose()
+    };
+    let acceptance_expires_at = expiration(accepted_at_unix_ms)?;
+    let expires_at_unix_ms = expiration(available_at_unix_ms)?;
     let payload: &[u8] = message.payload().as_ref();
     let metadata = message.metadata();
     let header_entries: Vec<_> = metadata.headers().values().iter().collect();
@@ -584,7 +613,8 @@ fn insert_message_on(
                 metadata.deduplication_key().as_deref(),
                 accepted_at_unix_ms,
                 ttl_ms,
-                expires_at_unix_ms,
+                acceptance_expires_at,
+                schedule,
             ],
         )
         .map_err(StoreError::Insert)?;
@@ -593,7 +623,7 @@ fn insert_message_on(
     Ok(InsertedMessage {
         id,
         accepted_at,
-        accepted_at_unix_ms,
+        available_at_unix_ms,
         expires_at_unix_ms,
     })
 }

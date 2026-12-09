@@ -15,6 +15,7 @@ internal sealed class PublishMessage
     public string? CorrelationId { get; init; }
     public string? DeduplicationKey { get; init; }
     public TimeSpan? TimeToLive { get; init; }
+    public DateTimeOffset? ScheduledAt { get; init; }
 }
 
 public enum PublishOutcome
