@@ -263,3 +263,17 @@ td small { display: block; color: var(--muted); margin-top: .2rem; }
   dialog.drawer { border-radius: 0; }
   .subject-link { max-width: 12rem; }
 }
+
+.setup-card { width: min(510px, 100%); }
+.setup-command {
+  margin: 0;
+  padding: .8rem;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  overflow-x: auto;
+  background: var(--surface);
+  font-size: .82rem;
+}
+.setup-copy, .setup-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
+.setup-copy .sample-time { margin: 0; }
+.setup-examples summary { cursor: pointer; margin-bottom: .65rem; }

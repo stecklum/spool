@@ -100,6 +100,44 @@ fn store_initializes_wal_and_schema_version() {
 }
 
 #[test]
+fn local_defaults_refuse_existing_configured_database() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.db");
+    let old_version = 16;
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    let namespace = "configured".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
+    store
+        .connection
+        .execute_batch("DROP TABLE local_installation; PRAGMA user_version=16;")
+        .unwrap();
+    drop(store);
+
+    assert!(matches!(
+        SqliteMessageStore::open_profile(&path, true),
+        Err(StoreError::ExistingInstallationRequiresConfig)
+    ));
+    let connection = Connection::open(&path).unwrap();
+    let version: i64 = connection.pragma_query_one(None, "user_version").unwrap();
+    assert_eq!(version, old_version);
+    drop(connection);
+
+    let upgraded = SqliteMessageStore::open(&path).unwrap();
+    let namespaces: String = upgraded
+        .connection
+        .query_row("SELECT group_concat(name) FROM namespaces", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(namespaces, "configured");
+    drop(upgraded);
+    assert!(matches!(
+        SqliteMessageStore::open_profile(&path, true),
+        Err(StoreError::ExistingInstallationRequiresConfig)
+    ));
+}
+
+#[test]
 fn failed_migration_rolls_back_schema_changes_and_keeps_version() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("spool.db");

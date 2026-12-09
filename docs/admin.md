@@ -4,7 +4,9 @@ Open `/admin/` to see broker readiness, live throughput, latency, storage pressu
 
 ## Set up operator access
 
-Configure the [federated profile](auth-profiles.md#federated-setup) to serve the console at a separate HTTPS management origin. Register the OIDC callback for that origin and mount the client secret read-only. Add the first administrator as a broker-scoped grant in the policy manifest and apply it with `spoolctl` over the private control socket.
+For a fresh local Docker installation, set the `admin` password with the one-time setup code. Open the console at `http://127.0.0.1:3001/admin/`. Use **Confirm password for security changes** before issuing or revoking a key or applying configuration if your last authentication was more than five minutes ago. [Local setup and password reset](quickstart.md#2-open-the-console)
+
+For a network deployment, configure the [federated profile](auth-profiles.md#federated-setup) to serve the console at a separate HTTPS management origin. Register the OIDC callback for that origin and mount the client secret read-only. Add the first administrator as a broker-scoped grant in the policy manifest and apply it with `spoolctl` over the private control socket.
 
 Forward `/admin/` to the management listener through your HTTPS reverse proxy. Preserve the request origin and disable proxy buffering for `/admin/api/v1/telemetry/live` so samples can stream to the browser. Restrict the management origin to operator and automation networks.
 
@@ -20,7 +22,7 @@ For a native development build, run `npm --prefix web ci` and `npm --prefix web 
 | Operator | Viewer access plus audited payload viewing and download, dead-letter redrive and retention previews. |
 | Admin | Operator access plus resource management, subscription filters, application keys where enabled, and retention execution within the granted scope. |
 
-Assign a role to an exact OIDC issuer and subject at broker or namespace scope. Broker-wide readiness, telemetry and diagnostics require a broker-scoped role. Global configuration, console role visibility and audit history require a broker-scoped admin. Manage role assignments through the local policy. Browser sessions use HttpOnly, SameSite and Secure cookies. Mutations validate the browser origin and a session-bound CSRF token. Sessions use the configured idle and absolute timeouts and end on restart or after a policy change. Before changing keys or applying configuration, use **Sign in again for security changes** to provide fresh MFA evidence for the same account.
+Assign a role to an exact OIDC issuer and subject at broker or namespace scope. Broker-wide readiness, telemetry and diagnostics require a broker-scoped role. Global configuration, console role visibility and audit history require a broker-scoped admin. Manage role assignments through the local policy. Browser sessions use HttpOnly and SameSite cookies and add the Secure flag on HTTPS origins. Mutations validate the browser origin and a session-bound CSRF token. Sessions use the configured idle and absolute timeouts and end on restart or after a policy change. Before changing keys or applying configuration, use **Sign in again for security changes** to provide fresh MFA evidence for the same account.
 
 ## Work with resources and deliveries
 

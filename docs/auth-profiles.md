@@ -1,5 +1,7 @@
 # Authentication profiles
 
+The [Docker quickstart](quickstart.md) uses local password administration and a starter queue on a fresh volume. Keep that setup on a trusted host. The profiles below apply when you supply an authentication file. An existing explicitly configured database requires its authentication configuration at startup.
+
 Set `SPOOL_AUTH_CONFIG=/etc/spool/auth.toml` to use separate application and administration access with a private Unix control socket. Use the same application policy in either profile.
 
 | Access | Standalone | Federated |

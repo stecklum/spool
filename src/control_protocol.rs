@@ -1,4 +1,8 @@
-use std::{io, time::Duration};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
@@ -10,6 +14,10 @@ use tokio::{
 pub(super) const MAX_DOCUMENT_BYTES: usize = 128 * 1024;
 pub(super) const MAX_REQUEST_BYTES: usize = MAX_DOCUMENT_BYTES * 6 + 4096;
 pub(super) const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+pub(crate) fn default_socket(database: &Path) -> PathBuf {
+    database.with_file_name(".spool-control").join("admin.sock")
+}
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -38,6 +46,9 @@ pub(super) enum Command {
         expected_revision: Option<i64>,
     },
     PolicyStatus,
+    LocalAdminCode {
+        reset: bool,
+    },
     IssueKey {
         namespace: String,
         application: String,
@@ -57,6 +68,9 @@ pub(super) enum Command {
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Response {
     Done,
+    LocalAdminCode {
+        code: String,
+    },
     PolicyRevision {
         revision: i64,
     },

@@ -19,9 +19,11 @@ use protocol::{Command, Response};
 
 #[cfg(unix)]
 const USAGE: &str = "\
-Usage: spoolctl --socket PATH COMMAND
+Usage: spoolctl [--socket PATH] COMMAND
 
 Commands:
+  setup-code
+  admin reset-password
   namespace create NAME
   queue create --namespace NAMESPACE NAME
   topic create --namespace NAMESPACE NAME
@@ -68,14 +70,20 @@ async fn run() -> io::Result<()> {
         return Ok(());
     }
 
-    let ["--socket", socket, args @ ..] = args.as_slice() else {
-        return Err(invalid(USAGE));
+    let (socket, args) = match args.as_slice() {
+        ["--socket", socket, args @ ..] => (PathBuf::from(socket), args),
+        args => {
+            let database =
+                PathBuf::from(env::var_os("SPOOL_BROKER_DB").unwrap_or_else(|| "spool.db".into()));
+            (protocol::default_socket(&database), args)
+        }
     };
     let (command, mut output) = parse(args)?;
-    let socket = Path::new(socket);
+    let socket = socket.as_path();
     let response = request(socket, &command).await?;
     match response {
         Response::Done => {}
+        Response::LocalAdminCode { code } => println!("{code}"),
         Response::PolicyRevision { revision } => println!("{revision}"),
         Response::KeyIssued { id, credential } => {
             let Command::IssueKey { namespace, .. } = command else {
@@ -123,6 +131,8 @@ async fn request(socket: &Path, command: &Command) -> io::Result<Response> {
 #[cfg(unix)]
 fn parse(args: &[&str]) -> io::Result<(Command, Option<SecretOutput>)> {
     let (command, output) = match *args {
+        ["setup-code"] => (Command::LocalAdminCode { reset: false }, None),
+        ["admin", "reset-password"] => (Command::LocalAdminCode { reset: true }, None),
         ["namespace", "create", namespace] => (
             Command::CreateNamespace {
                 namespace: namespace.to_owned(),

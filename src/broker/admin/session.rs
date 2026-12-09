@@ -56,12 +56,15 @@ pub(super) struct Identity {
     pub issuer: String,
     pub subject: String,
     pub authenticated_at: Option<u64>,
+    pub local_generation: Option<i64>,
 }
 
 impl Identity {
     pub(super) fn label(&self) -> String {
         if self.issuer.is_empty() {
             "local-bootstrap".to_owned()
+        } else if self.local_generation.is_some() {
+            "local:admin".to_owned()
         } else {
             format!("{} · {}", self.issuer, self.subject)
         }
@@ -139,6 +142,11 @@ impl Sessions {
         let mut sessions = self.sessions.lock().map_err(|_| AdminError::Unavailable)?;
         sessions.retain(|_, session| {
             self.live(session, now)
+                && !session
+                    .identity
+                    .local_generation
+                    .zip(identity.local_generation)
+                    .is_some_and(|(issued, active)| issued < active)
                 && !session
                     .policy_revision
                     .zip(policy_revision)
@@ -259,6 +267,7 @@ impl Sessions {
                 issuer: String::new(),
                 subject: "bootstrap".into(),
                 authenticated_at: None,
+                local_generation: None,
             },
             true,
             secure,
@@ -396,6 +405,19 @@ pub(in crate::broker) struct Settings {
 }
 
 impl Settings {
+    pub(in crate::broker) fn for_local() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let (assets, outbound) = assets_and_outbound()?;
+        Ok(Self {
+            origin: Url::parse("http://127.0.0.1:3001")?,
+            recovery: None,
+            assets,
+            oidc: None,
+            outbound,
+            idle: IDLE,
+            absolute: ABSOLUTE,
+        })
+    }
+
     pub(in crate::broker) fn for_target(
         origin: &Url,
         config: &OidcConfig,
@@ -773,11 +795,12 @@ impl Oidc {
             issuer: self.issuer().into(),
             subject: claims.sub,
             authenticated_at,
+            local_generation: None,
         })
     }
 }
 
-fn unix_now() -> u64 {
+pub(super) fn unix_now() -> u64 {
     super::now_ms().max(0) as u64 / 1000
 }
 
@@ -912,6 +935,7 @@ mod tests {
                 }
                 .into(),
                 authenticated_at: None,
+                local_generation: None,
             });
             let (location, cookie) = sessions.start_oidc(&oidc, step_up).await.unwrap();
             let query = location

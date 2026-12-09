@@ -60,20 +60,23 @@ pub struct Telemetry {
 pub fn init_telemetry(
     service_name: String,
 ) -> Result<Telemetry, Box<dyn std::error::Error + Send + Sync>> {
-    init_for_config(service_name, AccessConfig::from_env()?.as_ref())
+    init_for_config(service_name, AccessConfig::from_env()?.as_ref(), false)
 }
 
 pub(crate) fn init_for_config(
     service_name: String,
     auth: Option<&AccessConfig>,
+    local_defaults: bool,
 ) -> Result<Telemetry, Box<dyn std::error::Error + Send + Sync>> {
-    let local = auth.map_or_else(
-        || env::var("SPOOL_ADMIN_ENABLED").as_deref() == Ok("1"),
-        |config| config.management.is_some(),
-    );
+    let local = local_defaults
+        || auth.map_or_else(
+            || env::var("SPOOL_ADMIN_ENABLED").as_deref() == Ok("1"),
+            |config| config.management.is_some(),
+        );
     let otlp = match env::var("SPOOL_TELEMETRY").as_deref() {
         Ok("off") => false,
-        Ok("otlp") | Err(env::VarError::NotPresent) => true,
+        Ok("otlp") => true,
+        Err(env::VarError::NotPresent) => !local_defaults,
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

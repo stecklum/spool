@@ -55,6 +55,7 @@ pub(crate) enum StoreError {
         actual: String,
     },
     Migration(Error),
+    ExistingInstallationRequiresConfig,
     UnsupportedSchemaVersion {
         version: i64,
     },
@@ -142,6 +143,10 @@ impl Display for StoreError {
             Self::JournalMode { actual } => {
                 write!(f, "SQLite store requires journal mode WAL, got {actual:?}")
             }
+            Self::ExistingInstallationRequiresConfig => write!(
+                f,
+                "existing database requires its authentication configuration (set SPOOL_AUTH_CONFIG)"
+            ),
             Self::Migration(error) => write!(f, "failed to migrate SQLite schema: {error}"),
             Self::UnsupportedSchemaVersion { version } => {
                 write!(f, "unsupported SQLite schema version {version}")
@@ -260,6 +265,7 @@ impl std::error::Error for StoreError {
             Self::ThreadStart(error) => Some(error),
             Self::Join(error) => Some(error),
             Self::JournalMode { .. }
+            | Self::ExistingInstallationRequiresConfig
             | Self::UnsupportedSchemaVersion { .. }
             | Self::ResourceAlreadyExists
             | Self::NamespaceAlreadyExists
@@ -443,6 +449,10 @@ impl std::fmt::Debug for ReceiveBatchResult {
 
 impl SqliteMessageStore {
     pub(crate) fn open(path: &Path) -> Result<Self, StoreError> {
+        Self::open_profile(path, false)
+    }
+
+    pub(super) fn open_profile(path: &Path, local_defaults: bool) -> Result<Self, StoreError> {
         let mut connection = Connection::open(path).map_err(|source| StoreError::Open {
             path: path.to_path_buf(),
             source,
@@ -454,6 +464,10 @@ impl SqliteMessageStore {
                 setting: "busy_timeout",
                 source,
             })?;
+
+        if local_defaults {
+            migrations::check_local_profile(&connection)?;
+        }
 
         let mode: String = connection
             .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
@@ -480,7 +494,7 @@ impl SqliteMessageStore {
                 source,
             })?;
 
-        migrations::migrate(&mut connection)?;
+        migrations::migrate(&mut connection, local_defaults)?;
 
         let metrics = super::metrics::BrokerMetrics::new(&super::metrics::meter());
         for reason in ["ttl_expired", "max_attempts"] {

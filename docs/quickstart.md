@@ -1,100 +1,41 @@
 # Quickstart
 
-Run SPOOL in the [standalone profile](auth-profiles.md#standalone-setup), create `demo/jobs`, and process a message. The commands use rootful Docker on Linux, `sudo`, and `curl`. Run them as an operator account with Docker access. Use a new directory, an unused port, and a fresh Docker volume. If the selected image tag has yet to be published, run `docker build -t spool:local .` at the repository root and use `spool:local` as the image name below.
+Start a local broker with Docker, set your admin password in the web console, and send a message to the built-in queue. Use Docker on a trusted host and a fresh named volume. The commands below build the container from this checkout.
 
-## 1. Run SPOOL
-
-Set up a persistent volume, a private Unix socket for local administration, and a directory for the demo application key.
+## 1. Start the broker
 
 ```sh
-mkdir spool-demo
-cd spool-demo
-operator_uid=$(id -u)
-operator_gid=$(id -g)
-mkdir -m 0755 config
-mkdir -m 0700 secrets
-sudo install -d -o 10001 -g "$operator_gid" -m 2750 control
-
-cat > config/auth.toml <<EOF
-version = 1
-
-[data.api_keys]
-enabled = true
-max_ttl = "24h"
-
-[control]
-socket = "/run/spool-control/admin.sock"
-allowed_uids = [$operator_uid]
-EOF
-chmod 0644 config/auth.toml
-
-docker volume create spool-demo-data
-docker run -d --name spool --stop-timeout 60 \
+docker build -t spool:local .
+docker run -d --name spool \
   --publish 127.0.0.1:3000:3000 \
-  --env SPOOL_BIND_ADDR=0.0.0.0:3000 --env SPOOL_ALLOW_REMOTE_BIND=1 \
-  --env SPOOL_AUTH_CONFIG=/etc/spool/auth.toml --env SPOOL_TELEMETRY=off \
-  --mount type=volume,source=spool-demo-data,target=/var/lib/spool \
-  --mount "type=bind,source=$PWD/config,target=/etc/spool,readonly" \
-  --mount "type=bind,source=$PWD/control,target=/run/spool-control" \
-  --mount "type=bind,source=$PWD/secrets,target=/run/spool-secrets" \
-  tstecklum/spool:1.0.0
-
-curl --fail --retry 10 --retry-connrefused --retry-delay 1 \
-  http://127.0.0.1:3000/livez
-```
-
-The broker can accept local administration commands as soon as its HTTP listener starts. Readiness also requires an active policy. If startup fails, check `docker logs spool` and the container-side mount permissions. [Configuration reference](configuration.md#container-files-and-permissions)
-
-## 2. Create the queue and issue a key
-
-Save this policy as `config/policy.toml`. It allows a single demo worker to publish and consume on `demo/jobs`.
-
-```toml
-version = 1
-
-[[applications]]
-namespace = "demo"
-application = "worker"
-publish = ["queue:jobs"]
-consume = ["queue:jobs"]
-```
-
-Use the `spoolctl` binary included in the container. Run it with the operator UID and GID so it can connect to the Unix socket and save the application key.
-
-```sh
-spoolctl() {
-  docker exec --user "$operator_uid:$operator_gid" spool \
-    spoolctl --socket /run/spool-control/admin.sock "$@"
-}
-
-spoolctl namespace create demo
-spoolctl queue create --namespace demo jobs
-spoolctl policy apply --file /etc/spool/policy.toml
-spoolctl api-key issue --namespace demo --application worker --ttl 24h \
-  --secret-out /run/spool-secrets/worker.key
+  --publish 127.0.0.1:3001:3001 \
+  --mount type=volume,source=spool-local-data,target=/var/lib/spool \
+  spool:local
 
 curl --fail --retry 10 --retry-all-errors --retry-delay 1 \
   http://127.0.0.1:3000/readyz
 ```
 
-The key is saved once in `secrets/worker.key` with mode `0600`. Store it in your application's secret store outside version control.
+On first start, SPOOL creates the namespace `default`, the queue `jobs`, and the application identity `starter`. This identity can publish and consume on `default/jobs`. The broker is ready when storage and the initial policy are active. Application requests still require a valid key.
+
+## 2. Open the console
+
+Generate a one-time code on the Docker host. It expires in ten minutes. Generating a new code replaces the previous one.
+
+```sh
+docker exec spool spoolctl setup-code
+```
+
+Open [the local console](http://127.0.0.1:3001/admin/), enter the code, and set a password for the local `admin` account. Choose **Create application key** to issue a key for `starter`. Save it in your application's secret store. The console displays the secret once and the key expires after 24 hours.
+
+The queue, policy, account and application keys persist when you recreate the container with the same volume. Sign in again after a restart. To reset the local password, run `docker exec spool spoolctl admin reset-password` and use **Forgot password?** on the sign-in page. Completing the reset ends existing admin sessions and leaves application keys valid.
 
 ## 3. Publish and process a job
 
-The [.NET worker example](../sdk/dotnet/examples/Worker) publishes one JSON job and handles it. In this demo both roles can use the same application key.
+Expand **Publish, receive and acknowledge a message** in the setup assistant to copy the HTTP commands. The data endpoint is `http://127.0.0.1:3000`. Use the queue name `jobs` and namespace `default` with the API key from step 2. When using the .NET client, follow the [.NET SDK guide](dotnet-sdk.md) for client and worker registration. The [HTTP API guide](http-api.md#example-queue-lifecycle) shows the request and response shapes for each step.
 
-```sh
-export Spool__PublisherApiKey="$(cat secrets/worker.key)"
-export Spool__WorkerApiKeys__jobs="$Spool__PublisherApiKey"
-```
+Open **Queues → jobs** in the console to inspect the message and its delivery state.
 
-From the source checkout, run `dotnet run --project sdk/dotnet/examples/Worker -- http`. Expect a broker receipt and the matching message ID from the handler. To use the package in your own .NET 10 project, install `Spool.Client` version `1.0.0` and follow the [SDK guide](dotnet-sdk.md).
+## Network access
 
-For a raw HTTP client, follow the [publish, receive and complete exchange](http-api.md#example-queue-lifecycle). Use the same key and queue for either client.
-
-## Next steps
-
-- Use separate producer and consumer identities with narrower [authorization policies](security.md#resource-authorization).
-- Route events to independent subscribers with [topics and subject filters](messaging.md#routing-resources).
-- Connect a deployed application over [HTTPS](configuration.md#network-and-tls).
-- Keep background handlers running with the [.NET hosted consumer](dotnet-sdk.md#register-a-worker).
+Keep the default ports published on the host's loopback interface and use a trusted Docker network. For remote administration over SSH, forward port 3001 to the Docker host and open the same local console URL. To expose the broker or console over a network, configure an [explicit authentication profile](auth-profiles.md) and [HTTPS](configuration.md#network-and-tls). Configure the same profile when upgrading a volume from an explicitly configured installation.

@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     access::{Access, AccessError},
+    admin::local::LocalAdmin,
     message::EntityName,
     security::ApiKeyId,
     store::{
@@ -26,6 +27,7 @@ use super::{
 #[path = "../control_protocol.rs"]
 mod protocol;
 
+pub(super) use protocol::default_socket;
 use protocol::{Command, KeyInfo, Response};
 
 const MAX_CONNECTIONS: usize = 8;
@@ -97,6 +99,7 @@ impl Listener {
         store: MessageStoreHandle,
         access: Access,
         max_key_ttl: Option<Duration>,
+        local: Option<LocalAdmin>,
         shutdown: CancellationToken,
     ) -> io::Result<()> {
         let mut connections = JoinSet::new();
@@ -117,7 +120,7 @@ impl Listener {
                     };
                     let store = store.clone();
                     let access = access.clone();
-                    connections.spawn(handle_connection(stream, uid, store, access, max_key_ttl));
+                    connections.spawn(handle_connection(stream, uid, store, access, max_key_ttl, local.clone()));
                 }
             }
         }
@@ -189,6 +192,7 @@ async fn handle_connection(
     store: MessageStoreHandle,
     access: Access,
     max_key_ttl: Option<Duration>,
+    local: Option<LocalAdmin>,
 ) {
     let mut issued_namespace = None;
     let response = match protocol::read(&mut stream, protocol::MAX_REQUEST_BYTES).await {
@@ -196,7 +200,7 @@ async fn handle_connection(
             if let Command::IssueKey { namespace, .. } = &command {
                 issued_namespace = Some(namespace.clone());
             }
-            execute(command, uid, &store, &access, max_key_ttl)
+            execute(command, uid, &store, &access, max_key_ttl, local.as_ref())
                 .await
                 .unwrap_or_else(|message| Response::Error {
                     message: message.to_owned(),
@@ -228,9 +232,16 @@ async fn execute(
     store: &MessageStoreHandle,
     access: &Access,
     max_key_ttl: Option<Duration>,
+    local: Option<&LocalAdmin>,
 ) -> Result<Response, &'static str> {
     let actor = format!("local:uid:{uid}");
     match command {
+        Command::LocalAdminCode { reset } => {
+            let code = local
+                .ok_or("Local admin is not enabled.")?
+                .issue_code(reset)?;
+            Ok(Response::LocalAdminCode { code })
+        }
         Command::CreateNamespace { namespace } => {
             create_resource(
                 store,
@@ -538,6 +549,7 @@ allowed_uids = [{uid}]
             store.clone(),
             access.clone(),
             Some(Duration::from_secs(3600)),
+            None,
             shutdown.clone(),
         ));
         let namespace = Command::CreateNamespace {
@@ -557,6 +569,7 @@ allowed_uids = [{uid}]
             store.clone(),
             access,
             Some(Duration::from_secs(3600)),
+            None,
             shutdown.clone(),
         ));
         assert!(matches!(

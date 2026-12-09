@@ -90,3 +90,40 @@ impl SqliteMessageStore {
         Ok(revision)
     }
 }
+
+impl SqliteMessageStore {
+    pub(in crate::broker) fn local_account(&self) -> Result<(i64, Option<String>), StoreError> {
+        self.connection
+            .query_row(
+                "SELECT generation, password_hash FROM local_installation WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(StoreError::Admin)
+    }
+
+    pub(in crate::broker) fn save_local_password(
+        &mut self,
+        generation: i64,
+        hash: &str,
+        audit: &Audit,
+    ) -> Result<i64, StoreError> {
+        let next = generation.checked_add(1).ok_or(StoreError::AdminConflict)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::Admin)?;
+        let updated = tx
+            .execute(
+                "UPDATE local_installation SET generation=?1, password_hash=?2 WHERE id=1 AND generation=?3",
+                params![next, hash, generation],
+            )
+            .map_err(StoreError::Admin)?;
+        if updated != 1 {
+            return Err(StoreError::AdminConflict);
+        }
+        audit.write(&tx)?;
+        tx.commit().map_err(StoreError::Admin)?;
+        Ok(next)
+    }
+}
