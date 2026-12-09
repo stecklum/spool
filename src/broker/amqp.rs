@@ -1,9 +1,12 @@
 use std::{
-    cell::{RefCell, RefMut},
+    cell::{Cell, RefCell, RefMut},
     io,
     net::TcpListener,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -16,7 +19,7 @@ use ntex_io::IoBoxed;
 use ntex_service::{Pipeline, cfg::SharedCfg, fn_service_st};
 use opentelemetry::{
     KeyValue,
-    metrics::{Counter, UpDownCounter},
+    metrics::{Counter, Meter, ObservableGauge, UpDownCounter},
 };
 use rustls::{
     ServerConfig,
@@ -118,7 +121,7 @@ impl Listener {
         let budget = Rc::new(RefCell::new(TokenBucket::new(25, 25, Instant::now())));
         let mut connections = JoinSet::new();
         let handshake_slots = Arc::new(Semaphore::new(HANDSHAKES));
-        let metrics = AmqpMetrics::new();
+        let metrics = AmqpMetrics::new(&super::metrics::meter());
         tracing::info!(address = %listener.local_addr()?, "AMQP listener started");
         let result = loop {
             let accepted = tokio::select! {
@@ -134,7 +137,10 @@ impl Listener {
             };
             let (socket, _) = match accepted {
                 Ok(pair) => pair,
-                Err(error) => break Err(error),
+                Err(error) => {
+                    super::diagnostics::warn("amqp", "accept");
+                    break Err(error);
+                }
             };
             if connections.len() >= CONNECTIONS {
                 metrics.refused("connections");
@@ -178,7 +184,9 @@ impl Listener {
                 let (admitted, ready) = oneshot::channel();
                 let tasks = Rc::new(RefCell::new(JoinSet::new()));
                 let connection = Rc::new(RefCell::new(None));
+                let outcome_recorded = Rc::new(Cell::new(false));
                 let handshake = HandshakeContext {
+                    outcome_recorded: outcome_recorded.clone(),
                     access: access.clone(),
                     authentication,
                     store,
@@ -207,7 +215,7 @@ impl Listener {
                             tracing::debug!(reason, "AMQP session closed");
                         }
                         Ok(Err(_)) => {}
-                        Err(_) => metrics.handshake("failed", "timeout"),
+                        Err(_) => metrics.finish_handshake(&outcome_recorded, "failed", "timeout"),
                     }
                 };
                 tokio::select! {
@@ -215,11 +223,13 @@ impl Listener {
                     _ = shutdown.cancelled() => {}
                     _ = lifetime => {}
                     // Errors from the protocol library can contain frame contents.
-                    _ = service.call(((), io)) => {}
+                    _ = service.call(((), io)) => {
+                        metrics.finish_handshake(&outcome_recorded, "failed", "protocol");
+                    }
                 }
                 if let Some(connection) = connection.borrow_mut().take() {
                     connection.force_close();
-                    metrics.active.add(-1, &[]);
+                    metrics.connection_delta(-1);
                 } else {
                     io_ref.terminate();
                 }
@@ -241,23 +251,55 @@ impl Listener {
 #[derive(Clone)]
 struct AmqpMetrics {
     active: UpDownCounter<i64>,
+    _current: ObservableGauge<u64>,
+    connections: Arc<AtomicU64>,
+    publishes: Counter<u64>,
     handshakes: Counter<u64>,
     refused: Counter<u64>,
 }
 
 impl AmqpMetrics {
-    fn new() -> Self {
-        let meter = super::metrics::meter();
+    fn new(meter: &Meter) -> Self {
         let active = meter
             .i64_up_down_counter("spool.broker.amqp.connections.active")
             .build();
         active.add(0, &[]);
+        let connections = Arc::new(AtomicU64::new(0));
+        let observed = connections.clone();
+        let current = meter
+            .u64_observable_gauge("spool.broker.amqp.connections.current")
+            .with_callback(move |observer| observer.observe(observed.load(Ordering::Relaxed), &[]))
+            .build();
         Self {
             active,
+            _current: current,
+            connections,
+            publishes: meter
+                .u64_counter("spool.broker.amqp.publish.outcomes")
+                .build(),
             handshakes: meter.u64_counter("spool.broker.amqp.handshakes").build(),
             refused: meter
                 .u64_counter("spool.broker.amqp.connections.refused")
                 .build(),
+        }
+    }
+
+    fn connection_delta(&self, delta: i64) {
+        if delta > 0 {
+            self.connections.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.connections.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.active.add(delta, &[]);
+    }
+
+    fn published(&self, outcome: &'static str) {
+        self.publishes.add(1, &[KeyValue::new("outcome", outcome)]);
+    }
+
+    fn finish_handshake(&self, recorded: &Cell<bool>, outcome: &'static str, reason: &'static str) {
+        if !recorded.replace(true) {
+            self.handshake(outcome, reason);
         }
     }
 
@@ -269,12 +311,19 @@ impl AmqpMetrics {
                 KeyValue::new("reason", reason),
             ],
         );
-        tracing::debug!(outcome, reason, "AMQP handshake");
+        if outcome == "failed"
+            && !matches!(
+                reason,
+                "rate_limit" | "policy_changed" | "admission_changed"
+            )
+        {
+            super::diagnostics::warn("amqp", reason);
+        }
     }
 
     fn refused(&self, reason: &'static str) {
         self.refused.add(1, &[KeyValue::new("reason", reason)]);
-        tracing::debug!(reason, "AMQP connection refused");
+        super::diagnostics::warn("amqp", reason);
     }
 }
 
@@ -287,6 +336,7 @@ type LinkTasks = Rc<RefCell<JoinSet<()>>>;
 type Budget = Rc<RefCell<TokenBucket>>;
 
 struct HandshakeContext {
+    outcome_recorded: Rc<Cell<bool>>,
     access: Access,
     authentication: DataAccess,
     store: MessageStoreHandle,
@@ -302,11 +352,13 @@ async fn authenticate(
     handshake: Handshake,
 ) -> Result<HandshakeAck<Connection>, HandshakeError> {
     let Handshake::Sasl(handshake) = handshake else {
-        ctx.metrics.handshake("rejected", "sasl_required");
+        ctx.metrics
+            .finish_handshake(&ctx.outcome_recorded, "rejected", "sasl_required");
         return Err(HandshakeError::Sasl(SaslCode::Auth));
     };
     let init = handshake.mechanism("PLAIN").init().await.inspect_err(|_| {
-        ctx.metrics.handshake("failed", "sasl_protocol");
+        ctx.metrics
+            .finish_handshake(&ctx.outcome_recorded, "failed", "sasl_protocol");
     })?;
     let snapshot = ctx.access.snapshot();
     let password = init
@@ -321,7 +373,8 @@ async fn authenticate(
             } else {
                 "failed"
             };
-            ctx.metrics.handshake(outcome, reason);
+            ctx.metrics
+                .finish_handshake(&ctx.outcome_recorded, outcome, reason);
             init.outcome(code).await?;
             return Err(HandshakeError::Sasl(code));
         }
@@ -329,23 +382,28 @@ async fn authenticate(
     let open = async { init.outcome(SaslCode::Ok).await?.open().await }
         .await
         .inspect_err(|_| {
-            ctx.metrics.handshake("failed", "amqp_open");
+            ctx.metrics
+                .finish_handshake(&ctx.outcome_recorded, "failed", "amqp_open");
         })?;
     let Some((admitted, _slot)) = ctx.admitted.borrow_mut().take() else {
-        ctx.metrics.handshake("failed", "internal");
+        ctx.metrics
+            .finish_handshake(&ctx.outcome_recorded, "failed", "internal");
         return Err(HandshakeError::Sasl(SaslCode::Sys));
     };
     if identity.expires_at <= SystemTime::now() || !Arc::ptr_eq(&snapshot, &ctx.access.snapshot()) {
-        ctx.metrics.handshake("failed", "admission_changed");
+        ctx.metrics
+            .finish_handshake(&ctx.outcome_recorded, "failed", "admission_changed");
         return Err(HandshakeError::Sasl(SaslCode::Auth));
     }
     let guard = ctx.authentication.guard(snapshot.clone(), &identity);
     *ctx.connection.borrow_mut() = Some(open.sink().get_ref());
-    ctx.metrics.active.add(1, &[]);
-    ctx.metrics.handshake("accepted", "none");
+    ctx.metrics.connection_delta(1);
+    ctx.metrics
+        .finish_handshake(&ctx.outcome_recorded, "accepted", "none");
     let _ = admitted.send((snapshot.clone(), identity.expires_at));
     Ok(open.ack(Connection {
         access: LinkAccess {
+            metrics: ctx.metrics.clone(),
             store: ctx.store.with_access_guard(Some(guard)),
             snapshot,
             principal: identity.principal,
@@ -428,6 +486,46 @@ fn sasl_plain_scopes_authentication_to_the_spool_identity() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn amqp_gauge_reports_connections_without_new_activity() {
+    use opentelemetry::metrics::MeterProvider;
+    use opentelemetry_sdk::metrics::{
+        InMemoryMetricExporterBuilder, SdkMeterProvider, Temporality,
+        data::{AggregatedMetrics, MetricData},
+    };
+
+    let exporter = InMemoryMetricExporterBuilder::new()
+        .with_temporality(Temporality::Delta)
+        .build();
+    let provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(exporter.clone())
+        .build();
+    let metrics = AmqpMetrics::new(&provider.meter("spool.broker"));
+    let sample = || {
+        exporter.reset();
+        provider.force_flush().unwrap();
+        let exported = exporter.get_finished_metrics().unwrap();
+        let metric = exported
+            .iter()
+            .flat_map(|r| r.scope_metrics())
+            .flat_map(|s| s.metrics())
+            .find(|m| m.name() == "spool.broker.amqp.connections.current")
+            .unwrap();
+        let AggregatedMetrics::U64(MetricData::Gauge(gauge)) = metric.data() else {
+            panic!("expected AMQP connection gauge");
+        };
+        gauge.data_points().next().unwrap().value()
+    };
+    assert_eq!(sample(), 0);
+    metrics.connection_delta(1);
+    assert_eq!(sample(), 1);
+    assert_eq!(sample(), 1);
+    metrics.connection_delta(-1);
+    assert_eq!(sample(), 0);
+    provider.shutdown().unwrap();
+}
+
 fn take_token(budget: &Budget) -> bool {
     budget.borrow_mut().try_take(Instant::now())
 }
@@ -448,6 +546,7 @@ impl Connection {
 
 #[derive(Clone)]
 struct LinkAccess {
+    metrics: AmqpMetrics,
     instance: uuid::Uuid,
     store: MessageStoreHandle,
     snapshot: Arc<Snapshot>,

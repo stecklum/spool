@@ -254,6 +254,7 @@ pub(super) struct Deployment {
     pub(super) database: PathBuf,
     pub(super) telemetry: String,
     pub(super) version: &'static str,
+    pub(super) amqp_enabled: bool,
 }
 
 impl Console {
@@ -1548,7 +1549,10 @@ async fn live(
                 )
                 .ok()?;
             if grants.broker.is_some() {
-                value["ready"] = json!(state.shared.health.ready(&state.shared.shutdown));
+                let reason = state.shared.health.not_ready_reason(&state.shared.shutdown);
+                value["ready"] = json!(reason.is_none());
+                value["readinessReason"] = json!(reason);
+                value["amqpEnabled"] = json!(state.shared.deployment.amqp_enabled);
             } else if let Some(sample) = value.as_object_mut() {
                 sample.remove("global");
             }
@@ -1609,19 +1613,32 @@ async fn history(
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct DiagnosticQuery {
+pub(super) struct DiagnosticQuery {
     kind: String,
     level: Option<String>,
     trace_id: Option<String>,
     before: Option<i64>,
+    component: Option<String>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
 }
 async fn diagnostics(
     State(state): State<Console>,
     headers: HeaderMap,
-    Query(query): Query<DiagnosticQuery>,
+    Query(mut query): Query<DiagnosticQuery>,
 ) -> Result<Json<Value>, AdminError> {
     state.authorize(&headers, Role::Viewer, false, true)?;
     if !matches!(query.kind.as_str(), "log" | "trace")
+        || query.component.as_deref().is_some_and(|component| {
+            !matches!(
+                component,
+                "broker" | "http" | "amqp" | "storage" | "webhook"
+            )
+        })
+        || query
+            .from_ms
+            .is_some_and(|from| from < 0 || query.to_ms.is_some_and(|to| from > to))
+        || query.to_ms.is_some_and(|to| to < 0)
         || query
             .level
             .as_deref()
@@ -1633,18 +1650,10 @@ async fn diagnostics(
     {
         return Err(AdminError::Invalid("Invalid diagnostic filter."));
     }
-    Ok(Json(
-        state
-            .shared
-            .telemetry
-            .diagnostics(
-                query.kind,
-                query.level,
-                query.trace_id,
-                query.before.unwrap_or(i64::MAX),
-            )
-            .await?,
-    ))
+    if let Some(trace_id) = &mut query.trace_id {
+        trace_id.make_ascii_lowercase();
+    }
+    Ok(Json(state.shared.telemetry.diagnostics(query).await?))
 }
 
 fn now_ms() -> i64 {

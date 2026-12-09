@@ -15,8 +15,7 @@ export const deliveryProblems = [
 ]
 export const activity = [
   { key: 'deliveries.retries_scheduled/s', label: 'Retries' }, { key: 'deliveries.dead_lettered/s', label: 'Dead letters' },
-  { key: 'deliveries.lease_lost/s', label: 'Lease losses' }, { key: 'http.operation.rejected/s', label: 'API rejections' },
-  { key: 'http.receive.rejected/s', label: 'Receive rejections' },
+  { key: 'deliveries.lease_lost/s', label: 'Lease losses' },
 ]
 export const latency = [
   { key: 'http.operation.duration.p95Ms', label: 'API p95' },
@@ -33,6 +32,27 @@ export const httpTraffic = [
 export const pollingTraffic = [
   { key: 'http.receive.requests/s', label: 'Receive requests' },
   { key: 'http.probe.requests/s', label: 'Health probes' },
+]
+export const receiveOutcomes = [
+  { key: 'http.receive.outcomes.delivered/s', label: 'With deliveries' },
+  { key: 'http.receive.outcomes.empty/s', label: 'Empty' },
+  { key: 'http.receive.outcomes.failed/s', label: 'Failed' },
+]
+export const amqpPublishOutcomes = [
+  { key: 'amqp.publish.outcomes.accepted/s', label: 'Accepted' },
+  { key: 'amqp.publish.outcomes.rejected/s', label: 'Rejected' },
+  { key: 'amqp.publish.outcomes.unknown/s', label: 'Commit unconfirmed' },
+]
+export const operationalFailures = [
+  { key: 'http.client_rejections/s', label: 'HTTP 4xx' },
+  { key: 'http.server_errors/s', label: 'HTTP 5xx' },
+  { key: 'storage.command.failures/s', label: 'Storage failures' },
+  { key: 'webhook.failures/s', label: 'Webhook failures' },
+]
+export const deliveryEligibility = [
+  { key: 'ready', label: 'Ready' },
+  { key: 'scheduled', label: 'Scheduled' },
+  { key: 'retryDelayed', label: 'Delayed retry' },
 ]
 export const waitLatency = [
   { key: 'http.receive.duration.p95Ms', label: 'Receive p95' },

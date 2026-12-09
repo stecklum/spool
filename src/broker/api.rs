@@ -297,6 +297,13 @@ async fn observe_http(
             .extensions()
             .get::<ReceivedDeliveries>()
             .map_or(0, |count| count.0);
+        metrics.receive_result(if status != StatusCode::OK {
+            "failed"
+        } else if count > 0 {
+            "delivered"
+        } else {
+            "empty"
+        });
         if status != StatusCode::OK || count > 0 {
             let span = tracing::info_span!(
                 "spool.broker.receive.result",
@@ -332,7 +339,10 @@ async fn observe_http(
         let status = response.status().as_u16();
         let elapsed = started.elapsed();
         tracing::Span::current().record("http.response.status_code", status);
-        if route.starts_with("/v1/") && elapsed >= SLOW_REQUEST_THRESHOLD {
+        if route.starts_with("/v1/")
+            && !matches!(status, 401 | 403)
+            && elapsed >= SLOW_REQUEST_THRESHOLD
+        {
             tracing::warn!(
                 http.route = route.as_str(),
                 http.response.status_code = status,

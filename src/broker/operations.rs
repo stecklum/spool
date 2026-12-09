@@ -102,7 +102,7 @@ impl Statistics {
     ) -> (
         ObservableGauge<u64>,
         ObservableGauge<u64>,
-        ObservableGauge<f64>,
+        [ObservableGauge<f64>; 2],
     ) {
         let state = self.clone();
         let fresh = meter
@@ -136,27 +136,40 @@ impl Statistics {
                 }
             })
             .build();
-        let state = self.clone();
-        let ages = meter
-            .f64_observable_gauge("spool.broker.target.oldest_pending_age")
-            .with_unit("s")
-            .with_callback(move |observer| {
-                if let Some(snapshot) = state.latest().filter(|sample| sample.fresh()) {
-                    for entry in &snapshot.targets {
-                        if let Some(ms) = entry.statistics.oldest_pending_age_ms {
-                            observer.observe(
-                                ms as f64 / 1000.0,
-                                &[
-                                    KeyValue::new("namespace", entry.namespace.clone()),
-                                    KeyValue::new("target", entry.target.clone()),
-                                ],
-                            );
+        let age_gauge = |name, age: fn(&DeliveryStatistics) -> Option<i64>| {
+            let state = self.clone();
+            meter
+                .f64_observable_gauge(name)
+                .with_unit("s")
+                .with_callback(move |observer| {
+                    if let Some(snapshot) = state.latest().filter(|sample| sample.fresh()) {
+                        for entry in &snapshot.targets {
+                            if let Some(ms) = age(&entry.statistics) {
+                                observer.observe(
+                                    ms as f64 / 1000.0,
+                                    &[
+                                        KeyValue::new("namespace", entry.namespace.clone()),
+                                        KeyValue::new("target", entry.target.clone()),
+                                    ],
+                                );
+                            }
                         }
                     }
-                }
-            })
-            .build();
-        (fresh, counts, ages)
+                })
+                .build()
+        };
+        (
+            fresh,
+            counts,
+            [
+                age_gauge("spool.broker.target.oldest_pending_age", |stats| {
+                    stats.oldest_pending_age_ms
+                }),
+                age_gauge("spool.broker.target.oldest_ready_age", |stats| {
+                    stats.oldest_ready_age_ms
+                }),
+            ],
+        )
     }
 
     pub(super) async fn run(

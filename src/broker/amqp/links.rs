@@ -208,12 +208,14 @@ async fn publish_messages(
 ) -> Result<(), AmqpError> {
     while let Some(Ok((mut delivery, transfer))) = link.recv().await {
         if delivery.is_remote_settled() || transfer.settled() == Some(true) {
+            context.metrics.published("rejected");
             return Err(AmqpError::not_allowed().text("publish transfers must be unsettled"));
         }
         if transfer.resume()
             || transfer.state().is_some()
             || transfer.rcv_settle_mode() == Some(ReceiverSettleMode::Second)
         {
+            context.metrics.published("rejected");
             return Err(AmqpError::not_implemented().text("unsupported publish transfer mode"));
         }
         let outcome = if !context.charge() {
@@ -240,12 +242,14 @@ async fn publish_messages(
                         | StoreError::CredentialInvalid
                         | StoreError::Forbidden,
                     ) => {
+                        context.metrics.published("rejected");
                         delivery.settle(rejected(AmqpError::unauthorized_access()));
                         return Err(AmqpError::unauthorized_access());
                     }
                     Err(_) => {
                         // Dropping an unsettled receiver delivery can emit a rejection.
                         // Close the connection first when the commit outcome is unknown.
+                        context.metrics.published("unknown");
                         link.session().connection().force_close();
                         return Ok(());
                     }
@@ -253,6 +257,11 @@ async fn publish_messages(
                 Err(error) => Err(error),
             }
         };
+        context.metrics.published(if outcome.is_ok() {
+            "accepted"
+        } else {
+            "rejected"
+        });
         delivery.settle(match outcome {
             Ok(()) => DeliveryState::Accepted(Accepted {}),
             Err(error) => rejected(error),

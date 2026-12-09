@@ -48,13 +48,23 @@ Configure listener addresses, volume paths, OIDC credentials, the outbound allow
 
 The browser streams samples over server-sent events. The live badge indicates stream connectivity. Metric cards also show when the underlying sample was taken. Global signals are collected on a five-second interval. API throughput and latency exclude Receive long polls and health probes, which have separate series. Receive request latency includes time waiting for a delivery.
 
-The opened resource is sampled from SQLite without using the StorageActor. Configure up to 32 targets under **Telemetry history** for historical resource charts. Use references such as `demo queue:jobs`, `demo topic:events` or `demo subscription:events/notifications`, one per line. Historical target samples run every 15 seconds. Live inspection works without a target history entry. Displays leave gaps if samples are missing.
+**Operational signals** shows the latest HTTP 4xx/5xx rates, Receive outcomes, admitted AMQP connections, AMQP capacity and handshake failures, storage queue wait, and webhook failures. Select a component's **Diagnostics** link to open the corresponding logs for the current chart time range. Use **Traffic and storage diagnostics** to compare trends for those signals and look up additional metrics, including AMQP publish outcomes. The health banner shows the readiness reason when available.
+
+The opened resource is sampled from SQLite without using the StorageActor. Configure up to 32 targets under **Telemetry history** for historical resource charts. Use references such as `demo queue:jobs`, `demo topic:events` or `demo subscription:events/notifications`, one per line. Historical target samples run every 15 seconds. Live inspection works without a target history entry. Displays leave gaps if samples are missing. Queue and subscription charts separate ready deliveries, scheduled work and delayed retries. Ready age runs from the time a delivery becomes eligible. Pending age runs from the original message acceptance.
 
 The console retains up to 24 hours of recent metrics and diagnostics in a separate SQLite file named `<broker-db>.telemetry.sqlite`. It bounds storage and the diagnostic queue, keeps an approximate 10% trace sample by trace ID, and retains roughly 50,000 recent diagnostic rows at most. Signals are for troubleshooting. The administrative audit log lives in the primary database. If you back up the primary database alone, local chart and diagnostic history stays on the original instance.
 
 The overview totals events across the selected chart intervals, including the current interval. Published messages and completed deliveries count different operations because a topic can create several deliveries from one publish. An incomplete interval may contain some events. The coverage indicator identifies these intervals, and the totals include only recorded samples. Earlier samples that contain rates remain available under **Traffic and storage diagnostics**, along with Receive polling, health probes and latency.
 
 Throughput shows counter rates. Percentiles shown in the console are estimates derived from histogram buckets. The console works with `SPOOL_TELEMETRY=off`. Set `SPOOL_TELEMETRY=otlp` to also send signals to your own collector.
+
+## Investigate a diagnostic event
+
+**Diagnostics** requires a broker-scoped Viewer or higher. Choose logs or trace spans, optionally filter by component, and enter a time range in UTC. The API accepts `component`, `fromMs` and `toMs` on `GET /admin/api/v1/telemetry/diagnostics` alongside the existing `kind`, `level`, `traceId` and `before` filters. The time bounds are inclusive Unix milliseconds. Component filtering is available for events captured by this version.
+
+Choose a trace ID from a log to look up all captured spans for that trace in the selected time range. The trace-ID filter also works on logs. Open a row for structured details or export the filtered page. Local trace sampling can leave a trace ID without matching spans. Use the external backend for additional context if configured.
+
+The page flags stalled or unavailable capture and reports diagnostic drops since broker startup. Earlier captured events can remain readable while writes are unavailable. A missing event can also result from the 24-hour or row retention limits.
 
 ## Source and verification
 

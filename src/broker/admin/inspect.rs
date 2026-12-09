@@ -489,7 +489,8 @@ pub(super) fn counts(db: &Connection, scope: &Scope) -> rusqlite::Result<Value> 
       count(*) FILTER (WHERE ({EFFECTIVE})='ready'),count(*) FILTER (WHERE ({EFFECTIVE})='delayed'),
       count(*) FILTER (WHERE ({EFFECTIVE})='expired_lease'),count(*) FILTER (WHERE ({EFFECTIVE})='ttl_due'),
       count(*) FILTER (WHERE ({EFFECTIVE})='scheduled'),
-      min(d.available_at_unix_ms) FILTER (WHERE ({EFFECTIVE})='scheduled')
+      min(d.available_at_unix_ms) FILTER (WHERE ({EFFECTIVE})='scheduled'),
+      min(d.available_at_unix_ms) FILTER (WHERE ({EFFECTIVE})='ready')
       FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE ?1>=0{conditions}"),
       rusqlite::params_from_iter(values), |row| {
         let available: i64 = row.get(0)?;
@@ -499,6 +500,7 @@ pub(super) fn counts(db: &Connection, scope: &Scope) -> rusqlite::Result<Value> 
         Ok(json!({"pending":available+leased,"available":available,"leased":leased,
           "completed":row.get::<_,i64>(2)?,"deadLettered":row.get::<_,i64>(3)?,
           "oldestMs":row.get::<_,Option<i64>>(4)?.map(|time|now.saturating_sub(time).max(0)),
+          "oldestReadyAgeMs":row.get::<_,Option<i64>>(11)?.map(|time|now.saturating_sub(time).max(0)),
           "ready":row.get::<_,i64>(5)?,"delayed":retry_delayed+scheduled,
           "scheduled":scheduled,"retryDelayed":retry_delayed,"nextScheduledAtMs":row.get::<_,Option<i64>>(10)?,
           "expiredLeases":row.get::<_,i64>(7)?,"ttlDue":row.get::<_,i64>(8)?}))

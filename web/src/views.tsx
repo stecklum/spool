@@ -1,6 +1,6 @@
 import { lazy, Suspense, useMemo, useReducer, useState, type FormEvent } from 'react'
 import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Box, ChevronRight, Clock3, Copy, Gauge, GitBranch, Layers3, ListTodo, Plus, Radio, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Trash2, TriangleAlert } from 'lucide-react'
-import { activity, backlog, deliveryProblems, httpTraffic, latency, messageActivity, pollingTraffic, settlements, throughput, waitLatency } from './series'
+import { activity, amqpPublishOutcomes, backlog, deliveryEligibility, deliveryProblems, httpTraffic, latency, messageActivity, operationalFailures, pollingTraffic, receiveOutcomes, settlements, throughput, waitLatency } from './series'
 import { overviewSeries, type OverviewHistory } from './overview-series'
 import { createMessageViewState, followsFirstPage, messageViewReducer, summarizeRedrive, type RedriveResult } from './message-view-state'
 import { Button, Empty, Field, LiveStatus, Metric, Modal, Notice, Pager, Refresh, Status } from './components'
@@ -17,6 +17,8 @@ const diagnosticGroups = {
   Traffic: [
     { title: 'HTTP & webhook traffic', description: 'API requests, other HTTP requests and webhook attempts per second', series: httpTraffic },
     { title: 'Polling & health checks', description: 'Receive requests and health probes per second', series: pollingTraffic },
+    { title: 'HTTP Receive outcomes', description: 'Completed Receive requests per second by response outcome', series: receiveOutcomes },
+    { title: 'AMQP publish outcomes', description: 'Transfers per second by broker outcome', series: amqpPublishOutcomes, amqp: true },
     { title: 'Message rates', description: 'Published messages, received deliveries and completed deliveries per second', series: throughput },
   ],
   Storage: [
@@ -26,7 +28,11 @@ const diagnosticGroups = {
       series: [{ key: 'storage.channel.used', label: 'Slots in use' }] },
   ],
   Reliability: [
-    { title: 'Retries & errors', description: 'Retry, lease loss and rejection signals per second', series: activity },
+    { title: 'Delivery failure rates', description: 'Retry, dead-letter and lease loss events per second', series: activity },
+    { title: 'Request and component failures', description: 'Failures per second. HTTP excludes health probes.', series: operationalFailures },
+    { title: 'AMQP admission failures', description: 'Failed handshakes and capacity refusals per second', amqp: true,
+      series: [{ key: 'amqp.handshakes.failed/s', label: 'Handshakes failed' },
+        { key: 'amqp.connections.refused/s', label: 'Capacity refusals' }] },
     { title: 'Lease & publish activity', description: 'Lease renewals, abandons and deduplication per second', series: settlements },
   ],
 }
@@ -52,6 +58,52 @@ function Range({ minutes, change }: { minutes: number; change: (minutes: number)
     {rangeChoices.map(([value, name]) => <option value={value} key={value}>{name}</option>)}
   </select>
 }
+const readinessReasons: Record<string, string> = {
+  shutdown: 'Shutting down',
+  access_policy_unavailable: 'Waiting for an access policy',
+  storage_probe_stale: 'Storage check is overdue',
+  storage_probe_unavailable: 'Waiting for a successful storage check',
+}
+
+const operationalSignals = [
+  { component: 'http', title: 'HTTP', readings: [
+    ['5xx', 'http.server_errors/s', '/s'], ['4xx', 'http.client_rejections/s', '/s'],
+    ['Receive with work', 'http.receive.outcomes.delivered/s', '/s'],
+    ['Receive empty', 'http.receive.outcomes.empty/s', '/s'], ['Receive failed', 'http.receive.outcomes.failed/s', '/s'],
+  ] },
+  { component: 'amqp', title: 'AMQP', readings: [
+    ['Connections', 'amqp.connections.current', ''], ['Failed handshakes', 'amqp.handshakes.failed/s', '/s'],
+    ['Capacity refusals', 'amqp.connections.refused/s', '/s'],
+  ] },
+  { component: 'storage', title: 'Storage', readings: [
+    ['Queue wait p95', 'storage.command.queue_wait.p95Ms', 'ms'],
+    ['Command failures', 'storage.command.failures/s', '/s'],
+  ] },
+  { component: 'webhook', title: 'Webhooks', readings: [['Failures', 'webhook.failures/s', '/s']] },
+] as const
+
+function OperationalSignals({ live, metric, minutes }: { live: Live; metric?: Point['values']; minutes: number }) {
+  const end = live.sample?.global?.timeMs ?? live.sample?.timeMs ?? Date.now()
+  return <section className="panel operational-signals" aria-labelledby="operational-signals-title">
+    <div className="section-toolbar">
+      <h2 id="operational-signals-title">Operational signals</h2>
+      <p className="sample-time">{metric ? `Latest sample · ${timestamp(end)}` : 'Live metrics unavailable'}</p>
+    </div>
+    {operationalSignals.map(({ component, title, readings }) => {
+      const amqp = component === 'amqp' && live.status === 'live' ? live.sample?.amqpEnabled : undefined
+      return <div key={component} className="operational-row">
+        <h3>{title}</h3>
+        {amqp === false ? <span className="signal-note">Disabled</span> : <dl>
+          {readings.map(([label, key, unit]) => <div key={key}><dt>{label}</dt>
+            <dd>{metric?.[key] == null ? '—' : `${number.format(metric[key])}${unit === 'ms' ? ' ' : ''}${unit}`}</dd></div>)}
+        </dl>}
+        {amqp !== false && <a aria-label={`View ${title} diagnostics`}
+          href={path('#diagnostics', { component, fromMs: end - minutes * 60_000, toMs: end })}>Diagnostics <ArrowRight size={14} aria-hidden /></a>}
+      </div>
+    })}
+  </section>
+}
+
 export function Dashboard({ live }: { live: Live }) {
   const [minutes, setMinutes] = useState(15)
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
@@ -73,9 +125,13 @@ export function Dashboard({ live }: { live: Live }) {
     <div className={`health-strip ${ready === true ? 'healthy' : ready === false ? 'unhealthy' : 'unknown'}`}>
       <div className="health-icon"><HealthIcon size={21} aria-hidden /></div>
       <div className="health-copy"><strong>{ready === true ? 'Broker ready' : ready === false ? 'Broker not ready' : 'Waiting for broker'}</strong>
+        {ready === false && live.sample?.readinessReason && <p>
+          {readinessReasons[live.sample.readinessReason] ?? 'Readiness check failed'}
+        </p>}
         <p>{live.sample ? `Last signal ${timestamp(live.sample.timeMs)}` : 'Waiting for the first telemetry sample.'}</p></div>
       <LiveStatus status={live.status} />
     </div>
+    <OperationalSignals live={live} metric={metric} minutes={minutes} />
     <section className="telemetry-area overview-telemetry" aria-label="Broker telemetry">
       <div className="section-toolbar overview-toolbar">
         <p className="sample-time">{live.sample?.global ? `Metrics sampled ${timestamp(live.sample.global.timeMs)}`
@@ -99,7 +155,8 @@ export function Dashboard({ live }: { live: Live }) {
           series={messageActivity} points={series.points} bucketMs={series.bucketMs} loading={history.loading} />
       </Suspense>
       <section className="panel delivery-problems" aria-labelledby="delivery-problems-title">
-        <h2 id="delivery-problems-title">Delivery problems</h2>
+        <div className="section-toolbar"><h2 id="delivery-problems-title">Delivery problems</h2>
+          <a href="#dead-letters">Inspect dead letters <ArrowRight size={14} aria-hidden /></a></div>
         <dl>{deliveryProblems.map(({ key, label }) => <div key={key}>
           <dt>{label}</dt><dd>{series.totals[key] == null ? '—' : number.format(series.totals[key])}</dd>
         </div>)}</dl>
@@ -129,7 +186,9 @@ function DashboardDiagnostics({ live, minutes, group, setGroup }: { live: Live; 
     </div>
     {series.error && <Notice message="Historical samples are temporarily unavailable. Live samples may still be available." />}
     <Suspense fallback={<Empty text="Loading charts…" />}><div className="chart-grid">
-      {diagnosticGroups[group].map(chart => <Chart key={chart.title} {...chart} {...series} />)}
+      {diagnosticGroups[group].filter(chart => !('amqp' in chart) || live.sample?.amqpEnabled !== false
+        || series.points.some(point => chart.series.some(({ key }) => point.values[key] != null)))
+        .map(chart => <Chart key={chart.title} {...chart} {...series} />)}
     </div></Suspense>
   </div>
 }
@@ -272,7 +331,8 @@ function ResourceEditor({ resource, mode, auth, close, saved }: { resource: Reso
   </Modal>
 }
 
-const oldest = [{ key: 'oldestMs', label: 'Age (ms)' }]
+const pendingAge = [{ key: 'oldestMs', label: 'Oldest pending (ms)' }]
+const readyAge = { key: 'oldestReadyAgeMs', label: 'Oldest ready (ms)' }
 
 function ResourceDetail({ resource, auth, listNamespace }: { resource: Resource; auth: Auth; listNamespace: string }) {
   const scope = scopeFor(resource)
@@ -316,6 +376,9 @@ function ResourceDetail({ resource, auth, listNamespace }: { resource: Resource;
     <dl className="delivery-breakdown" aria-label="Delivery lifecycle totals">
       {resource.kind !== 'topic' && <>
         <div><dt>Scheduled</dt><dd>{counts?.scheduled == null ? '—' : number.format(counts.scheduled)}</dd></div>
+        <div><dt>Oldest ready</dt><dd>{counts?.oldestReadyAgeMs != null
+          ? `${number.format(counts.oldestReadyAgeMs / 1000)} s`
+          : counts?.ready === 0 ? 'No ready deliveries' : 'Unavailable'}</dd></div>
         <div><dt>Next scheduled</dt><dd>{counts?.nextScheduledAtMs != null
           ? <MessageTime value={counts.nextScheduledAtMs} />
           : counts?.scheduled === 0 ? 'No scheduled deliveries' : 'Unavailable'}</dd></div>
@@ -340,7 +403,13 @@ function ResourceDetail({ resource, auth, listNamespace }: { resource: Resource;
       {live.sample?.targetHistoryEnabled === false && <p className="sample-time">History collection is off for this resource. New samples appear while this view is open.</p>}
       <Suspense fallback={<Empty text="Loading diagrams…" />}><div className="chart-grid resource-charts">
         <Chart title="Backlog over time" description="Pending, ready, stored leases and visible dead letters" series={backlog} {...series} cadence={series.cadence ?? 15000} />
-        <Chart title="Oldest pending delivery" description="Time since acceptance in milliseconds, when pending deliveries exist" series={oldest} {...series} cadence={series.cadence ?? 15000} />
+        <Chart title="Oldest delivery age" description={resource.kind === 'topic'
+          ? 'Pending age is measured from message acceptance.'
+          : 'Pending age starts at acceptance. Ready age starts when a delivery becomes eligible.'}
+          series={resource.kind === 'topic' ? pendingAge : [...pendingAge, readyAge]} {...series} cadence={series.cadence ?? 15000} />
+        {resource.kind !== 'topic' && <Chart title="Delivery availability"
+          description="Deliveries eligible now, scheduled for later or waiting for retry"
+          series={deliveryEligibility} {...series} cadence={series.cadence ?? 15000} />}
       </div></Suspense>
     </section>
     <Messages scope={scope} auth={auth} view={messages} />

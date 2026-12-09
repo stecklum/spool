@@ -8,6 +8,7 @@ mod control;
 #[cfg(test)]
 mod crash_support;
 pub mod delivery;
+mod diagnostics;
 mod health;
 pub mod message;
 mod metrics;

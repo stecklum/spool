@@ -88,8 +88,10 @@ The AMQP listener exports these OpenTelemetry instruments alongside storage and 
 
 | Metric | What it measures |
 | --- | --- |
-| `spool.broker.amqp.connections.active` | Authenticated connections currently open |
+| `spool.broker.amqp.connections.current` | Gauge for authenticated connections currently open |
+| `spool.broker.amqp.connections.active` | UpDownCounter for authenticated connections entering and leaving |
 | `spool.broker.amqp.handshakes` | Handshakes grouped by outcome and reason |
 | `spool.broker.amqp.connections.refused` | Incoming sockets closed before negotiation because the connection or handshake limit was reached |
+| `spool.broker.amqp.publish.outcomes` | Publish transfers grouped by accepted, rejected or unknown commit outcome |
 
-Use `RUST_LOG=spool=info,spool::broker::amqp=debug` to investigate handshakes, capacity refusals, credential expiry, or policy-driven connection closes. Broker diagnostics omit raw protocol frames and credentials.
+Use handshake outcome and refusal metrics to distinguish credential rejections from capacity and transport issues. Operational warnings are grouped by reason. Use `RUST_LOG=spool=info,spool::broker::amqp=debug` to investigate expiry or policy-driven connection closes. Broker diagnostics omit raw protocol frames and credentials.

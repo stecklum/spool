@@ -91,6 +91,7 @@ async fn administration_roles_inspection_redrive_and_revisions() {
             database: path.clone(),
             telemetry: "off".into(),
             version: env!("CARGO_PKG_VERSION"),
+            amqp_enabled: false,
         },
     )
     .await
@@ -703,6 +704,7 @@ namespace = "demo"
             database,
             telemetry: "off".into(),
             version: env!("CARGO_PKG_VERSION"),
+            amqp_enabled: false,
         },
     )
     .await
@@ -857,7 +859,7 @@ namespace = "demo"
         "/admin/api/v1/telemetry/live?namespace=private",
         "/admin/api/v1/telemetry/history",
         "/admin/api/v1/telemetry/history?minutes=15&aggregation=overview",
-        "/admin/api/v1/telemetry/diagnostics?kind=log",
+        "/admin/api/v1/telemetry/diagnostics?kind=log&component=storage&fromMs=1&toMs=2",
     ] {
         let response = call(
             &client,

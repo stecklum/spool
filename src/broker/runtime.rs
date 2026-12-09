@@ -231,6 +231,7 @@ async fn serve_target(
                     telemetry: std::env::var("SPOOL_TELEMETRY")
                         .unwrap_or_else(|_| if local_defaults { "off" } else { "otlp" }.into()),
                     version: env!("CARGO_PKG_VERSION"),
+                    amqp_enabled: auth.amqp.is_some(),
                 },
             )
             .await?
@@ -459,6 +460,7 @@ async fn serve_broker(
                     database: database_path.clone(),
                     telemetry: std::env::var("SPOOL_TELEMETRY").unwrap_or_else(|_| "otlp".into()),
                     version: env!("CARGO_PKG_VERSION"),
+                    amqp_enabled: false,
                 },
             )
             .await?
@@ -527,7 +529,7 @@ struct RuntimeTasks {
     _statistics_gauges: (
         ObservableGauge<u64>,
         ObservableGauge<u64>,
-        ObservableGauge<f64>,
+        [ObservableGauge<f64>; 2],
     ),
 }
 

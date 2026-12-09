@@ -267,6 +267,15 @@ impl WebhookAdapter {
             let (success, outcome) = match self.transport.deliver(&delivery, budget).await {
                 Ok(status) => {
                     span.record("http_status", status.as_u16());
+                    if !status.is_success() {
+                        let reason = match status.as_u16() / 100 {
+                            3 => "http_3xx",
+                            4 => "http_4xx",
+                            5 => "http_5xx",
+                            _ => "http_other",
+                        };
+                        self.metrics.webhook_failure(reason);
+                    }
                     (
                         status.is_success(),
                         if status.is_success() {
@@ -277,7 +286,12 @@ impl WebhookAdapter {
                     )
                 }
                 Err(error) => {
-                    tracing::debug!(%error, "webhook attempt failed");
+                    let reason = match error {
+                        WebhookError::ClientBuild | WebhookError::RequestBuild => "request_invalid",
+                        WebhookError::Network => "network",
+                        WebhookError::Timeout => "timeout",
+                    };
+                    self.metrics.webhook_failure(reason);
                     (false, "transport_error")
                 }
             };

@@ -27,20 +27,25 @@ pub(in crate::broker) struct DeliveryStatistics {
     available: u64,
     ready: u64,
     delayed: u64,
+    scheduled: u64,
+    retry_delayed: u64,
     leased: u64,
     expired_leases: u64,
     completed: u64,
     dead_lettered: u64,
     ttl_due: u64,
+    pub(in crate::broker) oldest_ready_age_ms: Option<i64>,
     pub(in crate::broker) oldest_pending_age_ms: Option<i64>,
 }
 
 impl DeliveryStatistics {
-    pub(in crate::broker) fn counts(&self) -> [(&'static str, u64); 8] {
+    pub(in crate::broker) fn counts(&self) -> [(&'static str, u64); 10] {
         [
             ("available", self.available),
             ("ready", self.ready),
             ("delayed", self.delayed),
+            ("scheduled", self.scheduled),
+            ("retry_delayed", self.retry_delayed),
             ("leased", self.leased),
             ("expired_leases", self.expired_leases),
             ("completed", self.completed),
@@ -60,15 +65,22 @@ fn target_statistics(
     let mut result = db.prepare_cached(SELECT)?.query_row(
         params![scope.namespace.as_str(), kind, name, subscription, now],
         |row| {
+            let delayed = row.get::<_, i64>(2)? as u64;
+            let scheduled = row.get::<_, i64>(8)? as u64;
             Ok(DeliveryStatistics {
                 available: row.get::<_, i64>(0)? as u64,
                 ready: row.get::<_, i64>(1)? as u64,
-                delayed: row.get::<_, i64>(2)? as u64,
+                delayed,
+                scheduled,
+                retry_delayed: delayed - scheduled,
                 leased: row.get::<_, i64>(3)? as u64,
                 expired_leases: row.get::<_, i64>(4)? as u64,
                 completed: row.get::<_, i64>(5)? as u64,
                 dead_lettered: row.get::<_, i64>(6)? as u64,
                 ttl_due: row.get::<_, i64>(7)? as u64,
+                oldest_ready_age_ms: row
+                    .get::<_, Option<i64>>(9)?
+                    .map(|time| now.saturating_sub(time).max(0)),
                 oldest_pending_age_ms: None,
             })
         },
@@ -147,7 +159,10 @@ fn target_statistics_distinguish_physical_and_logical_states() {
         "UPDATE messages SET accepted_at_unix_ms=1000;
          UPDATE messages SET ttl_ms=1000, acceptance_expires_at_unix_ms=2000 WHERE id IN (3, 6, 9);
          UPDATE deliveries SET available_at_unix_ms=1000;
+         UPDATE deliveries SET available_at_unix_ms=1200 WHERE id=1;
          UPDATE deliveries SET available_at_unix_ms=4500, attempt_count=1 WHERE id=2;
+         UPDATE messages SET scheduled_at_unix_ms=4500 WHERE id=10;
+         UPDATE deliveries SET available_at_unix_ms=4500 WHERE id=10;
          UPDATE deliveries SET state='leased', attempt_count=1, lease_token=zeroblob(16),
              lease_expires_at_unix_ms=4500 WHERE id=4;
          UPDATE deliveries SET state='leased', attempt_count=1, lease_token=zeroblob(16),
@@ -165,6 +180,8 @@ fn target_statistics_distinguish_physical_and_logical_states() {
             ("available", 3),
             ("ready", 1),
             ("delayed", 1),
+            ("scheduled", 0),
+            ("retry_delayed", 1),
             ("leased", 3),
             ("expired_leases", 2),
             ("completed", 2),
@@ -182,6 +199,9 @@ fn target_statistics_distinguish_physical_and_logical_states() {
         2000,
     )
     .unwrap();
-    assert_eq!(foreign.counts()[1], ("ready", 9));
+    assert_eq!(result.oldest_ready_age_ms, Some(800));
+    assert_eq!(foreign.counts()[1], ("ready", 8));
+    assert_eq!(foreign.counts()[3], ("scheduled", 1));
+    assert_eq!(foreign.counts()[4], ("retry_delayed", 0));
     assert_eq!(broker_data_snapshot(db), before);
 }

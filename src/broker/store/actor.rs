@@ -408,6 +408,9 @@ impl MessageStoreHandle {
                         }
                         value
                     });
+                if let Err(error) = &result {
+                    store.metrics.storage_failure("admin", error);
+                }
                 let _ = response.send(result);
             }))
         })
@@ -571,7 +574,7 @@ impl MessageStoreHandle {
                 _ = request.policy_changed() => return Err(StoreError::AccessChanged),
                 result = timeout_at(reservation_deadline, self.sender.reserve()) => match result {
                     Ok(Ok(permit)) if Instant::now() < reservation_deadline => permit,
-                    Ok(Err(_)) => return Err(StoreError::WorkerStopped),
+                    Ok(Err(_)) => return Err(Self::worker_stopped("receive")),
                     _ => {
                         request.check()?;
                         if Instant::now() >= deadline {
@@ -999,7 +1002,7 @@ impl MessageStoreHandle {
             Ok(permit) => permit,
             Err(mpsc::error::TrySendError::Full(_)) => return None,
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                return Some(Err(StoreError::WorkerStopped));
+                return Some(Err(Self::worker_stopped("health_check")));
             }
         };
         Some(
@@ -1018,8 +1021,20 @@ impl MessageStoreHandle {
             .sender
             .reserve()
             .await
-            .map_err(|_| StoreError::WorkerStopped)?;
+            .map_err(|_| Self::worker_stopped("enqueue"))?;
         Self::request_on(permit, self.access_guard.clone(), command).await
+    }
+
+    fn worker_stopped(operation: &'static str) -> StoreError {
+        static METRICS: std::sync::OnceLock<crate::broker::metrics::BrokerMetrics> =
+            std::sync::OnceLock::new();
+        let error = StoreError::WorkerStopped;
+        METRICS
+            .get_or_init(|| {
+                crate::broker::metrics::BrokerMetrics::new(&crate::broker::metrics::meter())
+            })
+            .storage_failure(operation, &error);
+        error
     }
 
     async fn request_on<T>(
@@ -1030,8 +1045,9 @@ impl MessageStoreHandle {
         let (response, result) = oneshot::channel();
         let mut queued = QueuedCommand::new(command(response));
         queued.access_guard = access_guard;
+        let operation = queued.command.operation();
         permit.send(queued);
-        result.await.map_err(|_| StoreError::WorkerStopped)?
+        result.await.map_err(|_| Self::worker_stopped(operation))?
     }
 }
 
@@ -1153,17 +1169,6 @@ fn run_queued(store: &mut SqliteMessageStore, availability: &Notify, queued: Que
         .record(started.elapsed().as_secs_f64(), &attributes);
 }
 
-fn reply_to_publish(
-    availability: &Notify,
-    response: oneshot::Sender<Result<PublishOutcome, StoreError>>,
-    result: Result<PublishOutcome, StoreError>,
-) {
-    if matches!(&result, Ok(PublishOutcome::Created(_))) {
-        availability.notify_waiters();
-    }
-    let _ = response.send(result);
-}
-
 fn run_command(
     store: &mut SqliteMessageStore,
     availability: &Notify,
@@ -1175,6 +1180,16 @@ fn run_command(
             .as_ref()
             .map_or(Ok(()), |guard| guard.check_store(store))
     };
+    let operation = command.operation();
+    macro_rules! reply {
+        ($response:expr, $work:expr $(,)?) => {{
+            let result = $work;
+            if let Err(error) = &result {
+                store.metrics.storage_failure(operation, error);
+            }
+            let _ = $response.send(result);
+        }};
+    }
     match command {
         MessageStoreCommand::Admin(command) => command(store, availability, access_guard.as_ref()),
         MessageStoreCommand::Prune {
@@ -1182,7 +1197,7 @@ fn run_command(
             options,
             response,
         } => {
-            let _ = response.send(store.prune(&namespace, options));
+            reply!(response, store.prune(&namespace, options));
         }
         MessageStoreCommand::HealthCheck { response } => {
             let result = store
@@ -1194,7 +1209,7 @@ fn run_command(
                 )
                 .map(|_| ())
                 .map_err(StoreError::Read);
-            let _ = response.send(result);
+            reply!(response, result);
         }
         #[cfg(test)]
         MessageStoreCommand::Insert {
@@ -1202,7 +1217,7 @@ fn run_command(
             message,
             response,
         } => {
-            let _ = response.send(store.insert_message(&namespace, *message));
+            reply!(response, store.insert_message(&namespace, *message));
         }
         MessageStoreCommand::Publish(PublishCommand {
             namespace,
@@ -1210,7 +1225,10 @@ fn run_command(
             response,
         }) => {
             let result = check_access(store).and_then(|()| store.publish(&namespace, *message));
-            reply_to_publish(availability, response, result);
+            if matches!(&result, Ok(PublishOutcome::Created(_))) {
+                availability.notify_waiters();
+            }
+            reply!(response, result);
         }
         #[cfg(all(unix, feature = "amqp"))]
         MessageStoreCommand::PublishAmqpWithReceipt {
@@ -1221,7 +1239,10 @@ fn run_command(
         } => {
             let result = check_access(store)
                 .and_then(|()| store.publish_with_amqp_receipt(&identity, *message, receipt_id));
-            reply_to_publish(availability, response, result);
+            if matches!(&result, Ok(PublishOutcome::Created(_))) {
+                availability.notify_waiters();
+            }
+            reply!(response, result);
         }
         MessageStoreCommand::ReadAmqpPublishReceipt {
             identity,
@@ -1230,10 +1251,10 @@ fn run_command(
         } => {
             let result = check_access(store)
                 .and_then(|()| store.read_amqp_publish_receipt(&identity, receipt_id));
-            let _ = response.send(result);
+            reply!(response, result);
         }
         MessageStoreCommand::ReceiveBatch { request, response } => {
-            let _ = response.send(request.reserve(store));
+            reply!(response, request.reserve(store));
         }
         #[cfg(all(unix, feature = "amqp"))]
         MessageStoreCommand::ReceiveAmqp {
@@ -1259,15 +1280,17 @@ fn run_command(
                     },
                 )
             });
-            let _ = response.send(result);
+            reply!(response, result);
         }
         MessageStoreCommand::Complete {
             access,
             settlement,
             response,
         } => {
-            let _ = response
-                .send(check_access(store).and_then(|()| store.complete(&access, &settlement)));
+            reply!(
+                response,
+                check_access(store).and_then(|()| store.complete(&access, &settlement))
+            );
         }
         MessageStoreCommand::CompleteBatch {
             access,
@@ -1275,9 +1298,13 @@ fn run_command(
             settlements,
             response,
         } => {
-            let _ = response.send(
-                check_access(store)
-                    .and_then(|()| store.complete_batch(&access, &namespace, &settlements)),
+            reply!(
+                response,
+                check_access(store).and_then(|()| store.complete_batch(
+                    &access,
+                    &namespace,
+                    &settlements
+                )),
             );
         }
         MessageStoreCommand::Renew {
@@ -1289,7 +1316,7 @@ fn run_command(
             if result.is_ok() {
                 availability.notify_waiters();
             }
-            let _ = response.send(result);
+            reply!(response, result);
         }
         MessageStoreCommand::Abandon {
             access,
@@ -1300,7 +1327,7 @@ fn run_command(
             if result.is_ok() {
                 availability.notify_waiters();
             }
-            let _ = response.send(result);
+            reply!(response, result);
         }
         #[cfg(all(unix, feature = "amqp"))]
         MessageStoreCommand::Release {
@@ -1312,7 +1339,7 @@ fn run_command(
             if result.is_ok() {
                 availability.notify_waiters();
             }
-            let _ = response.send(result);
+            reply!(response, result);
         }
         MessageStoreCommand::ListDeadLetters {
             namespace,
@@ -1320,7 +1347,10 @@ fn run_command(
             limit,
             response,
         } => {
-            let _ = response.send(store.list_dead_letters(&namespace, &target, limit));
+            reply!(
+                response,
+                store.list_dead_letters(&namespace, &target, limit)
+            );
         }
         #[cfg(test)]
         MessageStoreCommand::Get {
@@ -1328,26 +1358,26 @@ fn run_command(
             id,
             response,
         } => {
-            let _ = response.send(store.get_message(&namespace, id));
+            reply!(response, store.get_message(&namespace, id));
         }
         MessageStoreCommand::CreateNamespace {
             namespace,
             response,
         } => {
-            let _ = response.send(store.create_namespace(&namespace));
+            reply!(response, store.create_namespace(&namespace));
         }
         MessageStoreCommand::GetNamespace {
             namespace,
             response,
         } => {
-            let _ = response.send(store.get_namespace(&namespace));
+            reply!(response, store.get_namespace(&namespace));
         }
         MessageStoreCommand::ListNamespaces {
             after,
             limit,
             response,
         } => {
-            let _ = response.send(store.list_namespaces(after.as_ref(), limit));
+            reply!(response, store.list_namespaces(after.as_ref(), limit));
         }
         MessageStoreCommand::ListQueues {
             namespace,
@@ -1355,9 +1385,13 @@ fn run_command(
             limit,
             response,
         } => {
-            let _ = response.send(
-                check_access(store)
-                    .and_then(|()| store.list_queues(&namespace, after.as_ref(), limit)),
+            reply!(
+                response,
+                check_access(store).and_then(|()| store.list_queues(
+                    &namespace,
+                    after.as_ref(),
+                    limit
+                )),
             );
         }
         MessageStoreCommand::ListTopics {
@@ -1366,17 +1400,21 @@ fn run_command(
             limit,
             response,
         } => {
-            let _ = response.send(
-                check_access(store)
-                    .and_then(|()| store.list_topics(&namespace, after.as_ref(), limit)),
+            reply!(
+                response,
+                check_access(store).and_then(|()| store.list_topics(
+                    &namespace,
+                    after.as_ref(),
+                    limit
+                )),
             );
         }
         MessageStoreCommand::CreateEntity { key, response } => {
-            let _ = response.send(store.create_entity(&key));
+            reply!(response, store.create_entity(&key));
         }
         #[cfg(test)]
         MessageStoreCommand::EntityExists { key, response } => {
-            let _ = response.send(store.entity_exists(&key));
+            reply!(response, store.entity_exists(&key));
         }
         MessageStoreCommand::RequireDeliveryTarget {
             namespace,
@@ -1385,20 +1423,21 @@ fn run_command(
         } => {
             let result = check_access(store)
                 .and_then(|()| store.require_delivery_target(&namespace, &target));
-            let _ = response.send(result);
+            reply!(response, result);
         }
         MessageStoreCommand::CreateSubscription {
             definition,
             response,
         } => {
-            let _ = response.send(store.create_subscription(&definition));
+            reply!(response, store.create_subscription(&definition));
         }
         MessageStoreCommand::ListSubscriptions {
             namespace,
             topic,
             response,
         } => {
-            let _ = response.send(
+            reply!(
+                response,
                 check_access(store).and_then(|()| store.list_subscriptions(&namespace, &topic)),
             );
         }
@@ -1407,7 +1446,7 @@ fn run_command(
             application,
             response,
         } => {
-            let _ = response.send(store.create_api_key(&namespace, application));
+            reply!(response, store.create_api_key(&namespace, application));
         }
         MessageStoreCommand::ListApiKeys {
             namespace,
@@ -1415,7 +1454,7 @@ fn run_command(
             limit,
             response,
         } => {
-            let _ = response.send(store.list_api_keys(&namespace, after, limit));
+            reply!(response, store.list_api_keys(&namespace, after, limit));
         }
         MessageStoreCommand::RevokeApiKey {
             namespace,
@@ -1426,14 +1465,14 @@ fn run_command(
             if result.is_ok() {
                 availability.notify_waiters();
             }
-            let _ = response.send(result);
+            reply!(response, result);
         }
         MessageStoreCommand::AuthenticateApiKey {
             id,
             digest,
             response,
         } => {
-            let _ = response.send(store.authenticate_api_key(id, &digest));
+            reply!(response, store.authenticate_api_key(id, &digest));
         }
     }
 }
