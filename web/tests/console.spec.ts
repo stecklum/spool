@@ -1,10 +1,11 @@
-import { expect, test } from '@playwright/test'
-import { spawn } from 'node:child_process'
+import { expect, test, type APIRequestContext } from '@playwright/test'
+import { execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { createServer, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
+import { promisify } from 'node:util'
 
 const token = '0123456789abcdef'.repeat(4)
 
@@ -16,7 +17,7 @@ async function port() {
   return result
 }
 
-test('administer resources, inspect live deliveries and apply configuration', async ({ page, request }) => {
+async function startConsoleBroker(request: APIRequestContext) {
   const brokerPort = await port()
   const recoveryPort = await port()
   const broker = `http://127.0.0.1:${brokerPort}`
@@ -46,13 +47,31 @@ test('administer resources, inspect live deliveries and apply configuration', as
     child.once('close', () => { exited = true; resolve() })
     child.once('error', error => { output += String(error) })
   })
-  const errors: string[] = []
-  page.on('pageerror', error => errors.push(error.message))
+  async function stop() {
+    if (!exited) child.kill('SIGTERM')
+    const watchdog = setTimeout(() => { if (!exited) child.kill('SIGKILL') }, 8000)
+    await completed
+    clearTimeout(watchdog)
+    await rm(data, { force: true, recursive: true })
+  }
+
   try {
     await expect.poll(async () => {
       if (exited) throw new Error(output)
       return (await request.get(broker + '/readyz', { timeout: 500 }).catch(() => undefined))?.status()
     }, { timeout: 8000 }).toBe(200)
+  } catch (error) {
+    await stop()
+    throw error
+  }
+  return { broker, recovery, database: resolve(data, 'spool.db'), stop }
+}
+
+test('administer resources, inspect live deliveries and apply configuration', async ({ page, request }) => {
+  const { broker, recovery, stop } = await startConsoleBroker(request)
+  const errors: string[] = []
+  page.on('pageerror', error => errors.push(error.message))
+  try {
     await page.goto(recovery + '/admin/')
     await page.getByLabel('Bootstrap token').fill(token)
     await page.getByRole('button', { name: 'Sign in' }).click()
@@ -236,11 +255,104 @@ test('administer resources, inspect live deliveries and apply configuration', as
     await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible()
     expect(errors).toEqual([])
   } finally {
-    if (!exited) child.kill('SIGTERM')
-    const watchdog = setTimeout(() => { if (!exited) child.kill('SIGKILL') }, 8000)
-    await completed
-    clearTimeout(watchdog)
-    await rm(data, { force: true, recursive: true })
+    await stop()
+  }
+})
+
+test('discover scheduled deliveries and distinguish retry, readiness and missing statistics', async ({ page, request }) => {
+  test.setTimeout(55_000)
+  const { broker, recovery, database, stop } = await startConsoleBroker(request)
+  const run = promisify(execFile)
+  const admin = recovery + '/admin/api/v1'
+  const queuePath = recovery + '/admin/#queues?namespace=demo&name=jobs'
+  const target = { kind: 'queue', name: 'jobs' }
+  const headers = { Authorization: 'Bearer ' + token }
+  const demo = '/v1/namespaces/demo'
+  async function create(path: string, data: object) {
+    const response = await request.post(broker + path, { headers, data })
+    expect(response.status(), await response.text()).toBe(201)
+    return response.json()
+  }
+  function publish(subject: string, scheduledAtUnixMs?: number, destination = target) {
+    return create(demo + '/publish', { target: destination, subject, contentType: 'text/plain',
+      payloadBase64: 'aGVsbG8=', scheduledAtUnixMs, ttlMs: 120_000 })
+  }
+  try {
+    await create('/v1/namespaces', { name: 'demo' })
+    await create(demo + '/queues', { name: 'jobs' })
+    await create(demo + '/topics', { name: 'events' })
+    await create(demo + '/topics/events/subscriptions', { name: 'audit', filters: ['job.*'] })
+
+    const login = await page.request.post(admin + '/session/bootstrap', { headers: { Origin: recovery }, data: { token } })
+    expect(login.status()).toBe(204)
+    await page.goto(queuePath)
+    const totals = page.getByLabel('Delivery lifecycle totals')
+    await expect(totals.getByText('No scheduled deliveries')).toBeVisible()
+
+    await publish('job.retry')
+    const response = await request.post(broker + demo + '/receive', { headers, data: { target, limit: 1 } })
+    const [lease] = (await response.json()).deliveries
+    expect((await request.post(broker + demo + '/deliveries/' + lease.deliveryId + '/abandon',
+      { headers, data: { leaseToken: lease.lease.token } })).status()).toBe(204)
+    await run('sqlite3', [database, '.timeout 3000',
+      `UPDATE deliveries SET available_at_unix_ms=${Date.now() + 60_000} WHERE id=${Number(lease.deliveryId)};`])
+
+    const future = Date.now() + 60_000
+    const late = await publish('job.late', future + 5_000)
+    const first = await publish('job.first', future)
+    const second = await publish('job.second', future)
+    await publish('job.topic', future, { kind: 'topic', name: 'events' })
+
+    await expect(totals.locator('div').filter({ hasText: /^Scheduled\s*3$/ })).toBeVisible({ timeout: 12_000 })
+    await expect(totals.locator('div').filter({ hasText: /^Delayed retry\s*1$/ })).toBeVisible()
+    await expect(totals.locator('div').filter({ hasText: /^Next scheduled/ }).locator('time'))
+      .toHaveAttribute('datetime', new Date(future).toISOString())
+    const scheduled = page.getByRole('button', { name: 'View scheduled' })
+    await scheduled.focus()
+    await page.keyboard.press('Enter')
+    await expect(page.getByRole('heading', { name: 'Deliveries' })).toBeFocused()
+    const rows = page.getByRole('region', { name: 'Deliveries', exact: true })
+    await expect(rows.getByRole('button', { name: /^job\./ })).toHaveText(['job.first', 'job.second', 'job.late'])
+    await page.getByRole('button', { name: 'job.first' }).click()
+    const detail = page.getByRole('dialog')
+    await expect(detail.locator('dt').filter({ hasText: /^Scheduled for$/ })).toBeVisible()
+    await expect(detail.locator('time[datetime="' + new Date(future + 120_000).toISOString() + '"]')).toBeVisible()
+    await page.keyboard.press('Escape')
+
+    const paging = admin + '/messages?namespace=demo&kind=queue&name=jobs&state=scheduled&limit=1'
+    let cursor = ''
+    for (const id of [first.messageId, second.messageId, late.messageId]) {
+      const result = await page.request.get(paging + (cursor ? '&before=' + encodeURIComponent(cursor) : ''))
+      expect(result.status()).toBe(200)
+      const data = await result.json()
+      expect(data.items.map((item: { messageId: string }) => item.messageId)).toEqual([id])
+      cursor = data.nextBefore
+    }
+    expect(cursor).toBeNull()
+
+    await page.goto(recovery + '/admin/#topics?namespace=demo&name=events')
+    const topic = page.getByRole('row').filter({ hasText: 'job.topic' })
+    await expect(topic.getByText('Published', { exact: false })).toBeVisible()
+    await expect(topic.locator('time')).toHaveAttribute('datetime', new Date(future).toISOString())
+    await page.goto(recovery + '/admin/#subscriptions?namespace=demo&topic=events&name=audit')
+    await expect(page.getByRole('row').filter({ hasText: 'job.topic' }).getByText('Scheduled', { exact: false }).first()).toBeVisible()
+
+    await page.setViewportSize({ width: 390, height: 844 })
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+    await page.goto(queuePath)
+    await publish('job.upcoming', Date.now() + 5_000)
+    const upcoming = page.getByRole('row').filter({ hasText: 'job.upcoming' })
+    await rows.getByRole('button', { name: 'Refresh' }).click()
+    await expect(upcoming.getByText('Scheduled', { exact: false }).first()).toBeVisible()
+    await expect(upcoming.locator('.state.ready')).toBeVisible({ timeout: 16_000 })
+
+    await page.route('**/admin/api/v1/telemetry/live?**', route => route.abort())
+    await page.reload()
+    await expect(page.getByText('Reconnecting', { exact: true })).toBeVisible()
+    await expect(totals.locator('div').filter({ hasText: /^Next scheduled/ })).toHaveText('Next scheduledUnavailable')
+  } finally {
+    await page.goto('about:blank').catch(() => undefined)
+    await stop()
   }
 })
 

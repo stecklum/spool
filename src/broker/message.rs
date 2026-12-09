@@ -334,6 +334,7 @@ pub(crate) struct NewMessage {
     payload: bytes::Bytes,
     metadata: MessageMetadata,
     ttl: Option<MessageTtl>,
+    scheduled_at_unix_ms: Option<i64>,
 }
 
 impl NewMessage {
@@ -358,12 +359,22 @@ impl NewMessage {
             payload,
             metadata,
             ttl: None,
+            scheduled_at_unix_ms: None,
         })
     }
 
     pub(crate) fn with_ttl(mut self, ttl: MessageTtl) -> Self {
         self.ttl = Some(ttl);
         self
+    }
+
+    pub(crate) fn with_schedule(mut self, scheduled_at_unix_ms: i64) -> Self {
+        self.scheduled_at_unix_ms = Some(scheduled_at_unix_ms);
+        self
+    }
+
+    pub(crate) fn scheduled_at_unix_ms(&self) -> Option<i64> {
+        self.scheduled_at_unix_ms
     }
 
     pub(crate) fn ttl(&self) -> Option<MessageTtl> {

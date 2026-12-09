@@ -12,7 +12,8 @@ SELECT
     m.deduplication_key,
     m.accepted_at_unix_ms,
     m.ttl_ms,
-    m.expires_at_unix_ms
+    m.expires_at_unix_ms,
+    m.scheduled_at_unix_ms
 FROM deliveries AS d
 LEFT JOIN messages AS m
     ON m.id = d.message_id

@@ -33,7 +33,7 @@ internal static class BrokerErrorResponse
             (HttpStatusCode.TooManyRequests, "rate_limited" or "request_capacity_exhausted"
                 or "consumer_capacity_exhausted" or "authentication_capacity_exhausted") =>
                 new SpoolRateLimitedException(code, GetRetryAfter(response, timeProvider)),
-            (HttpStatusCode.BadRequest, "invalid_request" or "invalid_payload_encoding" or "invalid_lease_token")
+            (HttpStatusCode.BadRequest, "invalid_request" or "invalid_payload_encoding" or "invalid_lease_token" or "invalid_schedule")
             or (HttpStatusCode.UnsupportedMediaType, "unsupported_media_type")
             or (HttpStatusCode.RequestTimeout, "request_body_timeout")
             or (HttpStatusCode.RequestEntityTooLarge, "payload_too_large")

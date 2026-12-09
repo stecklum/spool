@@ -212,6 +212,10 @@ internal sealed class AmqpSender : IAsyncDisposable
             headerSection = new Header { Ttl = (uint)(ttl.Ticks / TimeSpan.TicksPerMillisecond) };
         }
 
+        var annotations = new MessageAnnotations { [new Symbol("x-opt-spool-receipt-id")] = receiptId.ToString("D") };
+        if (input.ScheduledAt is { } time)
+            annotations[new Symbol("x-opt-spool-scheduled-at")] = time.ToUnixTimeMilliseconds();
+
         return new Message
         {
             Header = headerSection,
@@ -222,7 +226,7 @@ internal sealed class AmqpSender : IAsyncDisposable
                 CorrelationId = input.CorrelationId
             },
             ApplicationProperties = properties,
-            MessageAnnotations = new MessageAnnotations { [new Symbol("x-opt-spool-receipt-id")] = receiptId.ToString("D") },
+            MessageAnnotations = annotations,
             BodySection = new Data { Binary = input.Payload.ToArray() }
         };
     }

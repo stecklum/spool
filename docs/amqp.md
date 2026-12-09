@@ -54,9 +54,10 @@ Install `Spool.Client` for .NET 10 and configure the AMQP transport in the [work
 | String `properties.correlation-id` | Correlation ID |
 | String application properties | SPOOL message headers |
 | String `spool-deduplication-key` application property | Optional publish deduplication key |
-| `header.ttl` | TTL in milliseconds, between 1 second and 7 days. Publishes with `properties.absolute-expiry-time` are rejected. |
+| Symbol `x-opt-spool-scheduled-at` message annotation | Optional UTC Unix timestamp in milliseconds, encoded as an AMQP signed `long`. A new schedule must be within the next 30 days. Invalid schedules return `amqp:invalid-field`. |
+| `header.ttl` | TTL in milliseconds, between 1 second and 7 days. TTL starts at the scheduled time or at acceptance for immediate messages. Publishes with `properties.absolute-expiry-time` are rejected. |
 
-The sender link determines the destination. Receive transfers include the SPOOL message ID as an AMQP unsigned long, the payload, subject, content type, correlation ID, and application headers. The delivery header marks the message as durable and reports prior attempts in `delivery-count`. Use a stable deduplication key and the same publish contents when retrying after an unknown publish outcome.
+The sender link determines the destination. An `Accepted` disposition for a scheduled message confirms storage. The broker supplies the first delivery when its schedule is due. Receive transfers include the SPOOL message ID as an AMQP unsigned long, the payload, subject, content type, correlation ID, and application headers. The delivery header marks the message as durable and reports prior attempts in `delivery-count`. Use a stable deduplication key and the same publish contents when retrying after an unknown publish outcome.
 
 | Consumer disposition | SPOOL action |
 | --- | --- |

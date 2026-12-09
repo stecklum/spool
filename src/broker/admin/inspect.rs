@@ -175,8 +175,7 @@ impl Scope {
 pub(super) struct MessageQuery {
     #[serde(flatten)]
     pub scope: Scope,
-    #[serde(default, deserialize_with = "super::query_number")]
-    pub before: Option<i64>,
+    pub before: Option<String>,
     #[serde(default, deserialize_with = "super::query_number")]
     pub limit: Option<usize>,
     #[serde(default, deserialize_with = "super::query_number")]
@@ -189,11 +188,19 @@ pub(super) struct MessageQuery {
     pub to_ms: Option<i64>,
 }
 
+pub(super) enum MessagePage {
+    Newest { before: i64 },
+    Scheduled { after: Option<(i64, i64)> },
+}
+
+fn positive_number(input: &str) -> Option<i64> {
+    input.parse::<i64>().ok().filter(|value| *value > 0)
+}
+
 impl MessageQuery {
-    pub(super) fn validate(&self) -> Result<(), AdminError> {
+    pub(super) fn validate(&self) -> Result<MessagePage, AdminError> {
         self.scope.validate()?;
         if self.limit.is_some_and(|limit| !(1..=100).contains(&limit))
-            || self.before.is_some_and(|id| id <= 0)
             || self.id.is_some_and(|id| id <= 0)
             || self
                 .subject
@@ -208,6 +215,8 @@ impl MessageQuery {
                         | "dead_lettered"
                         | "ready"
                         | "delayed"
+                        | "scheduled"
+                        | "retry_delayed"
                         | "expired_lease"
                         | "ttl_due"
                         | "attempts_exhausted"
@@ -222,7 +231,25 @@ impl MessageQuery {
         {
             return Err(AdminError::Invalid("Invalid message filters or page size."));
         }
-        Ok(())
+        let invalid = || AdminError::Invalid("Invalid message cursor.");
+        if self.state.as_deref() == Some("scheduled") {
+            let after = self.before.as_deref().map(|cursor| {
+                let (time, id) = cursor.strip_prefix("s:")?.split_once(':')?;
+                Some((positive_number(time)?, positive_number(id)?))
+            });
+            Ok(MessagePage::Scheduled {
+                after: match after {
+                    Some(key) => Some(key.ok_or_else(invalid)?),
+                    None => None,
+                },
+            })
+        } else {
+            let before = match self.before.as_deref() {
+                Some(cursor) => positive_number(cursor).ok_or_else(invalid)?,
+                None => i64::MAX,
+            };
+            Ok(MessagePage::Newest { before })
+        }
     }
 }
 
@@ -239,6 +266,8 @@ const EFFECTIVE: &str = "CASE
  WHEN d.state IN ('available','leased') AND d.message_expires_at_unix_ms<=?1 THEN 'ttl_due'
  WHEN d.state='leased' AND d.lease_expires_at_unix_ms<=?1 THEN 'expired_lease'
  WHEN d.state='available' AND d.attempt_count>=5 THEN 'attempts_exhausted'
+ WHEN d.state='available' AND d.available_at_unix_ms>?1 AND d.attempt_count=0
+      AND d.available_at_unix_ms=m.scheduled_at_unix_ms THEN 'scheduled'
  WHEN d.state='available' AND d.available_at_unix_ms>?1 THEN 'delayed'
  WHEN d.state='available' AND d.attempt_count<5 THEN 'ready'
  ELSE d.state END";
@@ -246,10 +275,12 @@ const EFFECTIVE: &str = "CASE
 pub(super) fn messages(
     db: &mut Connection,
     query: MessageQuery,
+    page: MessagePage,
     allowed_namespaces: Option<String>,
 ) -> rusqlite::Result<Value> {
     let topics = query.scope.kind.as_deref() == Some("topic");
-    let mut values = vec![now_ms().into()];
+    let now = now_ms();
+    let mut values = vec![now.into()];
     let (select, source, table, row_id) = if topics {
         (
             "m.id, m.subject, m.content_type, m.accepted_at_unix_ms, m.expires_at_unix_ms,
@@ -268,9 +299,24 @@ pub(super) fn messages(
           LEFT JOIN admin_redrives r ON r.source_delivery=d.id", "d", "d.id")
     };
     let display = if topics { "'published'" } else { EFFECTIVE };
-    let cursor = push(&mut values, query.before.unwrap_or(i64::MAX));
     let mut sql =
-        format!("SELECT {select}, {display} FROM {source} WHERE ?1>=0 AND {row_id}<?{cursor}");
+        format!("SELECT {select}, {display}, m.scheduled_at_unix_ms FROM {source} WHERE ?1>=0");
+    match page {
+        MessagePage::Newest { before } => {
+            let cursor = push(&mut values, before);
+            sql.push_str(&format!(" AND {row_id}<?{cursor}"));
+        }
+        MessagePage::Scheduled { after } => {
+            sql.push_str(" AND m.scheduled_at_unix_ms>?1");
+            if let Some((time, id)) = after {
+                let time = push(&mut values, time);
+                let id = push(&mut values, id);
+                sql.push_str(&format!(
+                    " AND (m.scheduled_at_unix_ms,{row_id})>(?{time},?{id})"
+                ));
+            }
+        }
+    }
     const VISIBLE_DELIVERY: &str = "d.state<>'dead_lettered' OR NOT EXISTS (
         SELECT 1 FROM admin_redrives r WHERE r.source_delivery=d.id AND r.removed_at_ms IS NOT NULL
     )";
@@ -296,19 +342,18 @@ pub(super) fn messages(
         ));
     }
     if let Some(state) = query.state {
-        let predicate = if matches!(
-            state.as_str(),
-            "available" | "leased" | "completed" | "dead_lettered"
-        ) {
-            "d.state"
-        } else {
-            EFFECTIVE
+        let matches_state = match state.as_str() {
+            "available" | "leased" | "completed" | "dead_lettered" => {
+                format!("d.state=?{}", push(&mut values, state))
+            }
+            "delayed" => format!("({EFFECTIVE}) IN ('scheduled','delayed')"),
+            "retry_delayed" => format!("({EFFECTIVE})='delayed'"),
+            _ => format!("({EFFECTIVE})=?{}", push(&mut values, state)),
         };
-        let idx = push(&mut values, state);
         if topics {
-            sql.push_str(&format!(" AND EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id=m.id AND ({predicate})=?{idx} AND ({VISIBLE_DELIVERY}))"));
+            sql.push_str(&format!(" AND EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id=m.id AND ({matches_state}) AND ({VISIBLE_DELIVERY}))"));
         } else {
-            sql.push_str(&format!(" AND ({predicate})=?{idx}"));
+            sql.push_str(&format!(" AND ({matches_state})"));
         }
     }
     if let Some(from) = query.from_ms {
@@ -324,15 +369,25 @@ pub(super) fn messages(
         ));
     }
     let limit = query.limit.unwrap_or(50);
+    let order = match page {
+        MessagePage::Newest { .. } => format!("{row_id} DESC"),
+        MessagePage::Scheduled { .. } => format!("m.scheduled_at_unix_ms ASC, {row_id} ASC"),
+    };
     sql.push_str(&format!(
-        " ORDER BY {row_id} DESC LIMIT ?{}",
+        " ORDER BY {order} LIMIT ?{}",
         push(&mut values, (limit + 1) as i64)
     ));
     let mut statement = db.prepare(&sql)?;
     let mut items = statement.query_map(rusqlite::params_from_iter(values), |row| {
         let message = row.get::<_,i64>(0)?;
         let delivery = row.get::<_,Option<i64>>(7)?;
-        Ok((delivery.unwrap_or(message),json!({
+        let schedule: Option<i64> = row.get(20)?;
+        let id = delivery.unwrap_or(message);
+        let cursor = match page {
+            MessagePage::Newest { .. } => id.to_string(),
+            MessagePage::Scheduled { .. } => format!("s:{}:{id}", row.get::<_, i64>(20)?),
+        };
+        Ok((cursor,json!({
             "messageId":message.to_string(), "subject":row.get::<_,String>(1)?,
             "contentType":row.get::<_,String>(2)?, "acceptedAtMs":row.get::<_,i64>(3)?,
             "expiresAtMs":row.get::<_,Option<i64>>(4)?, "bytes":row.get::<_,i64>(5)?,
@@ -345,17 +400,17 @@ pub(super) fn messages(
             "deadLetteredAtMs":row.get::<_,Option<i64>>(16)?,
             "redriveMessageId":row.get::<_,Option<i64>>(17)?.map(|id| id.to_string()),
             "redriveDeliveryId":row.get::<_,Option<i64>>(18)?.map(|id| id.to_string()),
-            "status":row.get::<_,String>(19)?
+            "status":row.get::<_,String>(19)?, "scheduledAtMs":schedule
         })))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let next = if items.len() > limit {
         items.pop();
-        items.last().map(|(id, _)| id.to_string())
+        items.last().map(|(cursor, _)| cursor.clone())
     } else {
         None
     };
     Ok(
-        json!({"items":items.into_iter().map(|(_,value)|value).collect::<Vec<_>>(),"nextBefore":next,"sampledAtMs":now_ms()}),
+        json!({"items":items.into_iter().map(|(_,value)|value).collect::<Vec<_>>(),"nextBefore":next,"sampledAtMs":now}),
     )
 }
 
@@ -369,11 +424,11 @@ pub(super) fn message(
     let tx = db.transaction()?;
     let sql = if payload {
         "SELECT namespace, subject, content_type, headers_json, accepted_at_unix_ms, expires_at_unix_ms,
-          ttl_ms, correlation_id, deduplication_key, payload FROM messages WHERE id=?1
+          ttl_ms, correlation_id, deduplication_key, payload, scheduled_at_unix_ms FROM messages WHERE id=?1
           AND (?2 IS NULL OR namespace IN (SELECT value FROM json_each(?2)))"
     } else {
         "SELECT namespace, subject, content_type, headers_json, accepted_at_unix_ms, expires_at_unix_ms,
-          ttl_ms, correlation_id, deduplication_key, NULL FROM messages WHERE id=?1
+          ttl_ms, correlation_id, deduplication_key, NULL, scheduled_at_unix_ms FROM messages WHERE id=?1
           AND (?2 IS NULL OR namespace IN (SELECT value FROM json_each(?2)))"
     };
     let detail = tx.query_row(sql, params![id, allowed_namespaces], |row| {
@@ -384,7 +439,8 @@ pub(super) fn message(
             "subject":row.get::<_,String>(1)?,"contentType":row.get::<_,String>(2)?,"headers":headers,
             "acceptedAtMs":row.get::<_,i64>(4)?,"expiresAtMs":row.get::<_,Option<i64>>(5)?,
             "ttlMs":row.get::<_,Option<i64>>(6)?,"correlationId":row.get::<_,Option<String>>(7)?,
-            "deduplicationKey":row.get::<_,Option<String>>(8)?,"payloadBase64":encoded}))
+            "deduplicationKey":row.get::<_,Option<String>>(8)?,"payloadBase64":encoded,
+            "scheduledAtMs":row.get::<_,Option<i64>>(10)?}))
     }).optional()?;
     let Some(mut detail) = detail else {
         return Ok(None);
@@ -394,7 +450,8 @@ pub(super) fn message(
             "SELECT d.id,d.target_kind,d.target_name,d.subscription_name,d.state,d.attempt_count,
             d.available_at_unix_ms,d.lease_expires_at_unix_ms,d.completed_at_unix_ms,d.dead_letter_reason,
             d.dead_lettered_at_unix_ms,d.lease_owner_application,r.removed_at_ms,({EFFECTIVE})
-            FROM deliveries d LEFT JOIN admin_redrives r ON r.source_delivery=d.id
+            FROM deliveries d JOIN messages m ON m.id=d.message_id
+            LEFT JOIN admin_redrives r ON r.source_delivery=d.id
             WHERE d.message_id=?2 AND d.id<?3 ORDER BY d.id DESC LIMIT 101",
         ))?;
         let mut items = statement.query_map(params![now_ms(),id,before], |row| {
@@ -420,7 +477,8 @@ pub(super) fn message(
 }
 
 pub(super) fn counts(db: &Connection, scope: &Scope) -> rusqlite::Result<Value> {
-    let mut values = vec![now_ms().into()];
+    let now = now_ms();
+    let mut values = vec![now.into()];
     let conditions = scope.conditions("d", &mut values);
     db.query_row(&format!("SELECT count(*) FILTER (WHERE d.state='available'),
       count(*) FILTER (WHERE d.state='leased'),count(*) FILTER (WHERE d.state='completed'),
@@ -429,15 +487,20 @@ pub(super) fn counts(db: &Connection, scope: &Scope) -> rusqlite::Result<Value> 
       )),
       min(m.accepted_at_unix_ms) FILTER (WHERE d.state IN ('available','leased')),
       count(*) FILTER (WHERE ({EFFECTIVE})='ready'),count(*) FILTER (WHERE ({EFFECTIVE})='delayed'),
-      count(*) FILTER (WHERE ({EFFECTIVE})='expired_lease'),count(*) FILTER (WHERE ({EFFECTIVE})='ttl_due')
+      count(*) FILTER (WHERE ({EFFECTIVE})='expired_lease'),count(*) FILTER (WHERE ({EFFECTIVE})='ttl_due'),
+      count(*) FILTER (WHERE ({EFFECTIVE})='scheduled'),
+      min(d.available_at_unix_ms) FILTER (WHERE ({EFFECTIVE})='scheduled')
       FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE ?1>=0{conditions}"),
       rusqlite::params_from_iter(values), |row| {
         let available: i64 = row.get(0)?;
         let leased: i64 = row.get(1)?;
+        let retry_delayed: i64 = row.get(6)?;
+        let scheduled: i64 = row.get(9)?;
         Ok(json!({"pending":available+leased,"available":available,"leased":leased,
           "completed":row.get::<_,i64>(2)?,"deadLettered":row.get::<_,i64>(3)?,
-          "oldestMs":row.get::<_,Option<i64>>(4)?.map(|time|now_ms().saturating_sub(time).max(0)),
-          "ready":row.get::<_,i64>(5)?,"delayed":row.get::<_,i64>(6)?,
+          "oldestMs":row.get::<_,Option<i64>>(4)?.map(|time|now.saturating_sub(time).max(0)),
+          "ready":row.get::<_,i64>(5)?,"delayed":retry_delayed+scheduled,
+          "scheduled":scheduled,"retryDelayed":retry_delayed,"nextScheduledAtMs":row.get::<_,Option<i64>>(10)?,
           "expiredLeases":row.get::<_,i64>(7)?,"ttlDue":row.get::<_,i64>(8)?}))
       })
 }

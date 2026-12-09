@@ -75,6 +75,64 @@ public sealed partial class BrokerIntegrationTests
 
     [AmqpFact]
     [Trait("Category", "Integration")]
+    public async Task Scheduled_publishes_use_the_same_sdk_contract_over_http_and_amqps()
+    {
+        await using var environment = await StartAmqpBrokerAsync();
+        var (broker, scratch, certificate, port, _, _) = environment;
+        var (producer, worker, _, factory) = await ConfigureAmqpBrokerAsync(scratch, environment.Control, certificate);
+        var http = broker.Address;
+        var amqp = new Uri($"amqps://127.0.0.1:{port}");
+        await using var httpApp = BuildApplication("Http", http, null, factory, producer.Secret, worker.Secret);
+        await using var amqpApp = BuildApplication("Amqp", amqp, http, factory, producer.Secret, worker.Secret,
+            includeSubscription: false);
+        var httpPublisher = httpApp.GetRequiredService<MessagePublisher>();
+        var amqpPublisher = amqpApp.GetRequiredService<MessagePublisher>();
+        var amqpServices = amqpApp.GetServices<IHostedService>().ToArray();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        foreach (var service in amqpServices)
+            await service.StartAsync(deadline.Token);
+
+        try
+        {
+            foreach (var publisher in new[] { httpPublisher, amqpPublisher })
+            {
+                var error = await Assert.ThrowsAsync<SpoolApiException>(() => publisher.PublishJsonAsync(
+                    PublishTarget.Queue("jobs"), "job.invalid", new TestJob(40),
+                    new PublishOptions { ScheduledAt = DateTimeOffset.UtcNow.AddDays(31) }, deadline.Token));
+                Assert.Equal("invalid_schedule", error.ErrorCode);
+                Assert.Equal(SpoolFailureOutcome.Rejected, error.Outcome);
+            }
+
+            var scheduledAt = DateTimeOffset.UtcNow.AddSeconds(5);
+            var options = new PublishOptions { ScheduledAt = scheduledAt, DeduplicationKey = "scheduled", TimeToLive = TimeSpan.FromSeconds(15) };
+            var viaHttp = await httpPublisher.PublishJsonAsync(PublishTarget.Queue("jobs"), "job.schedule", new TestJob(41), options, deadline.Token);
+            var viaAmqp = await amqpPublisher.PublishJsonAsync(PublishTarget.Queue("sdk-amqp"), "job.schedule", new TestJob(42), options, deadline.Token);
+
+            var receiver = new SpoolClient(http, "demo", new ApiKeyCredentialProvider(worker.Secret));
+            var httpTarget = DeliveryTarget.Queue("sdk-amqp");
+            Assert.Empty(await receiver.ReceiveAsync(httpTarget, new(), deadline.Token));
+            var waiting = receiver.ReceiveAsync(httpTarget, new ReceiveOptions { Wait = TimeSpan.FromSeconds(10) }, deadline.Token);
+
+            var handled = await ReadJobAsync(amqpApp.GetRequiredService<Observations>(), 41, 1, deadline.Token);
+            Assert.True(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= scheduledAt.ToUnixTimeMilliseconds());
+            Assert.Equal(viaHttp.MessageId, handled.MessageId);
+            await WaitForCompletionAsync(Path.Combine(scratch.Path, "broker.db"), handled.DeliveryId, deadline.Token);
+
+            var leased = Assert.Single(await waiting);
+            Assert.Equal(viaAmqp.MessageId, leased.Message.MessageId);
+            await receiver.CompleteAsync(leased.Lease, deadline.Token);
+            var repeated = await httpPublisher.PublishJsonAsync(PublishTarget.Queue("sdk-amqp"),
+                "job.schedule", new TestJob(42), options, deadline.Token);
+            Assert.Equal(viaAmqp with { Outcome = PublishOutcome.Existing }, repeated);
+        }
+        finally
+        {
+            await Task.WhenAll(amqpServices.Select(service => service.StopAsync(CancellationToken.None)));
+        }
+    }
+
+    [AmqpFact]
+    [Trait("Category", "Integration")]
     public async Task Sdk_switches_transport_with_pending_work_and_receipts()
     {
         await using var environment = await StartAmqpBrokerAsync();
@@ -485,7 +543,8 @@ public sealed partial class BrokerIntegrationTests
     }
 
     private static ServiceProvider BuildApplication(string transport, Uri address, Uri? control, AmqpFactory? factory,
-        string publisherKey, string workerKey, string scope = "demo", Action<IServiceCollection>? configure = null)
+        string publisherKey, string workerKey, string scope = "demo", Action<IServiceCollection>? configure = null,
+        bool includeSubscription = true)
     {
         var configuration = new ConfigurationManager();
         configuration["Transport"] = transport;
@@ -498,9 +557,10 @@ public sealed partial class BrokerIntegrationTests
             services.AddSingleton(new AmqpTransport(() => factory));
         configuration["PublisherApiKey"] = publisherKey;
         configuration["WorkerApiKeys:worker"] = workerKey;
-        services.AddSpool(configuration)
-            .AddConsumer<TestJob, TestHandler>(DeliveryTarget.Queue("jobs"), options => options.CredentialName = "worker")
-            .AddConsumer<TestJob, TestHandler>(DeliveryTarget.Subscription("events", "audit"),
+        var builder = services.AddSpool(configuration)
+            .AddConsumer<TestJob, TestHandler>(DeliveryTarget.Queue("jobs"), options => options.CredentialName = "worker");
+        if (includeSubscription)
+            builder.AddConsumer<TestJob, TestHandler>(DeliveryTarget.Subscription("events", "audit"),
                 options => options.CredentialName = "worker");
         configure?.Invoke(services);
         return services.BuildServiceProvider();

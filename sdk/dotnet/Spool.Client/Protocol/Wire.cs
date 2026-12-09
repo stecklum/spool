@@ -22,7 +22,8 @@ internal sealed record TargetDto(string Kind, string? Name = null, string? Topic
 }
 
 internal sealed record PublishDto(TargetDto Target, string Subject, string ContentType,
-    ReadOnlyMemory<byte> PayloadBase64, string[][] Headers, string? CorrelationId, string? DeduplicationKey, long? TtlMs);
+    ReadOnlyMemory<byte> PayloadBase64, string[][] Headers, string? CorrelationId, string? DeduplicationKey, long? TtlMs,
+    long? ScheduledAtUnixMs);
 
 internal sealed record ReceiveDto(TargetDto Target, int Limit, long WaitMs);
 internal sealed record SettlementDto(string LeaseToken);

@@ -617,14 +617,14 @@ fn delivery_expiration_remains_consistent() {
         store
             .connection
             .execute(
-                "UPDATE messages SET ttl_ms=NULL, expires_at_unix_ms=NULL WHERE id=3",
+                "UPDATE messages SET ttl_ms=NULL, acceptance_expires_at_unix_ms=NULL WHERE id=3",
                 [],
             )
             .unwrap(),
         1
     );
     assert_eq!(store.connection.execute(
-        "UPDATE messages SET ttl_ms=5000, expires_at_unix_ms=accepted_at_unix_ms+5000 WHERE id=3", [],
+        "UPDATE messages SET ttl_ms=5000, acceptance_expires_at_unix_ms=accepted_at_unix_ms+5000 WHERE id=3", [],
     ).unwrap(), 1);
     assert_eq!(inconsistent(&store), 0);
 }
@@ -707,4 +707,125 @@ fn publish_group_preserves_independent_outcomes() {
     drop(store);
     let store = SqliteMessageStore::open(&path).unwrap();
     assert_eq!(counts(&store.connection), [2, 4, 1]);
+}
+
+#[test]
+fn scheduled_publication_resumes_after_restart_and_expires_from_first_availability() {
+    use super::super::{MAX_SCHEDULE_AHEAD_MS, initial_availability, unix_ms_to_system_time};
+    use crate::broker::{message::MessageTtl, security::authorization::ConsumerAccess};
+    use std::time::SystemTime;
+
+    assert!(matches!(
+        initial_availability(1000, Some(1000)),
+        Err(StoreError::InvalidSchedule)
+    ));
+    assert_eq!(initial_availability(1000, Some(1001)).unwrap(), 1001);
+    let upper = 1000 + MAX_SCHEDULE_AHEAD_MS;
+    assert_eq!(initial_availability(1000, Some(upper)).unwrap(), upper);
+    assert!(matches!(
+        initial_availability(1000, Some(upper + 1)),
+        Err(StoreError::InvalidSchedule)
+    ));
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spool.db");
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    let namespace = "demo".parse().unwrap();
+    store.create_namespace(&namespace).unwrap();
+    let topic = create_topic(
+        &mut store,
+        &namespace,
+        "events",
+        &[("audit", &["*"]), ("report", &["*"])],
+    );
+    let now = system_time_to_unix_ms(SystemTime::now()).unwrap();
+    let scheduled_at = now + 60_000;
+    let input = message(topic, b"scheduled payload", Some("schedule"))
+        .with_ttl(MessageTtl::try_from(1_000).unwrap())
+        .with_schedule(scheduled_at);
+    let receipt = created(store.publish(&namespace, input.clone()).unwrap());
+    assert_eq!(receipt.delivery_count(), 2);
+
+    store
+        .create_subscription(&subscription("demo", "events", "new", &["*"]))
+        .unwrap();
+    assert_eq!(
+        store.publish(&namespace, input.clone()).unwrap(),
+        PublishOutcome::Existing(receipt.clone())
+    );
+    assert!(matches!(
+        store.publish(&namespace, input.clone().with_schedule(scheduled_at + 1)),
+        Err(StoreError::DeduplicationConflict)
+    ));
+    drop(store);
+
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    let target = |name: &str| DeliveryTarget::Subscription {
+        topic: "events".parse().unwrap(),
+        subscription: name.parse().unwrap(),
+    };
+    let mut receive_at = |name, time| {
+        store
+            .receive_batch_with_clock(
+                &ConsumerAccess::Trusted,
+                &namespace,
+                &target(name),
+                1,
+                || unix_ms_to_system_time(time).unwrap(),
+            )
+            .unwrap()
+    };
+    let early = receive_at("audit", scheduled_at - 1);
+    assert!(early.deliveries.is_empty());
+    assert_eq!(early.next_wakeup_at_unix_ms, Some(scheduled_at));
+
+    let ready = receive_at("audit", scheduled_at);
+    let delivery = &ready.deliveries[0];
+    assert_eq!(delivery.message().id(), receipt.message_id());
+    assert_eq!(delivery.attempt_count().get(), 1);
+    assert_eq!(
+        system_time_to_unix_ms(delivery.lease().expires_at()).unwrap(),
+        scheduled_at + 1_000
+    );
+    assert!(receive_at("new", scheduled_at).deliveries.is_empty());
+    assert!(
+        receive_at("report", scheduled_at + 1_000)
+            .deliveries
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .connection
+            .query_row(
+                "SELECT dead_letter_reason FROM deliveries WHERE subscription_name='report'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+        "ttl_expired"
+    );
+
+    let dead_id = store
+        .connection
+        .query_row(
+            "SELECT id FROM deliveries WHERE subscription_name='report'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    let (_, created) = store
+        .redrive(&[dead_id], false, "test-operator", None)
+        .unwrap();
+    assert!(created);
+    let redriven = store
+        .receive(&namespace, &target("report"))
+        .unwrap()
+        .unwrap();
+    assert_ne!(redriven.message().id(), receipt.message_id());
+    assert_eq!(redriven.attempt_count().get(), 1);
+    assert_eq!(redriven.message().message().scheduled_at_unix_ms(), None);
+    assert_eq!(
+        redriven.message().message().ttl().unwrap().as_millis(),
+        1_000
+    );
 }

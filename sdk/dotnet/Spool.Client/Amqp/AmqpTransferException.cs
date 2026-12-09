@@ -12,6 +12,7 @@ internal sealed class AmqpTransferException : Exception
         PublishErrorCode = (condition, description) switch
         {
             ("amqp:precondition-failed", "deduplication conflict") => "deduplication_conflict",
+            ("amqp:invalid-field", "schedule must be in the next 30 days") => "invalid_schedule",
             ("amqp:not-found", "no matching subscription") => "no_matching_subscriptions",
             _ => null
         };

@@ -70,7 +70,8 @@ internal sealed class SpoolClient : ISpoolClient
             ? new[] { header.Name, header.Value }
             : throw new ArgumentException("Headers must contain a name and value.", nameof(message))).ToArray();
         var snapshot = HttpJson.Snapshot(new PublishDto(TargetDto.From(message.Target), message.Subject,
-            message.ContentType, message.Payload, headers, message.CorrelationId, message.DeduplicationKey, ttl));
+            message.ContentType, message.Payload, headers, message.CorrelationId, message.DeduplicationKey, ttl,
+            message.ScheduledAt?.ToUnixTimeMilliseconds()));
         return _transport.ExecuteAsync(HttpMethod.Post, $"{_scope}/publish", snapshot,
             message.DeduplicationKey is not null ? BrokerOperation.DeduplicatedPublish : BrokerOperation.Mutation,
             SpoolHttpTransport.StandardBudget, (status, body) => HttpJson.Decode<ReceiptDto>(body).ToModel(status), cancellationToken);

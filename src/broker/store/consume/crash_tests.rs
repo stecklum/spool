@@ -127,7 +127,7 @@ fn publish_job(store: &mut SqliteMessageStore, accepted: i64, ttl: Option<i64>) 
     store
         .connection
         .execute(
-            "UPDATE messages SET accepted_at_unix_ms=?1, expires_at_unix_ms=?1+ttl_ms WHERE id=?2",
+            "UPDATE messages SET accepted_at_unix_ms=?1, acceptance_expires_at_unix_ms=?1+ttl_ms WHERE id=?2",
             params![accepted, id],
         )
         .unwrap();

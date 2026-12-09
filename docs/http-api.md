@@ -18,7 +18,7 @@ The paths below are relative to `/v1/namespaces/{namespace}`. Use a credential a
 
 | Method and path | Request | Success |
 | --- | --- | --- |
-| `POST /publish` | `target`, `subject`, `contentType`, `payloadBase64`. Optional `headers`, `correlationId`, `deduplicationKey` and `ttlMs`. | 201 `created` or 200 `existing`. Both include `messageId`, `acceptedAtUnixMs` and `deliveryCount`. |
+| `POST /publish` | `target`, `subject`, `contentType`, `payloadBase64`. Optional `headers`, `correlationId`, `deduplicationKey`, `ttlMs` and `scheduledAtUnixMs`. | 201 `created` or 200 `existing`. Both include `messageId`, `acceptedAtUnixMs` and `deliveryCount`. |
 | `POST /receive` | `target`, optional `limit` (1–16, default 1) and `waitMs` (0–30,000, default 0). | 200 with `deliveries`. Each item has `deliveryId`, `attemptCount`, `lease` and `message`. An empty result is `{"deliveries":[]}`. |
 | `POST /deliveries/{id}/complete` | `{"leaseToken":"<token>"}` | 204 |
 | `POST /deliveries/{id}/renew` | Same lease token body. | 200 with `token` and `expiresAtUnixMs`. |
@@ -26,6 +26,8 @@ The paths below are relative to `/v1/namespaces/{namespace}`. Use a credential a
 | `POST /deliveries/complete-batch` | `{"settlements":[{"deliveryId":"42","leaseToken":"<token>"}]}`. Supply 1–16 unique delivery IDs. | 200 with `results` in input order. Each item contains `deliveryId` and status `completed` or `lease_lost`. |
 
 A lost lease is a 409 for individual settlement. In a valid batch it is a per-item outcome, so a lost lease does not prevent other valid leases from committing. A storage error can abort the entire batch. [Lease and retry semantics](messaging.md#delivery-lifecycle)
+
+Set `scheduledAtUnixMs` to an integer UTC Unix timestamp in milliseconds to delay the first reservation. New scheduled messages must be in the next 30 days according to the broker clock. Out-of-range timestamps return HTTP 400 with `invalid_schedule`. `ttlMs` starts at the scheduled time. Keep `scheduledAtUnixMs` unchanged when retrying a deduplicated publish.
 
 ## Example queue lifecycle
 

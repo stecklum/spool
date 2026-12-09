@@ -145,7 +145,7 @@ fn target_statistics_distinguish_physical_and_logical_states() {
     let db = &store.connection;
     db.execute_batch(
         "UPDATE messages SET accepted_at_unix_ms=1000;
-         UPDATE messages SET ttl_ms=1000, expires_at_unix_ms=2000 WHERE id IN (3, 6, 9);
+         UPDATE messages SET ttl_ms=1000, acceptance_expires_at_unix_ms=2000 WHERE id IN (3, 6, 9);
          UPDATE deliveries SET available_at_unix_ms=1000;
          UPDATE deliveries SET available_at_unix_ms=4500, attempt_count=1 WHERE id=2;
          UPDATE deliveries SET state='leased', attempt_count=1, lease_token=zeroblob(16),
