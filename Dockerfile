@@ -69,5 +69,6 @@ ENV SPOOL_BROKER_DB=/var/lib/spool/spool.db \
     SPOOL_ADMIN_ASSETS=/usr/local/share/spool/admin
 USER 10001:10001
 WORKDIR /var/lib/spool
-EXPOSE 3000
+EXPOSE 3000 3001
 ENTRYPOINT ["/usr/local/bin/spool"]
+CMD ["--container-defaults"]

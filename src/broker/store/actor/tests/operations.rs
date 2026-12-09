@@ -143,6 +143,7 @@ async fn amqp_publish_receipt_commands_enforce_access_and_report_storage_operati
     let dir = tempfile::tempdir().unwrap();
     let (store, worker) = start_message_store_with(
         dir.path().join("spool.db"),
+        false,
         move |mut store, receiver, availability| {
             store.metrics = metrics;
             run_commands(store, receiver, availability);

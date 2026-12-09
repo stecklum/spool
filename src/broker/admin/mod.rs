@@ -1,6 +1,7 @@
 pub(in crate::broker) mod configuration;
 mod inspect;
 mod keys;
+pub(super) mod local;
 mod session;
 pub(crate) mod telemetry;
 #[cfg(test)]
@@ -237,6 +238,7 @@ struct Shared {
     config: Configuration,
     bootstrap: Option<ApiToken>,
     target: Option<Access>,
+    local: Option<local::LocalAdmin>,
     telemetry: telemetry::Telemetry,
     health: Health,
     shutdown: CancellationToken,
@@ -270,6 +272,7 @@ impl Console {
             config,
             Some(bootstrap),
             None,
+            None,
             health,
             shutdown,
             deployment,
@@ -277,11 +280,13 @@ impl Console {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn new_target(
         settings: Settings,
         store: MessageStoreHandle,
         config: Configuration,
         policy: Access,
+        local: Option<local::LocalAdmin>,
         health: Health,
         shutdown: CancellationToken,
         deployment: Deployment,
@@ -292,6 +297,7 @@ impl Console {
             config,
             None,
             Some(policy),
+            local,
             health,
             shutdown,
             deployment,
@@ -306,6 +312,7 @@ impl Console {
         config: Configuration,
         bootstrap: Option<ApiToken>,
         target: Option<Access>,
+        local: Option<local::LocalAdmin>,
         health: Health,
         shutdown: CancellationToken,
         deployment: Deployment,
@@ -352,6 +359,7 @@ impl Console {
                 config,
                 bootstrap,
                 target,
+                local,
                 telemetry,
                 health,
                 shutdown,
@@ -422,6 +430,13 @@ impl Console {
     ) -> Result<Grants, AdminError> {
         if identity.issuer.is_empty() && self.recovery {
             return Ok(Grants::broker(Role::Admin));
+        }
+        if let Some(local) = &self.shared.local {
+            return if local.authorizes(identity) {
+                Ok(Grants::broker(Role::Admin))
+            } else {
+                Err(AdminError::Unauthorized)
+            };
         }
         if let Some(policy) = policy {
             let grants = policy
@@ -511,6 +526,13 @@ impl Console {
     }
 
     fn require_recent(&self, identity: &Identity) -> Result<(), AdminError> {
+        if self.shared.local.is_some()
+            && !identity
+                .authenticated_at
+                .is_some_and(|when| session::unix_now().saturating_sub(when) < 300)
+        {
+            return Err(AdminError::Reauthenticate);
+        }
         if self
             .shared
             .settings
@@ -524,8 +546,7 @@ impl Console {
     }
 
     pub(super) fn router(self) -> Router {
-        let recovery_host = self
-            .recovery
+        let private_host = (self.recovery || self.shared.local.is_some())
             .then(|| {
                 let origin = self.origin();
                 origin.host_str().map(|host| match origin.port() {
@@ -565,6 +586,8 @@ impl Console {
             .route("/telemetry/diagnostics", get(diagnostics));
         api = if self.recovery {
             api.route("/session/bootstrap", post(bootstrap))
+        } else if self.shared.local.is_some() {
+            api.merge(local::routes())
         } else {
             api.route("/session/login", get(login))
                 .route("/session/reauthenticate", get(reauthenticate))
@@ -578,10 +601,10 @@ impl Console {
             .nest("/admin/api/v1", api)
             .layer(DefaultBodyLimit::max(512 * 1024))
             .layer(axum::middleware::from_fn(move |request, next| {
-                let recovery_host = recovery_host.clone();
+                let private_host = private_host.clone();
                 let requests = requests.clone();
                 async move {
-                    response_headers(request, next, recovery_host.as_deref(), &requests).await
+                    response_headers(request, next, private_host.as_deref(), &requests).await
                 }
             }))
             .with_state(self)
@@ -591,7 +614,7 @@ impl Console {
 async fn response_headers(
     request: axum::extract::Request,
     next: axum::middleware::Next,
-    recovery_host: Option<&str>,
+    private_host: Option<&str>,
     requests: &Semaphore,
 ) -> Response {
     let path = request.uri().path();
@@ -600,7 +623,7 @@ async fn response_headers(
         .headers()
         .get(header::HOST)
         .and_then(|host| host.to_str().ok());
-    let mut response = if recovery_host.is_some() && host != recovery_host {
+    let mut response = if private_host.is_some() && host != private_host {
         AdminError::Forbidden.into_response()
     } else if let Ok(_permit) = requests.try_acquire() {
         tokio::time::timeout(Duration::from_secs(12), next.run(request))
@@ -702,11 +725,17 @@ async fn me(State(state): State<Console>, headers: HeaderMap) -> Response {
             json!({"signedIn":true,"actor":identity.label(),"role":grants.highest(),"csrf":csrf,
                 "brokerRole": grants.broker,
                 "namespaceRoles": grants.namespaces.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
-                "managedPolicy": state.shared.target.is_some(),
+                "managedPolicy": state.shared.target.is_some(), "local": state.shared.local.is_some(),
                 "canIssueKeys": can_issue_keys, "keyTtlSeconds": key_ttl_seconds})
         }
         _ => {
-            json!({"signedIn":false,"oidc":!state.recovery&&state.shared.settings.oidc.is_some(),"recovery":state.recovery})
+            let (setup_required, reset_pending) = state
+                .shared
+                .local
+                .as_ref()
+                .map_or((false, false), local::LocalAdmin::setup_status);
+            json!({"signedIn":false,"oidc":!state.recovery&&state.shared.settings.oidc.is_some(),"recovery":state.recovery,
+                "local":state.shared.local.is_some(),"setupRequired":setup_required,"resetPending":reset_pending})
         }
     };
     Json(response).into_response()
@@ -802,6 +831,7 @@ async fn bootstrap(
             issuer: String::new(),
             subject: "bootstrap".into(),
             authenticated_at: None,
+            local_generation: None,
         },
         "login",
         "recovery".to_owned(),

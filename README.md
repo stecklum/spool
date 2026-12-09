@@ -19,7 +19,7 @@ SPOOL uses SQLite WAL on a persistent volume. It commits messages and their deli
 
 ## Start with one queue
 
-The [quickstart](docs/quickstart.md) runs SPOOL in the standalone profile with a persistent volume. Use `spoolctl` to provision `demo/jobs` over a private Unix socket and issue an expiring application key. Point the container at your profile configuration with `SPOOL_AUTH_CONFIG=/etc/spool/auth.toml`.
+Start SPOOL with Docker and a fresh volume. SPOOL creates the first queue, and the web console guides you through setting an admin password and issuing an application key. Use the [quickstart](docs/quickstart.md) for local setup and the [authentication profiles](docs/auth-profiles.md) for a shared deployment.
 
 The example publishes the broker port to loopback. For remote clients, put an HTTPS reverse proxy or load balancer of your choice in front of the broker. [Deployment and configuration](docs/configuration.md)
 

@@ -51,6 +51,43 @@ pub(crate) async fn run_broker(
     .await
 }
 
+#[cfg(unix)]
+pub(crate) async fn run_local_default() -> Result<(), ComponentError> {
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
+    };
+
+    use tokio::net::UnixStream;
+
+    let network = crate::config::TargetNetwork::from_profile(true)?;
+    let socket = super::control::default_socket(&std::path::absolute(&network.database_path)?);
+    let parent = socket.parent().expect("default socket has a directory");
+    match fs::DirBuilder::new().mode(0o700).create(parent) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let directory = fs::symlink_metadata(parent)?;
+    if !directory.is_dir() || directory.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::other("local control directory must be private (mode 0700)").into());
+    }
+    let (peer, _other) = UnixStream::pair()?;
+    let auth = Arc::new(super::access::AccessConfig::local(
+        socket,
+        peer.peer_cred()?.uid(),
+    )?);
+    run_until_shutdown(shutdown_signal()?, |shutdown| {
+        run_target(network, auth, shutdown, true)
+    })
+    .await
+}
+
+#[cfg(not(unix))]
+pub(crate) async fn run_local_default() -> Result<(), ComponentError> {
+    Err(io::Error::other("container defaults require Unix control socket support").into())
+}
+
 #[cfg(not(unix))]
 async fn run_target_deployment(_auth: super::access::AccessConfig) -> Result<(), ComponentError> {
     Err(io::Error::other("SPOOL_AUTH_CONFIG requires Unix control socket support").into())
@@ -69,7 +106,7 @@ async fn run_target_deployment(auth: super::access::AccessConfig) -> Result<(), 
         network.validate_listener(amqp.bind_addr)?;
     }
     run_until_shutdown(shutdown_signal()?, |shutdown| {
-        run_target(network, auth, shutdown)
+        run_target(network, auth, shutdown, false)
     })
     .await
 }
@@ -101,10 +138,22 @@ async fn run_target(
     network: crate::config::TargetNetwork,
     auth: Arc<super::access::AccessConfig>,
     shutdown: CancellationToken,
+    local_defaults: bool,
 ) -> Result<(), ComponentError> {
+    // The control socket lock serializes startup for the same installation.
+    let control =
+        super::control::Listener::bind(&auth.control.socket, &auth.control.allowed_uids).await?;
     let persisted = configuration::stored(&network.database_path)?;
-    with_message_store(network.database_path.clone(), |store| {
-        serve_target(network, auth, store, shutdown, persisted)
+    with_message_store(network.database_path.clone(), local_defaults, |store| {
+        serve_target(
+            network,
+            auth,
+            store,
+            shutdown,
+            persisted,
+            control,
+            local_defaults,
+        )
     })
     .await
 }
@@ -116,22 +165,34 @@ async fn serve_target(
     store: MessageStoreHandle,
     shutdown: CancellationToken,
     persisted: Option<(i64, Document)>,
+    control: super::control::Listener,
+    local_defaults: bool,
 ) -> Result<(), ComponentError> {
-    use super::{access::Access, control};
+    use super::{access::Access, admin::local::LocalAdmin};
 
     let access = Access::start(store.clone(), auth.clone()).await?;
     if access.snapshot().revision == 0 {
         tracing::info!("Broker is waiting for its first access policy");
     }
-    let control = control::Listener::bind(&auth.control.socket, &auth.control.allowed_uids).await?;
-    let settings = auth
-        .management
+    let local = if local_defaults {
+        Some(LocalAdmin::load(&store).await?)
+    } else {
+        None
+    };
+    let management = if local_defaults {
+        Some((AdminSettings::for_local()?, "0.0.0.0:3001".parse()?))
+    } else {
+        auth.management
+            .as_ref()
+            .map(|management| {
+                AdminSettings::for_target(&management.origin, &management.oidc)
+                    .map(|settings| (settings, management.bind_addr))
+            })
+            .transpose()?
+    };
+    let outbound = management
         .as_ref()
-        .map(|management| AdminSettings::for_target(&management.origin, &management.oidc))
-        .transpose()?;
-    let outbound = settings
-        .as_ref()
-        .map(|settings| settings.outbound.clone())
+        .map(|(settings, _)| settings.outbound.clone())
         .unwrap_or_else(|| {
             std::env::var("SPOOL_ADMIN_OUTBOUND_ORIGINS")
                 .unwrap_or_default()
@@ -153,33 +214,38 @@ async fn serve_target(
         health.clone(),
         shutdown.clone(),
     );
-    let management = match (&auth.management, settings) {
-        (Some(management), Some(settings)) => {
-            let listener = TcpListener::bind(management.bind_addr).await?;
+    let management = match management {
+        Some((settings, bind_addr)) => {
+            let listener = TcpListener::bind(bind_addr).await?;
             let console = Console::new_target(
                 settings,
                 store.clone(),
                 configuration.clone(),
                 access.clone(),
+                local.clone(),
                 health.clone(),
                 shutdown.clone(),
                 Deployment {
                     bind_address: listener.local_addr()?.to_string(),
                     database: network.database_path.clone(),
-                    telemetry: std::env::var("SPOOL_TELEMETRY").unwrap_or_else(|_| "otlp".into()),
+                    telemetry: std::env::var("SPOOL_TELEMETRY")
+                        .unwrap_or_else(|_| if local_defaults { "off" } else { "otlp" }.into()),
                     version: env!("CARGO_PKG_VERSION"),
                 },
             )
             .await?
             .with_statistics(statistics.clone());
-            let router = api::target::management(
-                store.clone(),
-                access.clone(),
-                &management.oauth2,
-                health.clone(),
-                shutdown.clone(),
-            )?
-            .merge(console.clone().router());
+            let mut router = console.clone().router();
+            if let Some(management) = &auth.management {
+                router = api::target::management(
+                    store.clone(),
+                    access.clone(),
+                    &management.oauth2,
+                    health.clone(),
+                    shutdown.clone(),
+                )?
+                .merge(router);
+            }
             Some((listener, router, console))
         }
         _ => None,
@@ -212,7 +278,7 @@ async fn serve_target(
         .then_some(auth.data.api_keys.max_ttl);
     tasks.spawn("local control", async move {
         control
-            .serve(store, access, max_key_ttl, stop)
+            .serve(store, access, max_key_ttl, local, stop)
             .await
             .map_err(ComponentError::from)
     });
@@ -272,7 +338,7 @@ async fn run_configured(
     persisted: Option<(i64, Document)>,
 ) -> Result<(), ComponentError> {
     config.validate_listener(listener.local_addr()?)?;
-    with_message_store(config.database_path.clone(), |store| {
+    with_message_store(config.database_path.clone(), false, |store| {
         serve_broker(listener, store, config, shutdown, settings, persisted)
     })
     .await
@@ -280,12 +346,17 @@ async fn run_configured(
 
 async fn with_message_store<F>(
     database: PathBuf,
+    local_defaults: bool,
     serve: impl FnOnce(MessageStoreHandle) -> F,
 ) -> Result<(), ComponentError>
 where
     F: Future<Output = Result<(), ComponentError>>,
 {
-    let (store, worker) = start_message_store(database).await?;
+    let (store, worker) = if local_defaults {
+        super::store::actor::start_local_message_store(database).await?
+    } else {
+        start_message_store(database).await?
+    };
     let result = serve(store).await;
     let joined = worker.join().await.map_err(ComponentError::from);
     result.and(joined)

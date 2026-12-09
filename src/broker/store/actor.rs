@@ -1052,11 +1052,18 @@ impl MessageStoreWorker {
 pub(crate) async fn start_message_store(
     path: PathBuf,
 ) -> Result<(MessageStoreHandle, MessageStoreWorker), StoreError> {
-    start_message_store_with(path, run_commands).await
+    start_message_store_with(path, false, run_commands).await
+}
+
+pub(in crate::broker) async fn start_local_message_store(
+    path: PathBuf,
+) -> Result<(MessageStoreHandle, MessageStoreWorker), StoreError> {
+    start_message_store_with(path, true, run_commands).await
 }
 
 async fn start_message_store_with(
     path: PathBuf,
+    local_defaults: bool,
     run: impl FnOnce(SqliteMessageStore, mpsc::Receiver<QueuedCommand>, &Notify) + Send + 'static,
 ) -> Result<(MessageStoreHandle, MessageStoreWorker), StoreError> {
     let (sender, receiver) = mpsc::channel(STORE_CHANNEL_CAPACITY);
@@ -1067,7 +1074,12 @@ async fn start_message_store_with(
     let thread = thread::Builder::new()
         .name("spool-message-store".to_owned())
         .spawn(move || {
-            let store = match SqliteMessageStore::open(&path) {
+            let opened = if local_defaults {
+                SqliteMessageStore::open_profile(&path, true)
+            } else {
+                SqliteMessageStore::open(&path)
+            };
+            let store = match opened {
                 Ok(store) => store,
                 Err(error) => {
                     let _ = ready_tx.send(Err(error));

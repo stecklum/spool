@@ -41,6 +41,28 @@ fn amqp_bind_addr() -> SocketAddr {
 }
 
 impl AccessConfig {
+    #[cfg(unix)]
+    pub(crate) fn local(socket: PathBuf, uid: u32) -> Result<Self, AccessError> {
+        let config = Self {
+            version: 1,
+            data: DataConfig {
+                api_keys: ApiKeyConfig {
+                    enabled: true,
+                    max_ttl: Duration::from_secs(24 * 60 * 60),
+                },
+                oauth2: None,
+            },
+            management: None,
+            control: ControlConfig {
+                socket,
+                allowed_uids: vec![uid],
+            },
+            amqp: None,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
     pub(crate) fn from_env() -> Result<Option<Self>, AccessError> {
         std::env::var_os("SPOOL_AUTH_CONFIG")
             .map(|path| Self::load(Path::new(&path)))

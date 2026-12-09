@@ -197,10 +197,10 @@ function keyLifetime(seconds: number) {
   return new Intl.NumberFormat('en', { style: 'unit', unit, unitDisplay: 'long' }).format(seconds / scale)
 }
 
-export function AccessView({ auth, managedPolicy, canIssueKeys, keyTtlSeconds }: {
-  auth: Auth; managedPolicy: boolean; canIssueKeys: boolean; keyTtlSeconds?: number | null
+export function AccessView({ auth, managedPolicy, canIssueKeys, keyTtlSeconds, local }: {
+  auth: Auth; managedPolicy: boolean; canIssueKeys: boolean; keyTtlSeconds?: number | null; local?: boolean
 }) {
-  const [namespace, setNamespace] = useState('')
+  const [namespace, setNamespace] = useState(local ? 'default' : '')
   const [after, setAfter] = useState<string>()
   const [application, setApplication] = useState('')
   const [subject, setSubject] = useState('')
@@ -213,7 +213,7 @@ export function AccessView({ auth, managedPolicy, canIssueKeys, keyTtlSeconds }:
   const brokerAdmin = canAccess(auth, 'admin')
   const adminNamespaces = namespacesWithRole(auth, 'admin')
   const canManageKeys = Boolean(namespace) && canAccess(auth, 'admin', namespace)
-  const roles = useLoad<Roles>(brokerAdmin ? '/roles' : null)
+  const roles = useLoad<Roles>(brokerAdmin && !local ? '/roles' : null)
   const keys = useLoad<Page<ApiKey>>(canManageKeys ? path('/keys', { namespace, after }) : null)
   useRefreshInterval(keys.refresh, 15_000, canManageKeys && !action)
   const namespaces = useLoad<Page<{ name: string }>>(brokerAdmin ? '/resources?kind=namespace' : null)
@@ -260,7 +260,7 @@ export function AccessView({ auth, managedPolicy, canIssueKeys, keyTtlSeconds }:
       {keys.data?.sampledAtMs != null && <p className="sample-time">{keys.error ? 'Last available snapshot' : 'Key status checked'} {timestamp(keys.data.sampledAtMs)}</p>}
       <div className="pager">{after && <Button onClick={() => setAfter(undefined)}>First page</Button>}<Next cursor={keys.data?.nextAfter} move={setAfter} /></div>
     </section>
-    {brokerAdmin && <section className="panel data-panel"><div className="table-toolbar"><div><h2>Console roles</h2>
+    {brokerAdmin && !local && <section className="panel data-panel"><div className="table-toolbar"><div><h2>Console roles</h2>
       <p>{managedPolicy ? 'Apply role changes through the local policy command.' : roles.data?.issuer ?? 'Configure an OIDC issuer to grant access to users.'}</p></div>
       {!managedPolicy && roles.data?.issuer && <Button variant="primary" onClick={() => { setSubject(''); setRole('viewer'); open('role') }}>
         <Plus size={16} /> Assign role</Button>}</div>

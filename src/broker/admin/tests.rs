@@ -213,6 +213,7 @@ async fn administration_roles_inspection_redrive_and_revisions() {
         issuer: "https://issuer.example/".into(),
         subject: "viewer-1".into(),
         authenticated_at: None,
+        local_generation: None,
     };
     let key = (identity.issuer.clone(), identity.subject.clone());
     console
@@ -694,6 +695,7 @@ namespace = "demo"
         store.clone(),
         configuration.clone(),
         policy.clone(),
+        None,
         Health::default(),
         stop.clone(),
         Deployment {
@@ -713,6 +715,7 @@ namespace = "demo"
                 issuer: "https://issuer.example/".into(),
                 subject: "operator".into(),
                 authenticated_at: Some((now_ms() / 1000) as u64),
+                local_generation: None,
             },
             false,
             true,

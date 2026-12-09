@@ -3,8 +3,8 @@ import { useCallback, useEffect, useState } from 'react'
 export const base = '/admin/api/v1'
 export type Role = 'viewer' | 'operator' | 'admin'
 export type Auth = { csrf: string; brokerRole: Role | null; namespaceRoles: Record<string, Role> }
-export type Session = { signedIn: false; oidc: boolean; recovery: boolean } |
-  (Auth & { signedIn: true; actor: string; role: Role; managedPolicy: boolean; canIssueKeys: boolean; keyTtlSeconds?: number | null })
+export type Session = { signedIn: false; oidc: boolean; recovery: boolean; local?: boolean; setupRequired?: boolean; resetPending?: boolean } |
+  (Auth & { signedIn: true; actor: string; role: Role; managedPolicy: boolean; canIssueKeys: boolean; local?: boolean; keyTtlSeconds?: number | null })
 
 const roleRank: Record<Role, number> = { viewer: 0, operator: 1, admin: 2 }
 

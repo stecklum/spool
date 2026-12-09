@@ -92,9 +92,59 @@ pub(in crate::broker) fn run_child(path: &Path, point: CrashPoint) {
             super::actor::run_crash_group(store, &namespace(), group_publications());
         }
         CrashPoint::BeforeMigrationCommit | CrashPoint::AfterMigrationCommit => {
-            SqliteMessageStore::open(path).unwrap();
+            let local = std::env::var_os("SPOOL_TEST_LOCAL_INSTALLATION").is_some();
+            SqliteMessageStore::open_profile(path, local).unwrap();
         }
         _ => panic!("no crash operation for {point:?}"),
+    }
+}
+
+#[test]
+#[ignore = "isolated crash process"]
+fn crash_parent_local_installation_commits_seed_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spool.db");
+    for (point, seed_committed) in [
+        (CrashPoint::BeforeMigrationCommit, false),
+        (CrashPoint::AfterMigrationCommit, true),
+    ] {
+        let mut child = CrashProcess::checkpoint_child_with(&path, point, |command| {
+            command.env("SPOOL_TEST_LOCAL_INSTALLATION", "1");
+        });
+        child.wait_ready(point);
+        child.kill();
+        let db = Connection::open(&path).unwrap();
+        if seed_committed {
+            assert_database_integrity(&db, LATEST_SCHEMA_VERSION);
+        } else {
+            let version: i64 = db.pragma_query_one(None, "user_version").unwrap();
+            let integrity: String = db.pragma_query_one(None, "integrity_check").unwrap();
+            assert_eq!(version, 0);
+            assert_eq!(integrity, "ok");
+        }
+        let count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name = 'local_installation'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, i64::from(seed_committed));
+    }
+
+    for _ in 0..2 {
+        let store = SqliteMessageStore::open_profile(&path, true).unwrap();
+        let count: i64 = store
+            .connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM queues WHERE namespace = 'default' AND name = 'jobs')
+                      + (SELECT count(*) FROM auth_policy WHERE revision = 1)
+                      + (SELECT count(*) FROM local_installation WHERE id = 1)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 3);
     }
 }
 

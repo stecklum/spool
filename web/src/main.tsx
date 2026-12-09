@@ -3,6 +3,7 @@ import { Activity, ArrowRight, Box, ChartNoAxesCombined, CircleAlert, Database, 
 import { createRoot } from 'react-dom/client'
 import { ApiError, base, request, useLive, useLoad, type Role, type Session } from './api'
 import { Button, Notice } from './components'
+import { ConfirmLocalPassword, LocalSignIn, StarterQueue } from './local-setup'
 import { Dashboard, DeadLetters, Resources } from './views'
 import { AccessView, AuditView, ConfigurationView, RetentionView, TelemetryView } from './admin-views'
 import './styles.css'
@@ -74,6 +75,7 @@ function Console({ session, refresh, sessionError }: {
   const [error, setError] = useState('')
   const [menuOpen, setMenuOpen] = useState(false)
   const [signingOut, setSigningOut] = useState(false)
+  const [confirming, setConfirming] = useState(false)
   const main = useRef<HTMLElement>(null)
   const menuToggle = useRef<HTMLButtonElement>(null)
   useEffect(() => {
@@ -143,8 +145,10 @@ function Console({ session, refresh, sessionError }: {
       <header className="topbar"><active.icon size={16} aria-hidden /><strong>{active.name}</strong></header>
       <main ref={main} id="main-content" className="content" tabIndex={-1}>
         <Notice message={error || (sessionError && 'Could not verify the session. The console will retry.')} />
-        {session.managedPolicy && session.role === 'admin' &&
-          <a className="button ghost" href={base + '/session/reauthenticate'}>Sign in again for security changes</a>}
+        {session.managedPolicy && session.role === 'admin' && (session.local
+          ? <Button variant="ghost" onClick={() => setConfirming(true)}>Confirm password for security changes</Button>
+          : <a className="button ghost" href={base + '/session/reauthenticate'}>Sign in again for security changes</a>)}
+        {confirming && <ConfirmLocalPassword csrf={session.csrf} close={() => setConfirming(false)} refresh={refresh} />}
         {page === 'overview' && <Dashboard live={live} />}
         {page === 'namespaces' && <Resources key={page} kind="namespace" auth={auth} params={params} />}
         {page === 'queues' && <Resources key={page} kind="queue" auth={auth} params={params} />}
@@ -155,7 +159,7 @@ function Console({ session, refresh, sessionError }: {
         {page === 'retention' && <RetentionView auth={auth} />}
         {page === 'configuration' && <ConfigurationView auth={auth} managedPolicy={session.managedPolicy} />}
         {page === 'access' && <AccessView auth={auth} managedPolicy={session.managedPolicy} canIssueKeys={session.canIssueKeys}
-          keyTtlSeconds={session.keyTtlSeconds} />}
+          keyTtlSeconds={session.keyTtlSeconds} local={session.local} />}
         {page === 'audit' && <AuditView />}
       </main>
     </div>
@@ -164,7 +168,24 @@ function Console({ session, refresh, sessionError }: {
 
 function App() {
   const identity = useLoad<Session>('/session')
-  return identity.data?.signedIn ? <Console session={identity.data} refresh={identity.refresh} sessionError={identity.error} />
-    : <SignIn data={identity.data} loadError={identity.error} refresh={identity.refresh} />
+  const [starter, setStarter] = useState(false)
+  const session = identity.data
+  if (session?.signedIn && session.local && starter) {
+    return <main className="sign-in"><section className="panel sign-in-card setup-card">
+      <Brand /><StarterQueue csrf={session.csrf} finish={() => {
+        window.location.hash = 'queues?namespace=default'
+        setStarter(false)
+      }} />
+    </section></main>
+  }
+  if (session?.signedIn) return <Console session={session} refresh={identity.refresh} sessionError={identity.error} />
+  if (session?.local) {
+    return <main className="sign-in"><section className="panel sign-in-card setup-card">
+      <Brand /><Notice message={identity.error} />
+      <LocalSignIn data={session} onSignIn={firstSetup => { setStarter(firstSetup); identity.refresh() }} />
+      <p className="license-link"><a href="/admin/assets/third-party-notices.txt">Third-party notices</a></p>
+    </section></main>
+  }
+  return <SignIn data={session} loadError={identity.error} refresh={identity.refresh} />
 }
 createRoot(document.getElementById('root')!).render(<App />)

@@ -6,8 +6,9 @@
 
 ## Startup sequence
 
-[`broker::runtime`](../src/broker/runtime.rs) starts the SQLite worker and supervises the broker in both configuration paths. The worker opens the database and applies pending migrations before accepting commands.
+[`broker::runtime`](../src/broker/runtime.rs) starts the SQLite worker and supervises the broker across configuration paths. The worker opens the database and applies pending migrations before accepting commands.
 
+- With container defaults on a fresh database, migrations, the starter queue and the initial policy commit together. The local console runs on port 3001. A recorded local installation resumes from the stored database. Existing explicitly configured databases require their authentication configuration.
 - With `SPOOL_AUTH_CONFIG`, the runtime loads the stored access policy and prepares the private control socket and data listener. It also prepares the management and AMQP listeners when configured.
 - With token-based configuration, the runtime validates the actual HTTP bind address, checks configured namespaces and monitoring targets, and loads the initial OAuth2 signing keys when configured.
 
@@ -32,7 +33,7 @@ The HTTP duration metric includes time spent waiting for messages. A receive doe
 
 ## Shutdown and failure propagation
 
-On Unix, both configuration paths handle SIGINT and SIGTERM through the same shutdown function. The supervisor also cancels the shared shutdown token when a supervised component fails or returns unexpectedly. This flips readiness immediately and tells Axum to drain the server. An already accepted long poll can wait for its normal deadline and return an empty batch.
+On Unix, all configuration paths handle SIGINT and SIGTERM through the same shutdown function. The supervisor also cancels the shared shutdown token when a supervised component fails or returns unexpectedly. This flips readiness immediately and tells Axum to drain the server. An already accepted long poll can wait for its normal deadline and return an empty batch.
 
 The webhook worker finishes its in-flight batch, the sampler joins its last blocking task, and the health monitor releases its handle. The runtime waits for the component tasks, drops the remaining storage handles and joins the storage thread. Commands already accepted by the actor can still complete after a client disconnects. The process then shuts down telemetry providers with bounded time for each signal.
 
