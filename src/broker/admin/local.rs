@@ -359,7 +359,9 @@ mod tests {
             .await
             .unwrap();
         let local = LocalAdmin::load(&store).await.unwrap();
-        let password = "test local setup password".to_owned();
+        let mut password_bytes = [0; 24];
+        getrandom::fill(&mut password_bytes).unwrap();
+        let password = URL_SAFE_NO_PAD.encode(password_bytes);
 
         let expired = local.issue_code(false).unwrap();
         local.account().unwrap().code.as_mut().unwrap().created -= CODE_TTL;
