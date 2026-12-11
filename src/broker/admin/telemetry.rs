@@ -474,12 +474,19 @@ impl Capture {
 }
 
 #[derive(Clone)]
+struct TargetSample {
+    time_ms: i64,
+    counts: Value,
+    delivery_state: Option<crate::broker::store::delivery_pause::DeliveryState>,
+}
+
+#[derive(Clone)]
 pub(super) struct Telemetry {
     path: PathBuf,
     reader: Reader,
     history_slots: Arc<Semaphore>,
     capture: Arc<RwLock<Capture>>,
-    live: Arc<Mutex<BTreeMap<String, (i64, Value)>>>,
+    live: Arc<Mutex<BTreeMap<String, TargetSample>>>,
 }
 
 impl Telemetry {
@@ -507,13 +514,14 @@ impl Telemetry {
         let mut target = None;
         let mut sampled = None;
         let mut target_status = None;
+        let mut delivery_state = None;
         if key != "broker" {
             let cached = self
                 .live
                 .lock()
                 .map_err(|_| AdminError::Unavailable)?
                 .get(&key)
-                .filter(|(ts, _)| time - *ts < 4_000)
+                .filter(|sample| time - sample.time_ms < 4_000)
                 .cloned();
             let point = match cached {
                 Some(cached) => Ok(Some(cached)),
@@ -524,7 +532,11 @@ impl Telemetry {
                             if !scope.exists(&tx)? {
                                 return Ok(None);
                             }
-                            Ok(Some((now_ms(), inspect::counts(&tx, &scope)?)))
+                            Ok(Some(TargetSample {
+                                time_ms: now_ms(),
+                                delivery_state: scope.delivery_state(&tx)?,
+                                counts: inspect::counts(&tx, &scope)?,
+                            }))
                         })
                         .await
                 }
@@ -534,21 +546,28 @@ impl Telemetry {
                 Ok(None) => "missing",
                 Err(_) => "unavailable",
             });
-            if let Ok(Some((timestamp, value))) = point {
+            if let Ok(Some(point)) = point {
                 let mut live = self.live.lock().map_err(|_| AdminError::Unavailable)?;
                 if live.len() >= 64 {
-                    live.retain(|_, (ts, _)| time - *ts < 10_000);
+                    live.retain(|_, sample| time - sample.time_ms < 10_000);
                 }
                 if live.len() < 64 {
-                    live.insert(key.clone(), (timestamp, value.clone()));
+                    live.insert(key.clone(), point.clone());
                 }
-                sampled = Some(timestamp);
-                target = Some(value);
+                sampled = Some(point.time_ms);
+                target = Some(point.counts);
+                delivery_state = point.delivery_state;
             }
         }
         Ok(
-            json!({"scope":key,"timeMs":time,"global":global,"target":target,"targetAtMs":sampled,"targetStatus":target_status}),
+            json!({"scope":key,"timeMs":time,"global":global,"target":target,"targetAtMs":sampled,"targetStatus":target_status,"deliveryState":delivery_state}),
         )
+    }
+
+    pub(super) fn invalidate_targets(&self) {
+        if let Ok(mut live) = self.live.lock() {
+            live.clear();
+        }
     }
 
     pub(super) async fn run(

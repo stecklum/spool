@@ -152,6 +152,33 @@ test('administer resources, inspect live deliveries and apply configuration', as
     await expect(page.getByRole('dialog')).toHaveCount(0)
 
     const authorization = { Authorization: 'Bearer ' + token }
+    const control = page.getByRole('region', { name: 'Delivery control' })
+    const stateUrl = recovery + '/admin/api/v1/resources/delivery-state?kind=queue&namespace=demo&name=jobs'
+    const missingCsrf = await page.request.put(stateUrl, {
+      headers: { Origin: recovery }, data: { paused: true },
+    })
+    expect(missingCsrf.status()).toBe(403)
+
+    await control.getByRole('button', { name: 'Pause delivery' }).click()
+    await page.getByRole('dialog', { name: 'Pause delivery' }).getByRole('button', { name: 'Pause delivery' }).click()
+    await expect(control.getByText('Paused', { exact: true })).toBeVisible()
+    await expect(page.getByRole('group', { name: 'Ready now' })).toContainText('0')
+    await expect(page.getByLabel('Delivery lifecycle totals').getByText('Ready after resume', { exact: true }).locator('..')).toContainText('1')
+    const pausedRead = await request.post(broker + '/v1/namespaces/demo/receive', {
+      headers: authorization, data: { target: { kind: 'queue', name: 'jobs' }, limit: 1, waitMs: 0 },
+    })
+    expect(await pausedRead.json()).toEqual({ deliveries: [] })
+    expect((await request.get(broker + '/readyz')).status()).toBe(200)
+    await page.getByRole('link', { name: 'Queues', exact: true }).last().click()
+    await expect(page.getByRole('row').filter({ hasText: 'jobs' }).getByText('Paused', { exact: true })).toBeVisible()
+    await page.getByRole('link', { name: 'Inspect' }).click()
+
+    await control.getByRole('button', { name: 'Resume delivery' }).click()
+    await page.getByRole('dialog', { name: 'Resume delivery' }).getByRole('button', { name: 'Resume delivery' }).click()
+    await expect(control.getByText('Active', { exact: true })).toBeVisible()
+    await pendingSeries.focus()
+    await page.keyboard.press('Space')
+    await expect(pendingSeries).toHaveAttribute('aria-pressed', 'false')
     const received = await request.post(broker + '/v1/namespaces/demo/receive', {
       headers: authorization, data: { target: { kind: 'queue', name: 'jobs' }, limit: 1, waitMs: 0 },
     })
@@ -164,7 +191,6 @@ test('administer resources, inspect live deliveries and apply configuration', as
     expect(completed.status()).toBe(204)
     await expect(pending).toContainText('0', { timeout: 12_000 })
     await expect(pendingSeries).toHaveAttribute('aria-pressed', 'false')
-
     await page.getByRole('link', { name: 'Configuration' }).click()
     const historyTargets = page.getByLabel('Telemetry history targets')
     const apply = page.getByRole('button', { name: 'Apply changes' })
@@ -189,6 +215,8 @@ test('administer resources, inspect live deliveries and apply configuration', as
     await expect(page.getByText('Revision 2 is active.')).toBeVisible()
     await page.getByRole('link', { name: 'Audit log' }).click()
     await expect(page.getByText('configuration.apply', { exact: true })).toBeVisible()
+    await expect(page.getByText('delivery.pause', { exact: true })).toHaveCount(1)
+    await expect(page.getByText('delivery.resume', { exact: true })).toHaveCount(1)
     await expect(page.getByText('message.payload', { exact: true })).toBeVisible()
     await page.getByLabel('Action', { exact: true }).fill('message.payload')
     await page.getByRole('button', { name: 'Apply filters' }).click()
@@ -315,8 +343,9 @@ test('discover scheduled deliveries and distinguish retry, readiness and missing
     await expect(rows.getByRole('button', { name: /^job\./ })).toHaveText(['job.first', 'job.second', 'job.late'])
     await page.getByRole('button', { name: 'job.first' }).click()
     const detail = page.getByRole('dialog')
-    await expect(detail.locator('dt').filter({ hasText: /^Scheduled for$/ })).toBeVisible()
-    await expect(detail.locator('time[datetime="' + new Date(future + 120_000).toISOString() + '"]')).toBeVisible()
+    await expect(detail.locator('dt').filter({ hasText: /^Original schedule$/ })).toBeVisible()
+    const expiry = 'time[datetime="' + new Date(future + 120_000).toISOString() + '"]'
+    await expect(detail.getByRole('region', { name: 'Delivery history' }).locator(expiry)).toBeVisible()
     await page.keyboard.press('Escape')
 
     const paging = admin + '/messages?namespace=demo&kind=queue&name=jobs&state=scheduled&limit=1'

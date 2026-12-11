@@ -2,6 +2,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::broker::{
     access::{Access, DataConfig, ManagementPermission, OAuthProfile, Snapshot},
+    delivery::DeliveryTarget,
     security::{
         ApiKey, ApiKeyId, OAuth2Identity,
         oauth2::{AccessTokenVerifier, OAuth2Error, VerifiedAccessToken},
@@ -9,6 +10,7 @@ use crate::broker::{
     store::{
         AccessGuard,
         administration::{Audit, Resource, ResourceKind},
+        delivery_pause::{DeliveryState, DeliveryStateInput},
     },
 };
 
@@ -133,12 +135,16 @@ impl ManagementCaller {
             .ok_or(ApiError::Forbidden)
     }
 
+    fn actor(&self) -> String {
+        format!(
+            "oauth2:{} · {} · {}",
+            self.token.issuer, self.token.subject, self.token.client_id
+        )
+    }
+
     fn audit(&self, action: &'static str, target: String) -> Audit {
         Audit {
-            actor: format!(
-                "oauth2:{} · {} · {}",
-                self.token.issuer, self.token.subject, self.token.client_id
-            ),
+            actor: self.actor(),
             action,
             target,
         }
@@ -214,6 +220,14 @@ pub(in crate::broker) fn management(
         .route(
             "/namespaces/{namespace}/topics/{topic}/subscriptions",
             get(management_list_subscriptions).post(management_create_subscription),
+        )
+        .route(
+            "/namespaces/{namespace}/queues/{queue}/delivery-state",
+            get(queue_delivery_state).put(set_queue_delivery_state),
+        )
+        .route(
+            "/namespaces/{namespace}/topics/{topic}/subscriptions/{subscription}/delivery-state",
+            get(subscription_delivery_state).put(set_subscription_delivery_state),
         )
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(
@@ -532,6 +546,100 @@ async fn management_create_subscription(
     Ok((StatusCode::CREATED, Json(response)))
 }
 
+async fn queue_delivery_state(
+    State(state): State<BrokerApiState>,
+    Extension(caller): Extension<ManagementCaller>,
+    ApiPath((namespace, queue)): ApiPath<(String, String)>,
+) -> Result<Json<DeliveryState>, ApiError> {
+    manage_delivery_state(
+        state,
+        caller,
+        parse_namespace(&namespace)?,
+        DeliveryTarget::Queue(queue.parse()?),
+        None,
+    )
+    .await
+}
+
+async fn set_queue_delivery_state(
+    State(state): State<BrokerApiState>,
+    Extension(caller): Extension<ManagementCaller>,
+    ApiPath((namespace, queue)): ApiPath<(String, String)>,
+    ApiJson(input): ApiJson<DeliveryStateInput>,
+) -> Result<Json<DeliveryState>, ApiError> {
+    manage_delivery_state(
+        state,
+        caller,
+        parse_namespace(&namespace)?,
+        DeliveryTarget::Queue(queue.parse()?),
+        Some(input.paused),
+    )
+    .await
+}
+
+async fn subscription_delivery_state(
+    State(state): State<BrokerApiState>,
+    Extension(caller): Extension<ManagementCaller>,
+    ApiPath((namespace, topic, subscription)): ApiPath<(String, String, String)>,
+) -> Result<Json<DeliveryState>, ApiError> {
+    manage_delivery_state(
+        state,
+        caller,
+        parse_namespace(&namespace)?,
+        DeliveryTarget::Subscription {
+            topic: topic.parse()?,
+            subscription: subscription.parse()?,
+        },
+        None,
+    )
+    .await
+}
+
+async fn set_subscription_delivery_state(
+    State(state): State<BrokerApiState>,
+    Extension(caller): Extension<ManagementCaller>,
+    ApiPath((namespace, topic, subscription)): ApiPath<(String, String, String)>,
+    ApiJson(input): ApiJson<DeliveryStateInput>,
+) -> Result<Json<DeliveryState>, ApiError> {
+    manage_delivery_state(
+        state,
+        caller,
+        parse_namespace(&namespace)?,
+        DeliveryTarget::Subscription {
+            topic: topic.parse()?,
+            subscription: subscription.parse()?,
+        },
+        Some(input.paused),
+    )
+    .await
+}
+
+async fn manage_delivery_state(
+    state: BrokerApiState,
+    caller: ManagementCaller,
+    namespace: EntityName,
+    target: DeliveryTarget,
+    paused: Option<bool>,
+) -> Result<Json<DeliveryState>, ApiError> {
+    use ManagementPermission::*;
+    let permission = match (&target, paused) {
+        (DeliveryTarget::Queue(_), None) => QueueList,
+        (DeliveryTarget::Queue(_), Some(_)) => QueuePause,
+        (DeliveryTarget::Subscription { .. }, None) => SubscriptionList,
+        (DeliveryTarget::Subscription { .. }, Some(_)) => SubscriptionPause,
+    };
+    caller.require(&namespace, permission)?;
+    let store = state.store.with_access_guard(Some(caller.guard.clone()));
+    let result = if let Some(paused) = paused {
+        store
+            .set_delivery_state(namespace, target, paused, caller.actor())
+            .await?
+    } else {
+        store.delivery_state(namespace, target).await?
+    };
+    Ok(Json(result))
+}
+
 async fn write_resource(
     store: &MessageStoreHandle,
     resource: Resource,
@@ -556,6 +664,213 @@ mod tests {
     use crate::broker::{access::AccessConfig, store::actor::start_message_store};
 
     use super::*;
+
+    #[tokio::test]
+    async fn management_delivery_state_requires_namespace_and_target_specific_grants() {
+        use crate::broker::security::oauth2::tests::{JWKS, claims, sign, unix_now};
+        use crate::test_support::TestServer;
+        use axum::{body::to_bytes, http::Method};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("auth.toml");
+        let (store, worker) = start_message_store(dir.path().join("spool.db"))
+            .await
+            .unwrap();
+        let issuer = TestServer::start(Router::new().route("/jwks", get(|| async { JWKS }))).await;
+        let now = unix_now();
+        let viewer = claims("viewer", "worker", now - 1, now + 60);
+        let issuer_name = viewer["iss"].as_str().unwrap();
+        let profile = OAuthProfile {
+            issuer: issuer_name.to_owned(),
+            audience: viewer["aud"].as_str().unwrap().to_owned(),
+            jwks_url: issuer.endpoint.join("/jwks").unwrap(),
+            max_token_ttl: Duration::from_secs(300),
+        };
+        let secret_file = dir.path().join("oidc-secret");
+        std::fs::write(&secret_file, "local-test-secret").unwrap();
+        std::fs::write(
+            &file,
+            format!(
+                r#"
+version = 1
+[data.api_keys]
+enabled = true
+max_ttl = "1h"
+[control]
+socket = "/run/spool-control/admin.sock"
+allowed_uids = [20001]
+[management]
+bind_addr = "127.0.0.1:3001"
+origin = "https://console.example"
+[management.oidc]
+issuer = "{issuer_name}"
+client_id = "console"
+client_secret_file = "{}"
+idle_timeout = "30m"
+absolute_timeout = "8h"
+privileged_max_auth_age = "5m"
+privileged_acr = "strong"
+[management.oauth2]
+issuer = "{issuer_name}"
+jwks_url = "{issuer_name}/jwks"
+audience = "{}"
+max_token_ttl = "5m"
+"#,
+                secret_file.display(),
+                profile.audience
+            ),
+        )
+        .unwrap();
+        let access = Access::start(store.clone(), Arc::new(AccessConfig::load(&file).unwrap()))
+            .await
+            .unwrap();
+        let demo: EntityName = "demo".parse().unwrap();
+        store.create_namespace(demo.clone()).await.unwrap();
+        for resource in [
+            PublishTarget::Queue("jobs".parse().unwrap()),
+            PublishTarget::Topic("events".parse().unwrap()),
+        ] {
+            store
+                .create_entity(EntityKey::new(demo.clone(), resource))
+                .await
+                .unwrap();
+        }
+        store
+            .create_subscription(
+                SubscriptionDefinition::try_new(
+                    SubscriptionKey::new(demo, "events".parse().unwrap(), "audit".parse().unwrap()),
+                    vec!["*".into()],
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        access
+            .apply(
+                0,
+                format!(
+                    r#"
+version = 1
+[[management_oauth_bindings]]
+issuer = "{issuer_name}"
+subject = "viewer"
+client_id = "worker"
+namespace = "demo"
+permissions = ["queue:list", "subscription:list"]
+[[management_oauth_bindings]]
+issuer = "{issuer_name}"
+subject = "queue-admin"
+client_id = "worker"
+namespace = "demo"
+permissions = ["queue:pause"]
+[[management_oauth_bindings]]
+issuer = "{issuer_name}"
+subject = "subscription-admin"
+client_id = "worker"
+namespace = "demo"
+permissions = ["subscription:pause"]
+"#
+                ),
+                "test".into(),
+            )
+            .await
+            .unwrap();
+        let router = management(
+            store.clone(),
+            access,
+            &profile,
+            Health::default(),
+            CancellationToken::new(),
+        )
+        .unwrap();
+        let queue = "/v1/namespaces/demo/queues/jobs/delivery-state";
+        let subscription = "/v1/namespaces/demo/topics/events/subscriptions/audit/delivery-state";
+        for (subject, method, path, body, expected, paused) in [
+            ("viewer", Method::GET, queue, "", StatusCode::OK, false),
+            (
+                "viewer",
+                Method::PUT,
+                queue,
+                r#"{"paused":true}"#,
+                StatusCode::FORBIDDEN,
+                false,
+            ),
+            (
+                "queue-admin",
+                Method::PUT,
+                queue,
+                r#"{"paused":true}"#,
+                StatusCode::OK,
+                true,
+            ),
+            (
+                "queue-admin",
+                Method::PUT,
+                subscription,
+                r#"{"paused":true}"#,
+                StatusCode::FORBIDDEN,
+                false,
+            ),
+            (
+                "queue-admin",
+                Method::PUT,
+                "/v1/namespaces/other/queues/jobs/delivery-state",
+                r#"{"paused":true}"#,
+                StatusCode::FORBIDDEN,
+                false,
+            ),
+            (
+                "subscription-admin",
+                Method::PUT,
+                subscription,
+                r#"{"paused":true}"#,
+                StatusCode::OK,
+                true,
+            ),
+            (
+                "viewer",
+                Method::GET,
+                subscription,
+                "",
+                StatusCode::OK,
+                true,
+            ),
+            (
+                "queue-admin",
+                Method::PUT,
+                queue,
+                r#"{"paused":false}"#,
+                StatusCode::OK,
+                false,
+            ),
+        ] {
+            let bearer = sign("key-a", &claims(subject, "worker", now - 1, now + 60));
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header(AUTHORIZATION, format!("Bearer {bearer}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{subject} {path}");
+            if expected == StatusCode::OK {
+                let body = to_bytes(response.into_body(), 1024).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["paused"], paused);
+                assert_eq!(body["pausedSinceMs"].is_number(), paused);
+            }
+        }
+        drop(router);
+        drop(store);
+        worker.join().await.unwrap();
+        issuer.shutdown().await;
+    }
 
     #[tokio::test]
     async fn target_standalone_requires_active_policy_and_scoped_expiring_keys() {

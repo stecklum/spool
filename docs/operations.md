@@ -31,16 +31,34 @@ Use OpenTelemetry target gauges to monitor configured queues and subscriptions. 
 | Target field | What it measures |
 | --- | --- |
 | `available`, `leased`, `completed`, `deadLettered` | Counts by persisted delivery state. Dead letters removed during redrive are excluded. |
-| `ready` | Available now, before TTL expiry and below the attempt limit. |
+| `ready` | Immediately leasable on an active target, before TTL expiry and below the attempt limit. |
+| `paused` | Whether the queue or subscription is paused. |
+| `readyAfterResume` | Deliveries that would be immediately leasable if the target resumed now. Exported as `state=ready_after_resume` on the target delivery gauge. |
 | `delayed` | Available at a future time, still within TTL and under the attempt limit. Includes scheduled deliveries and delayed retries. |
 | `scheduled` | Waiting for the original schedule with no delivery attempt yet. |
 | `retryDelayed` | Waiting for a retry under the broker's delivery policy. |
-| `oldestReadyAgeMs` | Time since the oldest currently ready delivery became eligible, measured from its availability time. Null when no delivery is ready. |
+| `oldestReadyAgeMs` | Time since the oldest currently ready delivery became eligible, measured in active target time. Null when no delivery is ready. |
 | `expiredLeases` | Persisted leased deliveries whose lease expiry passed. |
 | `ttlDue` | Available or leased deliveries awaiting TTL recovery. |
 | `oldestPendingAgeMs` | Age since original acceptance for the oldest available or leased message. Null when there is no pending delivery. |
 
 A delivery can contribute to one physical count and more than one time-based view. Use `available + leased` for the persisted backlog and track `ready` separately. Alert on pending age only while backlog is positive and the sample is fresh. For ready age, require a positive ready count and a fresh sample.
+
+## Pause and resume from the host
+
+Run these commands as an allowed operator of the private control socket. Use `--socket PATH` before the command when the socket is outside the default database location.
+
+```sh
+spoolctl queue status --namespace demo jobs
+spoolctl queue pause --namespace demo jobs
+spoolctl queue resume --namespace demo jobs
+
+spoolctl subscription status --namespace demo --topic orders audit
+spoolctl subscription pause --namespace demo --topic orders audit
+spoolctl subscription resume --namespace demo --topic orders audit
+```
+
+All three commands report `paused` and `pausedSinceMs`. Wait for existing leases to settle or expire if the goal is to take a consumer offline. Pending counts can keep growing while delivery is paused, because publishers still enqueue work. Broker readiness continues to describe broker health.
 
 ## Telemetry and metrics
 

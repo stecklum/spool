@@ -72,6 +72,8 @@ The broker checks the encoded message against the receiver link's advertised siz
 
 With drain credit, the broker sends available messages before returning unused credit. When a drain has credit for several messages, settle each delivery as it arrives to progress the drain.
 
+A paused queue or subscription stops granting new AMQP deliveries. A draining link can return unused credit. A link waiting with credit can receive again after the target resumes. Existing leases can still be settled before their deadlines. [Delivery pause behavior](messaging.md#pause-delivery)
+
 ## Limits and supported scope
 
 The supported AMQP 1.0 profile uses static links, transfer format 0, and a single binary data section. It excludes AMQP 0-9-1, AMQP transactions, dynamic nodes, link resumption, client-side filters, AMQP lease renewal, and Azure Service Bus APIs or CBS. Queue and subscription configuration, inspection, and redrive use SPOOL's existing administration surfaces.

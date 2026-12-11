@@ -13,6 +13,6 @@ WHERE id IN (
       AND subscription_name IS ?4
       AND state IN ('available', 'leased')
       AND message_expires_at_unix_ms IS NOT NULL
-      AND message_expires_at_unix_ms <= ?5
+      AND message_expires_at_unix_ms <= ?7
     LIMIT ?6
 );

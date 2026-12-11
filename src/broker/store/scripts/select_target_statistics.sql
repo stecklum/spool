@@ -9,7 +9,7 @@ SELECT
           AND (d.message_expires_at_unix_ms IS NULL OR d.message_expires_at_unix_ms > ?5)
     ),
     count(*) FILTER (WHERE d.state = 'leased'),
-    count(*) FILTER (WHERE d.state = 'leased' AND d.lease_expires_at_unix_ms <= ?5),
+    count(*) FILTER (WHERE d.state = 'leased' AND d.lease_expires_at_unix_ms <= ?6),
     count(*) FILTER (WHERE d.state = 'completed'),
     count(*) FILTER (
         WHERE d.state = 'dead_lettered' AND NOT EXISTS (
@@ -20,7 +20,7 @@ SELECT
     count(*) FILTER (WHERE d.state IN ('available', 'leased') AND d.message_expires_at_unix_ms <= ?5),
     count(*) FILTER (
         WHERE d.state = 'available' AND d.available_at_unix_ms > ?5 AND d.attempt_count = 0
-          AND d.available_at_unix_ms = m.scheduled_at_unix_ms
+          AND d.available_at_unix_ms = m.scheduled_at_unix_ms - d.pause_offset_at_publish_ms
           AND (d.message_expires_at_unix_ms IS NULL OR d.message_expires_at_unix_ms > ?5)
     ),
     min(d.available_at_unix_ms) FILTER (

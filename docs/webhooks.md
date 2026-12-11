@@ -22,6 +22,8 @@ An HTTP 2xx response causes Complete. Other responses, transport failures and ti
 
 The worker finishes its active batch on graceful shutdown and stops receiving new deliveries. It records attempt outcomes as telemetry and treats a lost lease as recoverable.
 
+Pausing the target stops the adapter from leasing fresh work. Requests already in flight can finish under their existing leases. The adapter can resume delivery when the target is active again. [Delivery pause behavior](messaging.md#pause-delivery)
+
 ## Outbound HTTP contract
 
 [`webhook::transport`](../src/broker/webhook/transport.rs) sends the original payload bytes in the POST body, with the original content type. It forwards W3C trace context when available. It disables HTTP redirects, automatic transport retries and environment-proxy discovery.

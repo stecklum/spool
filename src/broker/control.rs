@@ -288,6 +288,36 @@ async fn execute(
             )
             .await
         }
+        Command::DeliveryState {
+            namespace,
+            name,
+            topic,
+            paused,
+        } => {
+            use super::delivery::DeliveryTarget;
+            let namespace = entity(&namespace)?;
+            let name = entity(&name)?;
+            let target = match topic {
+                Some(topic) => DeliveryTarget::Subscription {
+                    topic: entity(&topic)?,
+                    subscription: name,
+                },
+                None => DeliveryTarget::Queue(name),
+            };
+            let state = match paused {
+                Some(paused) => {
+                    store
+                        .set_delivery_state(namespace, target, paused, actor)
+                        .await
+                }
+                None => store.delivery_state(namespace, target).await,
+            }
+            .map_err(store_error)?;
+            Ok(Response::DeliveryState {
+                paused: state.paused,
+                paused_since_ms: state.paused_since_ms,
+            })
+        }
         Command::ApplyPolicy {
             document,
             expected_revision,
@@ -488,6 +518,7 @@ fn store_error(error: StoreError) -> &'static str {
             "The resource already exists."
         }
         StoreError::NamespaceNotFound => "The namespace does not exist.",
+        StoreError::TargetNotFound => "The queue or subscription does not exist in this namespace.",
         StoreError::TopicNotFound => "The topic does not exist in this namespace.",
         StoreError::Resource(_) => "Invalid subscription filter.",
         StoreError::ApiKeyNotFound => "The key does not exist in this namespace.",

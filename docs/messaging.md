@@ -50,6 +50,14 @@ The broker commits the message and its fan-out at publish time. The receipt conf
 
 The schedule applies to the first delivery attempt. Each subsequent retry uses the regular backoff. A dead-letter redrive has immediate availability and a fresh TTL duration.
 
+## Pause delivery
+
+Pause a queue or a single subscription to stop new delivery leases. HTTP receives, AMQP links and webhook workers all observe the same target state. Publishing and topic fan-out continue. A topic can have both active and paused subscriptions. An empty HTTP poll behaves normally, and a waiting consumer can receive as soon as the target resumes and has eligible work.
+
+Schedule, retry and TTL timers measure active time for each target. They freeze during a pause, even for leased deliveries. Publishing a scheduled message to a paused target preserves the interval from acceptance to the requested schedule. TTL begins when the delivery first becomes available. The original message timestamps and deduplication receipt still describe the publish.
+
+Existing leases keep their wall-clock deadline. A consumer can complete, renew or abandon a lease while it remains valid. An expired lease can return to the backlog while paused. A failure during the pause starts its full retry wait after resume. Exhausted attempts still dead-letter, and TTL already due when the target paused remains due. Resume preserves the remaining times and works across broker restarts.
+
 ## Delivery lifecycle
 
 [`broker::delivery`](../src/broker/delivery.rs) models delivery targets, IDs, canonical UUIDv4 lease tokens, leased payloads and dead letters. [`broker::retry`](../src/broker/retry.rs) computes the next availability time or terminal reason.
