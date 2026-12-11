@@ -36,6 +36,14 @@ Assign a role to an exact OIDC issuer and subject at broker or namespace scope. 
 - The dead-letter list shows the most recent failures first. Its date filters use the time the delivery was dead-lettered. Each entry links to its redrive copy when present. Redrive receipts identify each source and copy, including originals removed from the list. Search the audit log by actor, action or target.
 - **Retention** supports a dry run and explicit application. The [retention rules](operations.md#retention) protect open and deduplicated messages. The store checks eligibility again when the operator applies a preview.
 
+## Pause or resume delivery
+
+Open a queue or subscription and use **Pause delivery** or **Resume delivery**. The inventory and detail view show whether each target is active. The detail view shows when a pause started, the number of deliveries ready after resume and the number stored as leased. Scheduled and retry waits display the time remaining after resume. Open a delivery to see its remaining TTL while paused.
+
+Anyone with Viewer access to the namespace can read delivery state. Changes require an Admin grant for the namespace or broker. The audit log records `delivery.pause` and `delivery.resume` with the actor and target. Repeating an already applied change leaves the audit log and pause start unchanged.
+
+The browser API is available at `GET /admin/api/v1/resources/delivery-state` and `PUT /admin/api/v1/resources/delivery-state`. For a queue, use `?kind=queue&namespace=demo&name=jobs`. For a subscription, use `?kind=subscription&namespace=demo&name=audit&topic=orders`. A PUT requires the console session, its CSRF token and the configured origin. Send `{"paused":true}` to pause or `{"paused":false}` to resume. The response includes `paused` and `pausedSinceMs`, which is null while active.
+
 ## Apply and restore configuration
 
 SPOOL imports its initial webhook binding on first startup and stores configuration revisions in the broker database. Manage webhook settings, monitoring and telemetry history in the console. Statistics monitoring shows the sampler state and the last successful sample. If `SPOOL_MONITORING_CONFIG` is set, the console shows the active monitoring file as read-only. The file takes precedence at every start. Manage authentication and authorization policy with `spoolctl`.

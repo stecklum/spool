@@ -13,6 +13,7 @@ SELECT
     m.accepted_at_unix_ms,
     m.ttl_ms,
     m.expires_at_unix_ms,
+    d.message_expires_at_unix_ms AS delivery_expiration_ms,
     m.scheduled_at_unix_ms
 FROM deliveries AS d
 LEFT JOIN messages AS m

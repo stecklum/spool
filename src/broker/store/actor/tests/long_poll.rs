@@ -759,3 +759,71 @@ async fn bounded_recovery_allows_other_targets_and_competing_receives_between_bl
     assert_eq!(batch.unwrap()[0].message().id(), second);
     join(handle, worker).await;
 }
+
+#[tokio::test]
+async fn paused_receive_wait_restarts_on_committed_resume() {
+    let (_directory, handle, worker, namespace, publish_target, target) = start().await;
+    let before_pause = publish(&handle, &namespace, &publish_target).await;
+    let already_leased = handle
+        .receive(namespace.clone(), target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(already_leased.message().id(), before_pause);
+    handle
+        .set_delivery_state(namespace.clone(), target.clone(), true, "test".into())
+        .await
+        .unwrap();
+    let pending = publish(&handle, &namespace, &publish_target).await;
+    assert!(
+        handle
+            .receive(namespace.clone(), target.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let request = ReceiveBatchRequest {
+        access: ConsumerAccess::Trusted,
+        namespace: namespace.clone(),
+        target: target.clone(),
+        limit: 1,
+        guard: None,
+    };
+    let (waiting, started) = oneshot::channel();
+    let poll = tokio::spawn({
+        let handle = handle.clone();
+        let mut waiting = Some(waiting);
+        async move {
+            handle
+                .wait_for_deliveries(request, LONG_WAIT, || {
+                    if let Some(waiting) = waiting.take() {
+                        let _ = waiting.send(());
+                    }
+                    ready(())
+                })
+                .await
+        }
+    });
+    timeout(TEST_TIMEOUT, started).await.unwrap().unwrap();
+    assert!(!poll.is_finished());
+    handle
+        .complete(
+            ConsumerAccess::Trusted,
+            LeaseSettlement::new(
+                namespace.clone(),
+                already_leased.id(),
+                already_leased.lease().token(),
+            ),
+        )
+        .await
+        .unwrap();
+    handle
+        .set_delivery_state(namespace.clone(), target, false, "test".into())
+        .await
+        .unwrap();
+    let delivered = timeout(TEST_TIMEOUT, poll).await.unwrap().unwrap().unwrap();
+    assert_eq!(delivered[0].message().id(), pending);
+
+    join(handle, worker).await;
+}

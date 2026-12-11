@@ -282,6 +282,29 @@ async fn webhook_delivers_original_payload_and_completes_delivery() {
         .await;
     let adapter = fixture.adapter(&server.endpoint, WebhookSettings::default());
     let delivery_id = fixture.state(message_id).id;
+    fixture
+        .store
+        .set_delivery_state(
+            fixture.namespace.clone(),
+            fixture.target.clone(),
+            true,
+            "test".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(adapter.process_once().await.unwrap(), 0);
+    assert!(received.try_recv().is_err());
+    fixture.assert_delivery(message_id, "available", 0);
+    fixture
+        .store
+        .set_delivery_state(
+            fixture.namespace.clone(),
+            fixture.target.clone(),
+            false,
+            "test".into(),
+        )
+        .await
+        .unwrap();
     assert_eq!(adapter.process_once().await.unwrap(), 1);
 
     let (method, headers, body) = next_request(&mut received).await;

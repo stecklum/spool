@@ -16,6 +16,7 @@ Persisted rows are reconstructed through validated domain types. The store check
 | [`store::publish`](../src/broker/store/publish.rs) | [Message insertion, fan-out and deduplication](#publish-transaction) |
 | [`store::consume`](../src/broker/store/consume.rs) | [Reservation, renew, abandon and batch settlement](#receive-and-settlement-transactions) |
 | [`store::recovery`](../src/broker/store/recovery.rs) | [Lazy expiration, lease recovery and retry transitions](#recovery) |
+| [`store::delivery_pause`](../src/broker/store/delivery_pause.rs) | [Transactional delivery state and per-target clock](#upgrading-from-schema-19) |
 | [`store::dead_letters`](../src/broker/store/dead_letters.rs) | [Target-scoped terminal delivery reads](#dead-letter-queries) |
 | [`store::namespaces`](../src/broker/store/namespaces.rs) | [Namespace creation, existence and pagination](#resource-and-key-storage) |
 | [`store::resources`](../src/broker/store/resources.rs) | [Queues, topics, subscriptions and filters](#resource-and-key-storage) |
@@ -67,7 +68,7 @@ The active TTL index covers only available and leased deliveries with an expiry.
 
 ## Schema migrations
 
-The broker supports schema version **19**. All pending scripts, including the `PRAGMA user_version` update, run in one immediate transaction at startup. A version newer than the binary supports causes startup to fail.
+The broker supports schema version **20**. All pending scripts, including the `PRAGMA user_version` update, run in one immediate transaction at startup. A version newer than the binary supports causes startup to fail.
 
 | Migration | Schema change |
 | --- | --- |
@@ -90,10 +91,17 @@ The broker supports schema version **19**. All pending scripts, including the `P
 | 017 | First-run installation and local administration |
 | 018 | Scheduled delivery timestamps and consistency triggers |
 | 019 | Index for cross-namespace dead-letter ordering by failure time |
+| 020 | Per-target pause timeline and delivery clock offsets |
 
 SDK publishes over AMQP write their short-lived receipt in the same SQLite transaction as the publish. Receipts retain the original result, delivery count and publishing identity without storing payloads or credentials. Subsequent AMQP publishes through the SDK remove expired rows in bounded batches.
 
 Keep verified backups for upgrades. Restore from a compatible backup when reverting to a binary that cannot open the upgraded schema. [Upgrade procedure](operations.md#upgrade)
+
+### Upgrading from schema 19
+
+Take a consistent [backup](operations.md#backup-and-restore), then start the new broker on the same volume with the same authentication configuration. Migration 020 starts existing queues and subscriptions active with zero accumulated pause time. Existing deadlines, leases, receipts and audit rows keep their values. If you need to return to a binary that supports only schema 19, restore the pre-upgrade backup into a separate volume. That backup represents the state at the time it was created.
+
+The broker records each pause or resume and its audit event in one immediate transaction. It indexes periods by target and start time, so that a late lease recovery can determine how much active time had passed when the lease expired. The indexed delivery columns `available_at_unix_ms` and `message_expires_at_unix_ms` store target-clock deadlines after this migration. Each delivery keeps the offset from its publish time. Lease deadlines, audit times and original message timestamps use wall time. A state change updates the timeline without scanning or rewriting the backlog.
 
 ## Durability and crash recovery
 

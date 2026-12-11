@@ -167,6 +167,8 @@ pub(crate) enum ManagementPermission {
     QueueList,
     #[serde(rename = "queue:create")]
     QueueCreate,
+    #[serde(rename = "queue:pause")]
+    QueuePause,
     #[serde(rename = "topic:list")]
     TopicList,
     #[serde(rename = "topic:create")]
@@ -175,6 +177,8 @@ pub(crate) enum ManagementPermission {
     SubscriptionList,
     #[serde(rename = "subscription:create")]
     SubscriptionCreate,
+    #[serde(rename = "subscription:pause")]
+    SubscriptionPause,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]

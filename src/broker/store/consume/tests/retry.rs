@@ -863,20 +863,23 @@ fn optimized_recovery_preserves_delivery_semantics() {
         for (kind, name, subscription) in
             [("queue", "jobs", None), ("topic", "work", Some("audit"))]
         {
+            let mut values = vec![
+                rusqlite::types::Value::from("demo".to_owned()),
+                kind.to_owned().into(),
+                name.to_owned().into(),
+                subscription.map(str::to_owned).into(),
+                101_000_i64.into(),
+                (RECOVERY_BUDGET as i64).into(),
+            ];
+            if index == "deliveries_active_ttl" {
+                values.push(101_000_i64.into());
+            }
             let plan = conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap()
-                .query_map(
-                    params![
-                        "demo",
-                        kind,
-                        name,
-                        subscription,
-                        101_000,
-                        RECOVERY_BUDGET as i64
-                    ],
-                    |row| row.get::<_, String>(3),
-                )
+                .query_map(rusqlite::params_from_iter(values), |row| {
+                    row.get::<_, String>(3)
+                })
                 .unwrap()
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap();

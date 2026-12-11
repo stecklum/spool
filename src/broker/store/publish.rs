@@ -275,6 +275,9 @@ pub(super) fn insert_deliveries(
     let mut first = true;
     for target in targets {
         let (kind, name, subscription) = super::delivery_target_params(target);
+        let accepted_at_ms = super::system_time_to_unix_ms(inserted.accepted_at)?;
+        let offset =
+            super::delivery_pause::offset_at(connection, namespace, target, accepted_at_ms)?;
         statement
             .execute(params![
                 namespace.as_str(),
@@ -282,8 +285,9 @@ pub(super) fn insert_deliveries(
                 kind,
                 name,
                 subscription,
-                inserted.available_at_unix_ms,
-                inserted.expires_at_unix_ms,
+                inserted.available_at_unix_ms - offset,
+                inserted.expires_at_unix_ms.map(|expiry| expiry - offset),
+                offset,
             ])
             .map_err(StoreError::Publish)?;
         #[cfg(test)]

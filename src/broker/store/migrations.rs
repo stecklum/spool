@@ -26,6 +26,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     include_str!("migrations/017_local_installation.sql"),
     include_str!("migrations/018_scheduled_delivery.sql"),
     include_str!("migrations/019_dead_letter_time_index.sql"),
+    include_str!("migrations/020_delivery_pause.sql"),
 ];
 
 #[cfg(test)]

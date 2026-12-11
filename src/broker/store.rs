@@ -25,6 +25,7 @@ mod consume;
 #[cfg(test)]
 pub(super) mod crash_tests;
 mod dead_letters;
+pub(in crate::broker) mod delivery_pause;
 mod migrations;
 mod namespaces;
 mod publish;
@@ -600,7 +601,16 @@ fn insert_message_on(
     namespace: &EntityName,
     message: &NewMessage,
 ) -> Result<InsertedMessage, StoreError> {
-    let accepted_at_unix_ms = system_time_to_unix_ms(SystemTime::now())?;
+    insert_message_at(connection, namespace, message, SystemTime::now())
+}
+
+fn insert_message_at(
+    connection: &Connection,
+    namespace: &EntityName,
+    message: &NewMessage,
+    now: SystemTime,
+) -> Result<InsertedMessage, StoreError> {
+    let accepted_at_unix_ms = system_time_to_unix_ms(now)?;
     let accepted_at = unix_ms_to_system_time(accepted_at_unix_ms)?;
     let ttl_ms = message
         .ttl()

@@ -184,7 +184,7 @@ scope = "namespace"
 namespace = "demo"
 ```
 
-Apply the policy on the control socket. Sign in at `https://spool-ops.example.net/admin/` and verify a publish, receive and settlement on the data origin before giving clients access. A provisioner can use its management token to send `POST /v1/namespaces/demo/queues` to the management origin. The management API authorizes queue, topic and subscription list and create separately. Namespace setup, policy and key lifecycle management are available through the local control path or applicable console views.
+Apply the policy on the control socket. Sign in at `https://spool-ops.example.net/admin/` and verify a publish, receive and settlement on the data origin before giving clients access. A provisioner can use its management token to send `POST /v1/namespaces/demo/queues` to the management origin. The management API authorizes queue, topic and subscription list and create separately. Grant `queue:pause` or `subscription:pause` to an automation that manages delivery for those targets in its namespace. Use the corresponding list permission to read delivery state. Namespace setup, policy and key lifecycle management are available through the local control path or applicable console views.
 
 A namespace-scoped console role sees the resources and delivery information in its assigned namespaces. Broker-wide telemetry and diagnostics require a broker-scoped role. Use the socket to change console grants. Publishing a new policy revision ends existing console sessions and live streams, so operators sign in again under the new grants.
 

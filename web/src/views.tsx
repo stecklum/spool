@@ -1,11 +1,11 @@
 import { lazy, Suspense, useEffect, useMemo, useReducer, useRef, useState, type FormEvent } from 'react'
-import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Box, ChevronRight, Clock3, Copy, Gauge, GitBranch, Layers3, ListTodo, Plus, Radio, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Trash2, TriangleAlert } from 'lucide-react'
+import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Box, ChevronRight, Clock3, Copy, Gauge, GitBranch, Layers3, ListTodo, Pause, Play, Plus, Radio, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Trash2, TriangleAlert } from 'lucide-react'
 import { activity, amqpPublishOutcomes, backlog, deliveryEligibility, deliveryProblems, httpTraffic, latency, messageActivity, operationalFailures, pollingTraffic, receiveOutcomes, settlements, throughput, waitLatency } from './series'
 import { overviewSeries, type OverviewHistory } from './overview-series'
 import { createMessageViewState, followsFirstPage, messageViewReducer, summarizeRedrive, type RedriveResult } from './message-view-state'
 import { Button, Empty, Field, LiveStatus, Metric, Modal, Notice, Pager, Refresh, Status } from './components'
 import {
-  type History, type Item, type Kind, type Message,
+  type DeliveryState as ResourceDeliveryState, type History, type Item, type Kind, type Message,
   type Page, type Point, type Resource, type Scope,
   canAccess, namespacesWithRole, useLoad, useLive, useRefreshInterval, path, request, scopeFor, timestamp, number, type Auth,
 } from './api'
@@ -281,6 +281,7 @@ function ResourceCatalog({ kind, auth, namespace }: { kind: Kind; auth: Auth; na
       {list.loading ? <Empty text="Loading resources…" /> : list.data?.items.length ? <div className="table-wrap">
         <table><thead><tr><th>Name</th>{kind !== 'namespace' && <th>Namespace</th>}
           {kind === 'subscription' && <><th>Topic</th><th>Filters</th></>}
+          {isDeliveryTarget(kind) && <th>Delivery</th>}
           <th>Pending</th><th>Dead letters</th><th>Actions</th></tr></thead>
           <tbody>{list.data.items.map(resource => {
             const url = resource.kind === 'namespace' ? resourceLink('queue', resource.name)
@@ -290,6 +291,8 @@ function ResourceCatalog({ kind, auth, namespace }: { kind: Kind; auth: Auth; na
               <td><a className="table-link" href={url}><ResourceIcon size={16} aria-hidden />{resource.name}</a></td>
               {kind !== 'namespace' && <td className="mono">{resource.namespace}</td>}
               {kind === 'subscription' && <><td>{resource.topic}</td><td>{resource.filters.join(', ')}</td></>}
+              {isDeliveryTarget(kind) && <td>{resource.deliveryState
+                ? <TargetDeliveryBadge paused={resource.deliveryState.paused} /> : '—'}</td>}
               <td>{resource.counts ? number.format(resource.counts.pending) : '—'}</td>
               <td>{resource.counts ? number.format(resource.counts.deadLettered) : '—'}</td>
               <td><div className="row-actions">
@@ -367,6 +370,82 @@ function ResourceEditor({ resource, mode, auth, close, saved }: { resource: Reso
 const pendingAge = [{ key: 'oldestMs', label: 'Oldest pending (ms)' }]
 const readyAge = { key: 'oldestReadyAgeMs', label: 'Oldest ready (ms)' }
 
+function isDeliveryTarget(kind: Kind) {
+  return kind === 'queue' || kind === 'subscription'
+}
+
+function TargetDeliveryBadge({ paused }: { paused: boolean }) {
+  return <Status value={paused ? 'paused' : 'active'} label={paused ? 'Paused' : 'Active'} />
+}
+
+function DeliveryControl({ resource, auth, live }: { resource: Resource; auth: Auth; live: Live }) {
+  const route = path('/resources/delivery-state', {
+    kind: resource.kind, namespace: resource.namespace, name: resource.name, topic: resource.topic,
+  })
+  const liveState = live.status === 'live' && live.sample?.deliveryState ? live.sample.deliveryState : undefined
+  const fallback = useLoad<ResourceDeliveryState>(liveState ? null : route)
+  useRefreshInterval(fallback.refresh, 10_000, !liveState)
+  const [confirmed, setConfirmed] = useState<{ state: ResourceDeliveryState; sampleTime?: number }>()
+  const [pending, setPending] = useState<boolean>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const canWrite = canAccess(auth, 'admin', resource.namespace)
+  const current = confirmed && (liveState ? live.sample?.targetAtMs === confirmed.sampleTime : fallback.refreshing || fallback.loading)
+    ? confirmed.state : liveState ?? fallback.data
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    if (busy || pending === undefined) return
+    setBusy(true)
+    setError('')
+    try {
+      const updated = await request<ResourceDeliveryState>(route, 'PUT', { paused: pending }, auth.csrf)
+      setConfirmed({ state: updated, sampleTime: live.sample?.targetAtMs })
+      setNotice(updated.paused ? 'Delivery paused.' : 'Delivery resumed.')
+      setPending(undefined)
+      fallback.refresh()
+    } catch (error) {
+      setError((error as Error).message)
+      fallback.refresh()
+    } finally { setBusy(false) }
+  }
+
+  return <>
+    <section className="scope-banner delivery-control" aria-label="Delivery control">
+      <div>
+        <div className="delivery-control-title"><strong>Delivery</strong>
+          {current ? <TargetDeliveryBadge paused={current.paused} />
+            : <span>{fallback.loading ? 'Checking status…' : 'Status unavailable'}</span>}
+        </div>
+        {current?.paused && <p>Paused since {timestamp(current.pausedSinceMs)}. Publishing and settlement of valid leases continue.</p>}
+        {!liveState && fallback.error && <p>{fallback.error}</p>}
+      </div>
+      {current && canWrite && <Button disabled={!liveState && !!fallback.error} onClick={() => {
+        setError('')
+        setNotice('')
+        setPending(!current.paused)
+      }}>{current.paused ? <Play size={16} aria-hidden /> : <Pause size={16} aria-hidden />}
+        {current.paused ? 'Resume delivery' : 'Pause delivery'}
+      </Button>}
+    </section>
+    <Notice message={notice} success />
+    {pending !== undefined && <Modal title={pending ? 'Pause delivery' : 'Resume delivery'} busy={busy} close={() => setPending(undefined)}>
+      <form className="stack" onSubmit={submit}>
+        <p>{pending ? 'Pause' : 'Resume'} delivery for <strong>{resource.topic ? resource.topic + '/' : ''}{resource.name}</strong> in {resource.namespace}?</p>
+        <p>{pending
+          ? 'Consumers stop receiving new leases. Publishing continues, and consumers can settle leases that are still valid. TTL, scheduled deliveries and retry waits freeze until you resume.'
+          : 'Consumers can lease eligible deliveries again. TTL, scheduled deliveries and retry waits continue from where they paused.'}</p>
+        <Notice message={error} />
+        <div className="form-actions"><Button disabled={busy} onClick={() => setPending(undefined)}>Cancel</Button>
+          <Button type="submit" variant="primary" disabled={busy}>
+            {pending ? busy ? 'Pausing…' : 'Pause delivery' : busy ? 'Resuming…' : 'Resume delivery'}
+          </Button></div>
+      </form>
+    </Modal>}
+  </>
+}
+
 function ResourceDetail({ resource, auth, listNamespace }: { resource: Resource; auth: Auth; listNamespace: string }) {
   const scope = scopeFor(resource)
   const live = useLive(scope)
@@ -400,20 +479,24 @@ function ResourceDetail({ resource, auth, listNamespace }: { resource: Resource;
         </a>
       </div>
     </div>
+    {isDeliveryTarget(resource.kind) && <DeliveryControl resource={resource} auth={auth} live={live} />}
     <div className="metrics-grid metric-band" aria-label="Delivery totals">
       <Metric label="Pending" value={counts?.pending} icon={<Layers3 size={17} />} />
-      <Metric label="Ready" value={counts?.ready} icon={<Gauge size={17} />} />
+      <Metric label="Ready now" value={counts?.ready} icon={<Gauge size={17} />} />
       <Metric label="Stored as leased" value={counts?.leased} icon={<Clock3 size={17} />} />
       <Metric label="Dead letters" value={counts?.deadLettered} icon={<Radio size={17} />} />
     </div>
     <dl className="delivery-breakdown" aria-label="Delivery lifecycle totals">
       {resource.kind !== 'topic' && <>
+        {live.sample?.deliveryState?.paused && <div><dt>Ready after resume</dt><dd>{counts?.readyAfterResume == null
+          ? '—' : number.format(counts.readyAfterResume)}</dd></div>}
         <div><dt>Scheduled</dt><dd>{counts?.scheduled == null ? '—' : number.format(counts.scheduled)}</dd></div>
         <div><dt>Oldest ready</dt><dd>{counts?.oldestReadyAgeMs != null
           ? `${number.format(counts.oldestReadyAgeMs / 1000)} s`
           : counts?.ready === 0 ? 'No ready deliveries' : 'Unavailable'}</dd></div>
         <div><dt>Next scheduled</dt><dd>{counts?.nextScheduledAtMs != null
           ? <MessageTime value={counts.nextScheduledAtMs} />
+          : counts?.nextScheduledInMs != null ? <FrozenWait ms={counts.nextScheduledInMs} />
           : counts?.scheduled === 0 ? 'No scheduled deliveries' : 'Unavailable'}</dd></div>
       </>}
       {([['Delayed retry', 'retryDelayed'], ['Expired leases', 'expiredLeases'], ['TTL due', 'ttlDue'], ['Completed', 'completed']] as const)
@@ -441,7 +524,7 @@ function ResourceDetail({ resource, auth, listNamespace }: { resource: Resource;
           : 'Pending age starts at acceptance. Ready age starts when a delivery becomes eligible.'}
           series={resource.kind === 'topic' ? pendingAge : [...pendingAge, readyAge]} {...series} cadence={series.cadence ?? 15000} />
         {resource.kind !== 'topic' && <Chart title="Delivery availability"
-          description="Deliveries eligible now, scheduled for later or waiting for retry"
+          description="Ready now, ready after resume, scheduled or waiting for retry"
           series={deliveryEligibility} {...series} cadence={series.cadence ?? 15000} />}
       </div></Suspense>
     </section>
@@ -474,7 +557,7 @@ export function DeadLetters({ auth, params }: { auth: Auth; params: URLSearchPar
 }
 
 const deliveryStates: Record<string, string> = {
-  ready: 'Ready now', scheduled: 'Scheduled', retry_delayed: 'Delayed retry', available: 'Stored as available', leased: 'Stored as leased',
+  ready: 'Ready now', paused: 'Ready after resume', scheduled: 'Scheduled', retry_delayed: 'Delayed retry', available: 'Stored as available', leased: 'Stored as leased',
   expired_lease: 'Expired lease', completed: 'Completed', dead_lettered: 'Dead lettered', ttl_due: 'TTL due',
   attempts_exhausted: 'Attempts exhausted',
 }
@@ -598,11 +681,13 @@ function Messages({ scope, auth, view, dead = false }: {
         <td><button className="table-link subject-link" onClick={() => showMessage(item)}>{item.subject}</button></td>
         {dead && <td className="mono">{item.namespace} / {item.target}{item.subscription && `/${item.subscription}`}</td>}
         <td><DeliveryState state={item.state} status={item.status} />
-          {item.status === 'scheduled' && <small>Scheduled for <MessageTime value={item.scheduledAtMs} /></small>}
-          {item.status === 'delayed' && <small>Retry at <MessageTime value={item.availableAtMs} /></small>}</td>
+          {(item.status === 'scheduled' || item.status === 'delayed') && <small>
+            {item.deliveryPaused && item.availableInMs != null ? <FrozenWait ms={item.availableInMs} />
+              : <>{item.status === 'scheduled' ? 'Scheduled for' : 'Retry at'} <MessageTime value={item.availableAtMs} /></>}
+          </small>}</td>
         <td>{item.attempt ?? item.deliveryCount ?? '—'}</td>
         <td>{timestamp(dead ? item.deadLetteredAtMs : item.acceptedAtMs)}
-          {!dead && item.status !== 'scheduled' && item.scheduledAtMs != null &&
+          {topic && item.scheduledAtMs != null &&
             <small>Scheduled for <MessageTime value={item.scheduledAtMs} /></small>}</td>
         {dead && <><td>{item.reason?.replaceAll('_', ' ')}</td>
           <td>{item.redriveMessageId ? <button className="table-link" onClick={() => showMessage({ messageId: item.redriveMessageId!,
@@ -649,6 +734,14 @@ const messageTimeFormat = new Intl.DateTimeFormat(undefined, {
   hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short',
 })
 
+function duration(ms: number) {
+  return ms < 60_000 ? `${number.format(ms / 1000)} s` : `${number.format(ms / 60_000)} min`
+}
+
+function FrozenWait({ ms }: { ms: number }) {
+  return <>{duration(ms)} after resume</>
+}
+
 function MessageTime({ value }: { value?: number | null }) {
   if (value == null) return <>—</>
   const time = new Date(value)
@@ -693,8 +786,8 @@ function MessageDialog({ item, auth, close }: { item: Pick<Item, 'messageId' | '
         <p>{message.namespace}{item.deliveryId && ` · Selected delivery #${item.deliveryId}`}</p></div></div>
       <dl className="definition message-definition">
         {Object.entries({ Accepted: <MessageTime value={message.acceptedAtMs} />,
-          'Scheduled for': message.scheduledAtMs != null ? <MessageTime value={message.scheduledAtMs} /> : null,
-          Expires: message.expiresAtMs != null ? <MessageTime value={message.expiresAtMs} /> : null,
+          'Original schedule': message.scheduledAtMs != null ? <MessageTime value={message.scheduledAtMs} /> : null,
+          'Original expiry': message.expiresAtMs != null ? <MessageTime value={message.expiresAtMs} /> : null,
           'TTL (ms)': message.ttlMs, 'Content type': message.contentType,
           Correlation: message.correlationId, Deduplication: message.deduplicationKey }).filter(([, value]) => value != null)
           .map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
@@ -727,8 +820,12 @@ function MessageDialog({ item, auth, close }: { item: Pick<Item, 'messageId' | '
             <td className="mono">#{delivery.id}</td><td>{delivery.target}{delivery.subscription ? '/' + delivery.subscription : ''}</td>
             <td><DeliveryState state={delivery.state} status={delivery.removedAtMs ? 'removed_after_redrive' : delivery.status} />
               {delivery.reason && <small>{delivery.reason.replaceAll('_', ' ')}</small>}</td><td>{delivery.attempt}</td>
-            <td>{delivery.state === 'available' && <div>{delivery.status === 'scheduled' ? 'Scheduled for'
-              : delivery.status === 'delayed' ? 'Retry at' : 'Available since'} <MessageTime value={delivery.availableAtMs} /></div>}
+            <td>{(delivery.status === 'scheduled' || delivery.status === 'delayed') && delivery.availableInMs != null
+              && <div><FrozenWait ms={delivery.availableInMs} /></div>}
+              {delivery.availableAtMs != null && <div>{delivery.status === 'scheduled' ? 'Scheduled for'
+                : delivery.status === 'delayed' ? 'Retry at' : 'Available since'} <MessageTime value={delivery.availableAtMs} /></div>}
+              {delivery.deliveryPaused && delivery.ttlRemainingMs != null && <div>TTL remaining {duration(delivery.ttlRemainingMs)} (frozen)</div>}
+              {delivery.expiresAtMs != null && <div>TTL ends <MessageTime value={delivery.expiresAtMs} /></div>}
               {delivery.leaseExpiresAtMs != null && <div>Lease end {timestamp(delivery.leaseExpiresAtMs)}</div>}
               {delivery.completedAtMs != null && <div>Completed {timestamp(delivery.completedAtMs)}</div>}
               {delivery.deadLetteredAtMs != null && <div>Dead-lettered {timestamp(delivery.deadLetteredAtMs)}</div>}

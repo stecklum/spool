@@ -12,6 +12,7 @@ SPOOL keeps background jobs and application events in a durable queue while your
 | --- | --- |
 | **Move slow work out of a request** | Put report generation, imports, or notifications on a queue. Workers reserve jobs and acknowledge them after processing. |
 | **Send an event to multiple services** | Publish once to a topic. Each matching subscription receives its own delivery and tracks its own progress. |
+| **Pause consumers during maintenance** | Pause a queue or subscription while publishers continue. Scheduled deliveries, retry waits, and TTL resume with their remaining time. [Delivery pause](docs/messaging.md#pause-delivery) |
 | **Retry when a response goes missing** | Publish again with the same deduplication key and content to recover the original receipt. |
 | **Deliver to an existing HTTP service** | Bind a queue or subscription to the built-in webhook worker. The receiver gets the original payload and a stable idempotency key. |
 

@@ -1200,7 +1200,10 @@ fn migration_011_preserves_schema_ten_data_and_reopens() {
     let path = dir.path().join("spool.db");
     let db = version_ten_delivery_database(&path);
     assert_database_integrity(&db, 10);
-    let deliveries = "SELECT * FROM deliveries ORDER BY id";
+    let deliveries = "SELECT id, namespace, message_id, target_kind, target_name, subscription_name,
+        queue_name, state, attempt_count, available_at_unix_ms, lease_token, lease_expires_at_unix_ms,
+        completed_at_unix_ms, dead_lettered_at_unix_ms, dead_letter_reason, lease_owner_application,
+        message_expires_at_unix_ms FROM deliveries ORDER BY id";
     let before = broker_data_snapshot(&db);
     let deliveries_before = snapshot_rows(&db, deliveries);
     drop(db);
@@ -1224,7 +1227,10 @@ fn migration_012_preserves_existing_broker_data_and_adds_administration() {
         .unwrap();
     db.pragma_update(None, "user_version", 11).unwrap();
     let before = broker_data_snapshot(&db);
-    let deliveries = "SELECT * FROM deliveries ORDER BY id";
+    let deliveries = "SELECT id, namespace, message_id, target_kind, target_name, subscription_name,
+        queue_name, state, attempt_count, available_at_unix_ms, lease_token, lease_expires_at_unix_ms,
+        completed_at_unix_ms, dead_lettered_at_unix_ms, dead_letter_reason, lease_owner_application,
+        message_expires_at_unix_ms FROM deliveries ORDER BY id";
     let deliveries_before = snapshot_rows(&db, deliveries);
     drop(db);
 
@@ -1323,6 +1329,50 @@ fn migration_18_preserves_schema_17_messages_leases_and_receipts() {
     assert_eq!(message.message().scheduled_at_unix_ms(), None);
     crate::broker::crash_support::assert_database_integrity(
         &upgraded.connection,
+        LATEST_SCHEMA_VERSION,
+    );
+}
+
+#[test]
+fn migration_020_starts_existing_targets_active_and_preserves_delivery_deadlines() {
+    use crate::broker::{delivery::DeliveryTarget, security::authorization::ConsumerAccess};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("broker.db");
+    let connection = database_at_version(&path, 19);
+    connection.execute_batch(
+        "INSERT INTO namespaces(name) VALUES ('demo');
+         INSERT INTO queues(namespace,name) VALUES ('demo','jobs');
+         INSERT INTO messages(namespace,target_kind,target_name,subject,content_type,payload,
+             headers_json,accepted_at_unix_ms,scheduled_at_unix_ms,ttl_ms,acceptance_expires_at_unix_ms)
+         VALUES ('demo','queue','jobs','jobs.test','text/plain',X'00','[]',10000,15000,5000,15000);
+         INSERT INTO deliveries(namespace,message_id,target_kind,target_name,state,attempt_count,
+             available_at_unix_ms,message_expires_at_unix_ms)
+         VALUES ('demo',1,'queue','jobs','available',0,15000,20000);"
+    ).unwrap();
+    let before = broker_data_snapshot(&connection);
+    drop(connection);
+
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    assert_eq!(broker_data_snapshot(&store.connection), before);
+    let namespace = "demo".parse().unwrap();
+    let target = DeliveryTarget::Queue("jobs".parse().unwrap());
+    assert!(!store.delivery_state(&namespace, &target).unwrap().paused);
+    let at = |ms| std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms);
+    let early = store
+        .receive_batch_with_clock(&ConsumerAccess::Trusted, &namespace, &target, 1, || {
+            at(14_999)
+        })
+        .unwrap();
+    assert_eq!(early.next_wakeup_at_unix_ms, Some(15_000));
+    let due = store
+        .receive_batch_with_clock(&ConsumerAccess::Trusted, &namespace, &target, 1, || {
+            at(15_000)
+        })
+        .unwrap();
+    assert_eq!(due.deliveries[0].lease().expires_at(), at(20_000));
+    crate::broker::crash_support::assert_database_integrity(
+        &store.connection,
         LATEST_SCHEMA_VERSION,
     );
 }

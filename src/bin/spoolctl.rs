@@ -26,8 +26,10 @@ Commands:
   admin reset-password
   namespace create NAME
   queue create --namespace NAMESPACE NAME
+  queue {status|pause|resume} --namespace NAMESPACE NAME
   topic create --namespace NAMESPACE NAME
   subscription create --namespace NAMESPACE --topic TOPIC NAME [--filter PATTERN]...
+  subscription {status|pause|resume} --namespace NAMESPACE --topic TOPIC NAME
   policy apply --file FILE [--expected-revision REVISION]
   policy status
   api-key issue --namespace NAMESPACE --application NAME --ttl DURATION --secret-out FILE
@@ -110,7 +112,7 @@ async fn run() -> io::Result<()> {
             }
             println!("{id}");
         }
-        list @ Response::Keys { .. } => {
+        list @ (Response::Keys { .. } | Response::DeliveryState { .. }) => {
             println!(
                 "{}",
                 serde_json::to_string(&list).map_err(io::Error::other)?
@@ -119,6 +121,21 @@ async fn run() -> io::Result<()> {
         Response::Error { message } => return Err(io::Error::other(message)),
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn delivery_state_command(
+    action: &str,
+    namespace: &str,
+    name: &str,
+    topic: Option<&str>,
+) -> Command {
+    Command::DeliveryState {
+        namespace: namespace.to_owned(),
+        name: name.to_owned(),
+        topic: topic.map(str::to_owned),
+        paused: (action != "status").then_some(action == "pause"),
+    }
 }
 
 #[cfg(unix)]
@@ -169,6 +186,25 @@ fn parse(args: &[&str]) -> io::Result<(Command, Option<SecretOutput>)> {
                 subscription: subscription.to_owned(),
                 filters: filters(filter_args)?,
             },
+            None,
+        ),
+        [
+            "queue",
+            action @ ("status" | "pause" | "resume"),
+            "--namespace",
+            namespace,
+            name,
+        ] => (delivery_state_command(action, namespace, name, None), None),
+        [
+            "subscription",
+            action @ ("status" | "pause" | "resume"),
+            "--namespace",
+            namespace,
+            "--topic",
+            topic,
+            name,
+        ] => (
+            delivery_state_command(action, namespace, name, Some(topic)),
             None,
         ),
         ["policy", "apply", "--file", path] => (

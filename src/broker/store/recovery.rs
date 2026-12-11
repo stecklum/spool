@@ -8,7 +8,11 @@ use crate::broker::{
     retry::{FailureDecision, MAX_ATTEMPTS, after_failure},
 };
 
-use super::{StoreError, delivery_id_from_sql, delivery_target_params};
+use super::{
+    StoreError, delivery_id_from_sql,
+    delivery_pause::{TargetClock, offset_at},
+    delivery_target_params,
+};
 
 const SELECT_ABANDON_CANDIDATE: &str = include_str!("scripts/select_abandon_candidate.sql");
 const SELECT_EXPIRED_QUEUE: &str = include_str!("scripts/select_expired_queue.sql");
@@ -78,12 +82,17 @@ pub(super) fn abandon_on(
     namespace: &EntityName,
     id: i64,
     token: LeaseToken,
-    now_ms: i64,
+    clock: TargetClock,
 ) -> Result<RecoveryDelta, StoreError> {
     let candidate = tx
         .query_row(
             SELECT_ABANDON_CANDIDATE,
-            params![namespace.as_str(), id, token.as_bytes().as_slice(), now_ms],
+            params![
+                namespace.as_str(),
+                id,
+                token.as_bytes().as_slice(),
+                clock.wall_ms
+            ],
             FailureCandidate::from_row,
         )
         .optional()
@@ -94,8 +103,8 @@ pub(super) fn abandon_on(
         tx,
         namespace,
         &candidate,
-        now_ms,
-        now_ms,
+        clock.logical_ms(),
+        clock.wall_ms,
         StoreError::Abandon,
     )?;
     let mut delta = RecoveryDelta::default();
@@ -138,11 +147,13 @@ pub(super) fn recover_expired_on(
     };
     let mut delta = RecoveryDelta::default();
     for candidate in candidates {
+        let failed_at_ms = candidate.lease_expires_at_unix_ms;
+        let logical_failure = failed_at_ms - offset_at(tx, namespace, target, failed_at_ms)?;
         delta.record(transition_failed_on(
             tx,
             namespace,
             &candidate,
-            candidate.lease_expires_at_unix_ms,
+            logical_failure,
             now_ms,
             StoreError::Receive,
         )?);
@@ -154,7 +165,7 @@ pub(super) fn expire_deliveries_on(
     tx: &Transaction<'_>,
     namespace: &EntityName,
     target: &DeliveryTarget,
-    now_ms: i64,
+    clock: TargetClock,
     budget: usize,
 ) -> Result<usize, StoreError> {
     let (kind, name, subscription) = delivery_target_params(target);
@@ -165,8 +176,9 @@ pub(super) fn expire_deliveries_on(
             kind,
             name,
             subscription,
-            now_ms,
-            budget as i64
+            clock.wall_ms,
+            budget as i64,
+            clock.logical_ms()
         ],
     )
     .map_err(StoreError::Receive)

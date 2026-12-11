@@ -41,6 +41,12 @@ pub(super) enum Command {
         subscription: String,
         filters: Vec<String>,
     },
+    DeliveryState {
+        namespace: String,
+        name: String,
+        topic: Option<String>,
+        paused: Option<bool>,
+    },
     ApplyPolicy {
         document: String,
         expected_revision: Option<i64>,
@@ -70,6 +76,11 @@ pub(super) enum Response {
     Done,
     LocalAdminCode {
         code: String,
+    },
+    DeliveryState {
+        paused: bool,
+        #[serde(rename = "pausedSinceMs")]
+        paused_since_ms: Option<i64>,
     },
     PolicyRevision {
         revision: i64,

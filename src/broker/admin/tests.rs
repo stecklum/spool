@@ -483,7 +483,7 @@ async fn administration_roles_inspection_redrive_and_revisions() {
         assert_eq!(
             db.query_row(
                 include_str!("../store/scripts/select_target_statistics.sql"),
-                rusqlite::params!["demo", "topic", "events", sub, 2000],
+                rusqlite::params!["demo", "topic", "events", sub, 2000, 2000],
                 |row| row.get::<_, i64>(6)
             )
             .unwrap(),
@@ -803,7 +803,8 @@ namespace = "demo"
                 *row,
                 json!({
                     "kind": "queue", "namespace": "demo", "name": format!("jobs-{index:03}"),
-                    "topic": null, "filters": [], "counts": { "pending": 0, "deadLettered": 0 }
+                    "topic": null, "filters": [], "counts": { "pending": 0, "deadLettered": 0 },
+                    "deliveryState": { "paused": false, "pausedSinceMs": null }
                 })
             );
         }

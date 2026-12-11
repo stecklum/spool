@@ -50,7 +50,7 @@ The example assumes the queue and application exist. [Provision them in the quic
 
 ## Administration endpoints
 
-In the [federated profile](auth-profiles.md#federated-setup), send a token for the management audience to the management origin. A management binding grants specific list and create actions on queues, topics and subscriptions in its namespace. Use the private control socket for namespace provisioning, policy and application keys. Paths are relative to `/v1`.
+In the [federated profile](auth-profiles.md#federated-setup), send a token for the management audience to the management origin. A management binding grants specific list, create and delivery-state actions on queues, topics and subscriptions in its namespace. Use the private control socket for namespace provisioning, policy and application keys. Paths are relative to `/v1`.
 
 | Method and path | Request or query | Success |
 | --- | --- | --- |
@@ -60,6 +60,12 @@ In the [federated profile](auth-profiles.md#federated-setup), send a token for t
 | `GET /namespaces/{namespace}/topics` | Optional `limit` and `after`. | 200 name page. |
 | `POST /namespaces/{namespace}/topics/{topic}/subscriptions` | `{"name":"audit","filters":["orders.*"]}` | 201 with `name` and `filters`. |
 | `GET /namespaces/{namespace}/topics/{topic}/subscriptions` | Path namespace and topic. | 200 with `subscriptions`. |
+| `GET /namespaces/{namespace}/queues/{queue}/delivery-state` | Requires `queue:list`. | 200 with delivery state. |
+| `PUT /namespaces/{namespace}/queues/{queue}/delivery-state` | `{"paused":true}` or `{"paused":false}`. Requires `queue:pause`. | 200 with delivery state. |
+| `GET /namespaces/{namespace}/topics/{topic}/subscriptions/{subscription}/delivery-state` | Requires `subscription:list`. | 200 with delivery state. |
+| `PUT /namespaces/{namespace}/topics/{topic}/subscriptions/{subscription}/delivery-state` | `{"paused":true}` or `{"paused":false}`. Requires `subscription:pause`. | 200 with delivery state. |
+
+Delivery state contains `paused` and `pausedSinceMs` (Unix milliseconds, or null while active). Pause and resume are idempotent and available on the management listener using a token for the configured management audience.
 
 Pages return `items` and `nextAfter`. The page limit defaults to 50 and accepts 1–100. Feed the exact `nextAfter` value into the next request's `after` parameter until it is null.
 

@@ -24,7 +24,7 @@ use crate::broker::security::{ApiKeyId, ApiKeyIdentity, ApiKeyInfo, IssuedApiKey
 
 use super::{
     ReceiveBatchResult, SqliteMessageStore, StoreError, administration::Audit,
-    consume::validate_receive_limit, system_time_to_unix_ms,
+    consume::validate_receive_limit, delivery_pause::DeliveryState, system_time_to_unix_ms,
 };
 
 #[cfg(test)]
@@ -391,6 +391,48 @@ impl MessageStoreHandle {
                 .map(|()| ((), false))
         })
         .await
+    }
+
+    pub(in crate::broker) async fn delivery_state(
+        &self,
+        namespace: EntityName,
+        target: DeliveryTarget,
+    ) -> Result<DeliveryState, StoreError> {
+        self.administer(move |store| {
+            store
+                .delivery_state(&namespace, &target)
+                .map(|state| (state, false))
+        })
+        .await
+    }
+
+    pub(in crate::broker) async fn set_delivery_state(
+        &self,
+        namespace: EntityName,
+        target: DeliveryTarget,
+        paused: bool,
+        actor: String,
+    ) -> Result<DeliveryState, StoreError> {
+        let resource = match &target {
+            DeliveryTarget::Queue(name) => format!("queue:{}", name.as_str()),
+            DeliveryTarget::Subscription {
+                topic,
+                subscription,
+            } => {
+                format!("subscription:{}/{}", topic.as_str(), subscription.as_str())
+            }
+        };
+        let audit = Audit {
+            actor,
+            action: if paused {
+                "delivery.pause"
+            } else {
+                "delivery.resume"
+            },
+            target: format!("{}/{}", namespace.as_str(), resource),
+        };
+        self.administer(move |store| store.set_delivery_state(&namespace, &target, paused, &audit))
+            .await
     }
 
     pub(in crate::broker) async fn administer<T: Send + 'static>(

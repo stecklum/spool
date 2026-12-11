@@ -1,6 +1,8 @@
 use rusqlite::{Connection, ErrorCode, params};
 use serde::Serialize;
 
+use crate::broker::store::delivery_pause::{DeliveryState, read_delivery_state};
+
 use super::{
     super::{CatalogQuery, ResourceKind, now_ms},
     Scope,
@@ -17,6 +19,7 @@ pub(in crate::broker::admin) struct CatalogPage {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct CatalogItem {
     kind: &'static str,
     namespace: String,
@@ -25,6 +28,8 @@ struct CatalogItem {
     filters: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     counts: Option<CatalogCounts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivery_state: Option<DeliveryState>,
     #[serde(skip)]
     cursor: String,
 }
@@ -84,6 +89,7 @@ pub(in crate::broker::admin) fn read(
                     cursor: row.get(3)?,
                     filters: Vec::new(),
                     counts: None,
+                    delivery_state: None,
                 })
             },
         )?
@@ -108,6 +114,26 @@ pub(in crate::broker::admin) fn read(
                 })?
                 .collect::<rusqlite::Result<_>>()?;
         }
+    }
+
+    for item in &mut items {
+        item.delivery_state = match query.kind {
+            ResourceKind::Queue => Some(read_delivery_state(
+                &tx,
+                &item.namespace,
+                "queue",
+                &item.name,
+                None,
+            )?),
+            ResourceKind::Subscription => item
+                .topic
+                .as_deref()
+                .map(|topic| {
+                    read_delivery_state(&tx, &item.namespace, "topic", topic, Some(&item.name))
+                })
+                .transpose()?,
+            _ => None,
+        };
     }
 
     let mut sampled_at_ms = None;
