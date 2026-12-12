@@ -100,7 +100,7 @@ Keep verified backups for upgrades. Restore from a compatible backup when revert
 
 ### Upgrading from schema 20
 
-Back up the volume before starting the new broker. Migration 021 creates an empty policy table and rebuilds two message-ID indexes to cover the full delivery and deduplication foreign keys. This keeps deletion checks scoped to one message. Allow extra startup time and free space for the index rebuild on large volumes. Existing namespaces keep all history and automatic cleanup stays off until explicitly enabled. Deleting a namespace also drops its policy. The [retention worker](operations.md#automatic-cleanup) stores each scan checkpoint in the same transaction as the deletions. A downgrade requires a compatible pre-upgrade backup.
+Back up the volume before starting the new broker. Migration 021 creates a disabled policy for each existing namespace and rebuilds two message-ID indexes to cover the full delivery and deduplication foreign keys. This keeps deletion checks scoped to one message. Allow extra startup time and free space for the index rebuild on large volumes. Existing namespaces keep all history and automatic cleanup stays off until explicitly enabled. Deleting a namespace drops its policy. Each new namespace and policy change receives a fresh revision from a database-wide sequence, so reusing a name invalidates earlier edits. The [retention worker](operations.md#automatic-cleanup) stores each scan checkpoint in the same transaction as the deletions. A downgrade requires a compatible pre-upgrade backup.
 
 ### Upgrading from schema 19
 

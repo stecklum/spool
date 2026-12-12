@@ -251,6 +251,19 @@ test('administer resources, inspect live deliveries and apply configuration', as
     await page.getByLabel('After message ID').fill('1')
     await expect(page.getByText('Inputs changed. Run a new preview to use these settings.')).toBeVisible()
 
+    // Simulate a replaced preview. Let the real broker reject its stale token.
+    await page.route('**/admin/api/v1/retention', async route => {
+      const response = await route.fetch()
+      await route.fulfill({ response, json: { ...await response.json(), previewToken: 'stale', eligibleMessages: 1 } })
+    }, { times: 1 })
+    await page.getByRole('button', { name: 'Preview', exact: true }).click()
+    await page.getByRole('button', { name: 'Apply prune' }).click()
+    const conflict = page.waitForResponse(response => response.url().endsWith('/admin/api/v1/retention'))
+    await page.getByRole('button', { name: 'Delete eligible messages' }).click()
+    expect((await conflict).status()).toBe(409)
+    await expect(page.getByText('The deletion set changed. Run a new preview.')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Apply prune' })).toHaveCount(0)
+
     const expires: number[] = []
     for (const suffix of ['first', 'second']) {
       const dying = await request.post(broker + '/v1/namespaces/demo/publish', {

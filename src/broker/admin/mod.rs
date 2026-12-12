@@ -1347,6 +1347,7 @@ struct Prune {
     after_message_id: String,
     scan_limit: usize,
     dry_run: bool,
+    preview_token: Option<String>,
 }
 async fn prune(
     State(state): State<Console>,
@@ -1364,6 +1365,7 @@ async fn prune(
         .namespace
         .parse()
         .map_err(|_| AdminError::Invalid("Invalid namespace."))?;
+    let missing_preview = !input.dry_run && input.preview_token.is_none();
     let options = PruneOptions {
         completed_before_unix_ms: input.completed_before_unix_ms,
         after_message_id: input
@@ -1372,6 +1374,7 @@ async fn prune(
             .map_err(|_| AdminError::Invalid("Invalid message ID."))?,
         scan_limit: input.scan_limit,
         dry_run: input.dry_run,
+        preview_token: input.preview_token,
     };
     let audit = make_audit(
         &actor,
@@ -1391,7 +1394,16 @@ async fn prune(
                 .prune_audited(&namespace, options, Some(&audit))
                 .map(|pruned| (pruned, false))
         })
-        .await?;
+        .await
+        .map_err(|error| match error {
+            StoreError::AdminConflict => {
+                AdminError::Conflict("The deletion set changed. Run a new preview.")
+            }
+            StoreError::InvalidPrune if missing_preview => {
+                AdminError::Invalid("Run a preview before applying retention.")
+            }
+            error => error.into(),
+        })?;
     serde_json::to_value(result)
         .map(Json)
         .map_err(|_| AdminError::Unavailable)

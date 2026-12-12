@@ -541,6 +541,8 @@ pub(super) async fn retention_worker(store: MessageStoreHandle, shutdown: Cancel
             result = store.retention_tick() => {
                 // Namespace failures have their own durable retry deadline. Only
                 // back off globally when even scheduling or recording one fails.
+                // Skipped ticks give no evidence of recovery.
+                let Some(result) = result else { continue };
                 if result.is_err() {
                     tracing::warn!("broker retention scheduler failed");
                     seconds = (seconds * 2).min(300);

@@ -42,8 +42,8 @@ export function AutomaticRetention({ auth }: { auth: Auth }) {
               <div><dt>Deliveries deleted</dt><dd>{number.format(policy.deletedDeliveries)}</dd></div>
             </dl>
             {policy.lastDeletionMs != null && <p className="sample-time">Last deletion {timestamp(policy.lastDeletionMs)}</p>}
-            {enabled && policy.nextRunMs == null && !lastError && <p className="sample-time">Waiting for the next scan</p>}
-            {enabled && policy.nextRunMs != null && <p className="sample-time">{cutoffMs != null ? 'Current scan' : 'Last scan'} · {number.format(policy.scanned)} checked
+            {enabled && policy.lastScanMs == null && cutoffMs == null && !lastError && <p className="sample-time">Waiting for the next scan</p>}
+            {enabled && (policy.lastScanMs != null || cutoffMs != null) && <p className="sample-time">{cutoffMs != null ? 'Current scan' : 'Last scan'} · {number.format(policy.scanned)} checked
               {cutoffMs != null && <> · Cutoff {timestamp(cutoffMs)}</>}
               {policy.nextRunMs != null && cutoffMs == null && !lastError && <> · Next eligible {timestamp(policy.nextRunMs)}</>}</p>}
             {policy.oversized > 0 && <p className="form-error">{policy.oversized} fan-outs skipped (over 1,000 deliveries each).</p>}

@@ -583,6 +583,7 @@ pub(super) struct PruneRequest {
     after_message_id: String,
     scan_limit: usize,
     pub(super) dry_run: bool,
+    preview_token: Option<String>,
 }
 
 impl TryFrom<PruneRequest> for crate::broker::store::retention::PruneOptions {
@@ -600,6 +601,7 @@ impl TryFrom<PruneRequest> for crate::broker::store::retention::PruneOptions {
             after_message_id: cursor.parse().map_err(|_| ApiError::InvalidRequest)?,
             scan_limit: request.scan_limit,
             dry_run: request.dry_run,
+            preview_token: request.preview_token,
         })
     }
 }
