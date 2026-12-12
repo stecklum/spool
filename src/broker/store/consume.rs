@@ -11,7 +11,6 @@ use crate::broker::{
         LeaseToken, LeasedDelivery,
     },
     message::EntityName,
-    retry::MAX_ATTEMPTS,
     security::authorization::ConsumerAccess,
 };
 
@@ -358,7 +357,7 @@ impl SqliteMessageStore {
         let remaining = RECOVERY_BUDGET - ttl_expired;
         let mut delta = recover_expired_on(&tx, namespace, target, now_ms, remaining)?;
         delta.ttl_expired = ttl_expired;
-        let remaining = remaining - delta.max_attempts - delta.retries_scheduled;
+        let remaining = remaining - delta.max_attempts - delta.retry_count();
         let exhausted = dead_letter_exhausted_on(&tx, namespace, target, now_ms, remaining)?;
         delta.max_attempts += exhausted;
         // Finish the due transitions before choosing deliveries in retry-time order.
@@ -424,6 +423,7 @@ pub(super) fn validate_receive_limit(limit: usize) -> Result<(), StoreError> {
 struct ReceiveCandidate {
     id: i64,
     attempt_count: i64,
+    max_attempts: i64,
     message: Option<Result<RawStoredMessage, StoreError>>,
     logical_expiration_ms: Option<i64>,
 }
@@ -441,6 +441,7 @@ impl ReceiveCandidate {
         Ok(Self {
             id: row.get("delivery_id")?,
             attempt_count: row.get("attempt_count")?,
+            max_attempts: row.get("retry_max_attempts")?,
             message,
             logical_expiration_ms: row.get("delivery_expiration_ms")?,
         })
@@ -517,7 +518,6 @@ fn next_wakeup_at(
             name,
             subscription,
             clock.wall_ms,
-            MAX_ATTEMPTS as i64,
             clock.logical_ms(),
             clock.offset_ms,
         ],
@@ -540,7 +540,7 @@ fn reserve_delivery(
         .message
         .ok_or_else(|| StoreError::invalid_stored_data("deliveries.message_id", None))?;
     let invalid_attempt = || StoreError::invalid_stored_data("deliveries.attempt_count", None);
-    if !(0..MAX_ATTEMPTS as i64).contains(&candidate.attempt_count) {
+    if !(0..candidate.max_attempts).contains(&candidate.attempt_count) {
         return Err(invalid_attempt());
     }
     let next_attempt = candidate

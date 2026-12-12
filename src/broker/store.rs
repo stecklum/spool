@@ -33,6 +33,7 @@ mod publish;
 mod recovery;
 mod resources;
 pub(super) mod retention;
+pub(super) mod retry_policy;
 pub(super) mod statistics;
 #[cfg(test)]
 mod tests;

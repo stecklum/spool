@@ -342,22 +342,50 @@ async fn execute(
                     .map_err(|_| "Could not encode retention status.")?,
             })
         }
+        Command::RetryPolicy {
+            namespace,
+            name,
+            topic,
+            action,
+        } => {
+            use protocol::RetryAction;
+            let namespace = entity(&namespace)?;
+            let target = control_target(&name, topic)?;
+            let change = match action {
+                RetryAction::Show => None,
+                RetryAction::Reset { expected_revision } => Some((None, expected_revision)),
+                RetryAction::Set(input) => Some((Some(input.policy()?), input.expected_revision)),
+            };
+            let view = match change {
+                None => store.retry_policy(namespace, target).await,
+                Some((_, revision)) if revision <= 0 => {
+                    return Err("Expected a positive revision.");
+                }
+                Some((policy, revision)) => {
+                    store
+                        .configure_retry(namespace, target, policy, revision, actor)
+                        .await
+                }
+            }
+            .map_err(|err| match err {
+                StoreError::AdminConflict => {
+                    "The retry policy changed. Review the current revision and retry."
+                }
+                other => store_error(other),
+            })?;
+            Ok(Response::RetryPolicy {
+                policy: serde_json::to_value(view)
+                    .map_err(|_| "Could not encode the retry policy.")?,
+            })
+        }
         Command::DeliveryState {
             namespace,
             name,
             topic,
             paused,
         } => {
-            use super::delivery::DeliveryTarget;
             let namespace = entity(&namespace)?;
-            let name = entity(&name)?;
-            let target = match topic {
-                Some(topic) => DeliveryTarget::Subscription {
-                    topic: entity(&topic)?,
-                    subscription: name,
-                },
-                None => DeliveryTarget::Queue(name),
-            };
+            let target = control_target(&name, topic)?;
             let state = match paused {
                 Some(paused) => {
                     store
@@ -588,6 +616,21 @@ fn retention_error(error: StoreError) -> &'static str {
         StoreError::InvalidPrune => "Retention requires at least seven whole days.",
         error => store_error(error),
     }
+}
+
+fn control_target(
+    name: &str,
+    topic: Option<String>,
+) -> Result<super::delivery::DeliveryTarget, &'static str> {
+    use super::delivery::DeliveryTarget;
+    let name = entity(name)?;
+    Ok(match topic {
+        Some(topic) => DeliveryTarget::Subscription {
+            topic: entity(&topic)?,
+            subscription: name,
+        },
+        None => DeliveryTarget::Queue(name),
+    })
 }
 
 fn store_error(error: StoreError) -> &'static str {

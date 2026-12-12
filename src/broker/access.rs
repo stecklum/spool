@@ -179,6 +179,10 @@ pub(crate) enum ManagementPermission {
     SubscriptionCreate,
     #[serde(rename = "subscription:pause")]
     SubscriptionPause,
+    #[serde(rename = "retry:read")]
+    RetryRead,
+    #[serde(rename = "retry:write")]
+    RetryWrite,
     #[serde(rename = "history:read")]
     HistoryRead,
     #[serde(rename = "retention:read")]

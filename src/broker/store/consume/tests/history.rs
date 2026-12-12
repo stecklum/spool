@@ -99,6 +99,11 @@ fn history_aggregates_repeated_releases_and_rolls_back_rejected_reservation() {
     let ns = "demo".parse().unwrap();
     store.create_namespace(&ns).unwrap();
     let (target, queue) = create_queue(&mut store, &ns, "jobs");
+    store.set_test_retry(
+        &ns,
+        &queue,
+        crate::broker::retry::RetryPolicy::new(1000, 10, 1000, 1).unwrap(),
+    );
     publish_queue_at(&mut store, &ns, &target, b"job", 100);
     let access = ConsumerAccess::Trusted;
     let transport = (&access, Transport::Amqp);
@@ -255,4 +260,35 @@ fn history_pages_topic_deliveries_in_isolation() {
             );
         }
     }
+
+    // A full page of ten attempts per subscription still fits the control socket.
+    store
+        .connection
+        .execute_batch(
+            "
+        UPDATE deliveries SET retry_max_attempts=10;
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10)
+        INSERT OR REPLACE INTO delivery_attempts
+        SELECT id,i,9000000000000000000,printf('%064d',0),'webhook',9000000000000000000,
+          9000000000000000000,9000000000000000000,9000000000000000000,9000000000000000000,
+          'dead_lettered','lease_expired',86400000 FROM deliveries,n;
+    ",
+        )
+        .unwrap();
+    let page = read(
+        &mut store.connection,
+        "demo",
+        Lookup::Message {
+            id: 1,
+            before: None,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        page["deliveries"][0]["attempts"].as_array().unwrap().len(),
+        10
+    );
+    let response = serde_json::json!({"result":"history","page":page});
+    assert!(serde_json::to_vec(&response).unwrap().len() < 64 * 1024);
 }

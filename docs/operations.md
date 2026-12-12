@@ -60,6 +60,21 @@ spoolctl subscription resume --namespace demo --topic orders audit
 
 All three commands report `paused` and `pausedSinceMs`. Wait for existing leases to settle or expire if the goal is to take a consumer offline. Pending counts can keep growing while delivery is paused, because publishers still enqueue work. Broker readiness continues to describe broker health.
 
+## Configure retries
+
+Use the private control socket. Read the revision first and replace the example revision numbers with those returned by your broker.
+
+```sh
+spoolctl retry-policy show --namespace demo --queue jobs
+spoolctl retry-policy set --namespace demo --queue jobs --initial-delay 30s --multiplier 3 --max-delay 15m --max-attempts 6 --expected-revision 12
+spoolctl retry-policy reset --namespace demo --queue jobs --expected-revision 13
+spoolctl retry-policy show --namespace demo --topic orders --subscription audit
+```
+
+Replace `--queue jobs` with `--topic orders --subscription audit` to set or reset a subscription. Pass whole durations with `ms`, `s`, `m`, `h` or `d`. Check [limits and examples](messaging.md#retry-policies). A revision conflict requires reading the target again. The audit actions are `retry.set` and `retry.reset`.
+
+The `spool.broker.deliveries.retry_delay` histogram records scheduled delays in seconds after commit, grouped by `reason` (`abandoned` or `lease_expired`) and `target_kind`. Compare it with retry and dead-letter counts. Actual time until the next receive also depends on pauses, consumer availability and expiry.
+
 ## Telemetry and metrics
 
 [`telemetry`](../src/telemetry.rs) owns log filtering, trace propagation and provider initialization. `SPOOL_TELEMETRY=off` keeps local structured logs. To enable OpenTelemetry, set `SPOOL_TELEMETRY=otlp` and direct `OTEL_EXPORTER_OTLP_ENDPOINT` at a reachable OTLP/gRPC backend. Inside a container, `localhost` refers to that container. Exports have a two-second timeout per signal. The binary allows three seconds per provider during shutdown. Export failures are logged separately from the broker's result.

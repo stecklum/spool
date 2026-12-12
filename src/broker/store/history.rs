@@ -2,7 +2,7 @@ use super::{EntityName, StoreError, actor::MessageStoreHandle};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
-const _: () = assert!(crate::broker::retry::MAX_ATTEMPTS == 5);
+const _: () = assert!(crate::broker::retry::ATTEMPT_LIMIT == 10);
 
 #[derive(Clone, Copy)]
 pub(super) enum Transport {
@@ -109,7 +109,7 @@ impl MessageStoreHandle {
 }
 
 // One snapshot for message metadata, fan-out and attempts. Reads are bounded
-// to ten deliveries and at most fifty attempts, including on the control socket.
+// to ten deliveries and at most one hundred attempts, including on the control socket.
 pub(in crate::broker) fn read(
     db: &mut Connection,
     namespace: &str,
@@ -226,7 +226,8 @@ pub(in crate::broker) fn delivery(
     tx.prepare_cached("SELECT d.subscription_name,d.state,d.attempt_count,d.completed_at_unix_ms,
         d.dead_letter_reason,d.dead_lettered_at_unix_ms,forward.removed_at_ms,
         original.message_id,original.id,copy.message_id,copy.id,
-        d.id <= (SELECT last_id FROM delivery_history_boundary)
+        d.id <= (SELECT last_id FROM delivery_history_boundary),
+        d.retry_initial_delay_ms,d.retry_multiplier_tenths,d.retry_max_delay_ms,d.retry_max_attempts
         FROM deliveries d
         LEFT JOIN admin_redrives forward ON forward.source_delivery=d.id
         LEFT JOIN deliveries copy ON copy.id=forward.delivery_id AND copy.namespace=d.namespace
@@ -255,6 +256,7 @@ pub(in crate::broker) fn delivery(
                 "redrivenFrom": link(7)?,
                 "redrivenTo": link(9)?,
                 "partial": row.get::<_, bool>(11)?,
+                "retryPolicy": super::retry_policy::from_row(row,12)?.snapshot(),
                 "attempts": attempts,
             }))
         })

@@ -850,3 +850,44 @@ test('returning to Overview waits for a new sample and open charts reload peak h
   await page.clock.fastForward(61_000)
   await expect.poll(() => peakRequests).toBeGreaterThan(1)
 })
+
+test('retry editor previews waits, fences stale edits and restores defaults', async ({ page, request }) => {
+  const { broker, recovery, stop } = await startConsoleBroker(request)
+  const headers = { Authorization: 'Bearer ' + token }
+  const url = recovery + '/admin/#queues?namespace=demo&name=jobs'
+  try {
+    expect((await request.post(broker + '/v1/namespaces', { headers, data: { name: 'demo' } })).status()).toBe(201)
+    expect((await request.post(broker + '/v1/namespaces/demo/queues', { headers, data: { name: 'jobs' } })).status()).toBe(201)
+    expect((await page.request.post(recovery + '/admin/api/v1/session/bootstrap',
+      { headers: { Origin: recovery }, data: { token } })).status()).toBe(204)
+    await page.goto(url)
+    const panel = page.getByRole('region', { name: 'Retry policy' })
+    const edit = panel.getByRole('button', { name: 'Edit retry policy' })
+    const form = page.getByRole('dialog')
+    await edit.click()
+    await form.getByLabel('Initial delay', { exact: true }).fill('30')
+    await expect(form.getByRole('alert')).toContainText('Maximum delay')
+    await form.getByLabel('Maximum delay unit').selectOption('min')
+    await form.getByLabel('Maximum delay', { exact: true }).fill('15')
+    await form.getByLabel('Multiplier').fill('3')
+    await form.getByLabel('Attempts including first').fill('6')
+    await expect(form).toContainText('35 min total')
+    const second = await page.context().newPage()
+    await second.goto(url)
+    await second.getByRole('button', { name: 'Edit retry policy' }).click()
+    await form.getByText('Save retry policy').click()
+    await expect(panel).toContainText('Custom · 6 attempts')
+    await second.getByLabel('Attempts including first').fill('1')
+    await expect(second.getByRole('dialog')).toContainText('first failed attempt goes to dead letters')
+    await second.getByText('Save retry policy').click()
+    await expect(second.getByRole('dialog').getByRole('alert')).toContainText('policy changed')
+    await second.close()
+    await edit.click()
+    await form.getByText('Restore defaults').click()
+    await form.getByText('Confirm reset').click()
+    await expect(panel).toContainText('Default · 5 attempts')
+  } finally {
+    await page.goto('about:blank')
+    await stop()
+  }
+})

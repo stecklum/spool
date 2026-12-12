@@ -1,4 +1,8 @@
 #[cfg(unix)]
+#[path = "../retry_update.rs"]
+mod retry_update;
+
+#[cfg(unix)]
 #[path = "../control_protocol.rs"]
 mod protocol;
 
@@ -34,6 +38,10 @@ Commands:
   policy status
   message history --namespace NAMESPACE --id ID [--before DELIVERY_ID]
   delivery history --namespace NAMESPACE --id ID
+  retry-policy show --namespace NAMESPACE TARGET
+  retry-policy set --namespace NAMESPACE TARGET --initial-delay DURATION --multiplier NUMBER --max-delay DURATION --max-attempts N --expected-revision REVISION
+  retry-policy reset --namespace NAMESPACE TARGET --expected-revision REVISION
+  TARGET is --queue NAME or --topic TOPIC --subscription NAME
   retention status --namespace NAMESPACE
   retention enable --namespace NAMESPACE --days DAYS
   retention disable --namespace NAMESPACE
@@ -92,7 +100,7 @@ async fn run() -> io::Result<()> {
         Response::Done => {}
         Response::LocalAdminCode { code } => println!("{code}"),
         Response::History { page } => println!("{page}"),
-        Response::Retention { policy } => println!("{policy}"),
+        Response::RetryPolicy { policy } | Response::Retention { policy } => println!("{policy}"),
         Response::PolicyRevision { revision } => println!("{revision}"),
         Response::KeyIssued { id, credential } => {
             let Command::IssueKey { namespace, .. } = command else {
@@ -191,6 +199,9 @@ fn parse(args: &[&str]) -> io::Result<(Command, Option<SecretOutput>)> {
                 },
                 None,
             )
+        }
+        ["retry-policy", op, "--namespace", namespace, ref rest @ ..] => {
+            (retry_command(namespace, op, rest)?, None)
         }
         ["retention", "status", "--namespace", namespace] => (
             Command::RetentionStatus {
@@ -373,6 +384,74 @@ fn read_document(path: &str) -> io::Result<String> {
         return Err(invalid("the operator policy exceeds 128 KiB"));
     }
     Ok(document)
+}
+
+#[cfg(unix)]
+fn retry_command(namespace: &str, op: &str, args: &[&str]) -> io::Result<Command> {
+    use protocol::RetryAction;
+    let (name, topic, options) = match *args {
+        ["--queue", name, ref rest @ ..] => (name, None, rest),
+        ["--topic", topic, "--subscription", name, ref rest @ ..] => {
+            (name, Some(topic.to_owned()), rest)
+        }
+        _ => return Err(invalid(USAGE)),
+    };
+    let revision = |raw: &str| {
+        raw.parse::<i64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| invalid("Expected a positive revision."))
+    };
+    let delay = |raw: &str| -> io::Result<i64> {
+        let ms = if let Some(value) = raw.strip_suffix("ms") {
+            value.parse().ok()
+        } else {
+            duration_seconds(raw)?.checked_mul(1000)
+        };
+        ms.filter(|ms| (1000..=86_400_000).contains(ms))
+            .map(|n| n as i64)
+            .ok_or_else(|| invalid("Choose a delay between 1 second and 24 hours."))
+    };
+    let action = match (op, options) {
+        ("show", []) => RetryAction::Show,
+        ("reset", ["--expected-revision", rev]) => RetryAction::Reset {
+            expected_revision: revision(rev)?,
+        },
+        (
+            "set",
+            [
+                "--initial-delay",
+                initial,
+                "--multiplier",
+                factor,
+                "--max-delay",
+                maximum,
+                "--max-attempts",
+                attempts,
+                "--expected-revision",
+                rev,
+            ],
+        ) => RetryAction::Set(retry_update::PolicyUpdate {
+            initial_delay_ms: delay(initial)?,
+            multiplier: factor
+                .parse::<f64>()
+                .ok()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| invalid("Invalid retry multiplier."))?,
+            max_delay_ms: delay(maximum)?,
+            max_attempts: attempts
+                .parse()
+                .map_err(|_| invalid("Invalid attempt limit."))?,
+            expected_revision: revision(rev)?,
+        }),
+        _ => return Err(invalid(USAGE)),
+    };
+    Ok(Command::RetryPolicy {
+        namespace: namespace.to_owned(),
+        name: name.to_owned(),
+        topic,
+        action,
+    })
 }
 
 #[cfg(unix)]

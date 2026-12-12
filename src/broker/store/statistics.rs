@@ -7,14 +7,13 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::broker::{operations::monitoring::Target, retry::MAX_ATTEMPTS};
+use crate::broker::operations::monitoring::Target;
 
 use super::{
     StoreError, delivery_pause::target_clock, delivery_target_params,
     resources::require_delivery_target, system_time_to_unix_ms,
 };
 
-const _: () = assert!(MAX_ATTEMPTS == 5);
 const SELECT: &str = include_str!("scripts/select_target_statistics.sql");
 const OLDEST: &str = "
     SELECT min(m.accepted_at_unix_ms)
@@ -183,8 +182,8 @@ fn target_statistics_distinguish_physical_and_logical_states() {
         "UPDATE messages SET accepted_at_unix_ms=1000;
          UPDATE messages SET ttl_ms=1000, acceptance_expires_at_unix_ms=2000 WHERE id IN (3, 6, 9);
          UPDATE deliveries SET available_at_unix_ms=1000;
-         UPDATE deliveries SET available_at_unix_ms=1200 WHERE id=1;
-         UPDATE deliveries SET available_at_unix_ms=4500, attempt_count=1 WHERE id=2;
+         UPDATE deliveries SET available_at_unix_ms=1200, attempt_count=6, retry_max_attempts=10 WHERE id=1;
+         UPDATE deliveries SET available_at_unix_ms=4500, attempt_count=6, retry_max_attempts=10 WHERE id=2;
          UPDATE messages SET scheduled_at_unix_ms=4500 WHERE id=10;
          UPDATE deliveries SET available_at_unix_ms=4500 WHERE id=10;
          UPDATE deliveries SET state='leased', attempt_count=1, lease_token=zeroblob(16),

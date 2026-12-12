@@ -197,7 +197,9 @@ fn topic_publish_creates_deliveries_only_for_matching_subscriptions() {
         matches!(duplicate, Err(rusqlite::Error::SqliteFailure(error, _)) if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
     );
 
-    let missing_subscription = store.connection.execute(
+    // No target policy means the insert selects no row. The publish path
+    // treats that as a transaction failure. Also verify the underlying FK.
+    let missing_policy = store.connection.execute(
         INSERT_DELIVERY,
         params![
             namespace.as_str(),
@@ -209,6 +211,11 @@ fn topic_publish_creates_deliveries_only_for_matching_subscriptions() {
             None::<i64>,
             0
         ],
+    );
+    assert_eq!(missing_policy.unwrap(), 0);
+    let missing_subscription = store.connection.execute(
+        "UPDATE deliveries SET subscription_name='missing' WHERE message_id=?1 AND subscription_name='audit'",
+        [id],
     );
     assert!(
         matches!(missing_subscription, Err(rusqlite::Error::SqliteFailure(error, _)) if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY)

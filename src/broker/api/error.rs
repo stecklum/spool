@@ -26,6 +26,7 @@ pub(in crate::broker) enum ApiError {
     ConsumerCapacityExhausted,
     DeduplicationConflict,
     HistoryNotFound,
+    RetryConflict,
     RetentionConflict,
     RetentionPreviewConflict,
     Forbidden,
@@ -100,6 +101,11 @@ impl ApiError {
                 StatusCode::NOT_FOUND,
                 "history_not_found",
                 "The message or delivery does not exist in this namespace.",
+            ),
+            Self::RetryConflict => (
+                StatusCode::CONFLICT,
+                "retry_revision_conflict",
+                "The retry policy changed. Read the current revision and retry.",
             ),
             Self::RetentionConflict => (
                 StatusCode::CONFLICT,

@@ -1,3 +1,4 @@
+import { describePolicy, type RetrySettings } from './retry-policy'
 import { useEffect, useRef } from 'react'
 import { number, useLoad, useRefreshInterval, type Delivery } from './api'
 import { Notice, Refresh } from './components'
@@ -10,7 +11,7 @@ type Attempt = {
   failure: 'abandoned' | 'lease_expired' | 'ttl_expired' | null; retryDelayMs: number | null
 }
 type History = Delivery & {
-  history: { partial: boolean; attempts: Attempt[]; redrivenFrom: Link | null; redrivenTo: Link | null }
+  history: { retryPolicy?: RetrySettings; partial: boolean; attempts: Attempt[]; redrivenFrom: Link | null; redrivenTo: Link | null }
 }
 
 export function useDeliveryHistory(namespace?: string, id?: string) {
@@ -67,6 +68,8 @@ export function DeliveryHistory({ id, acceptedAtMs, view, open, focus }: {
     <Notice message={view.error} />
     {!view.error && row && delivery && <>
       {view.active && <p>Updates every 5 seconds</p>}
+      {row.retryPolicy && <p><strong>Policy at creation</strong> · {describePolicy(row.retryPolicy)}<br />
+        Attempts used {delivery.attempt} / {row.retryPolicy.maxAttempts}</p>}
       {row.partial && <p>Partial history. Activity before the broker upgrade may be missing.</p>}
       {row.redrivenFrom && <button className="table-link" onClick={() => open(row.redrivenFrom!)}>
         Original message #{row.redrivenFrom.messageId} · Delivery #{row.redrivenFrom.deliveryId}</button>}

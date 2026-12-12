@@ -68,7 +68,7 @@ The active TTL index covers only available and leased deliveries with an expiry.
 
 ## Schema migrations
 
-The broker supports schema version **22**. All pending scripts, including the `PRAGMA user_version` update, run in one immediate transaction at startup. A version newer than the binary supports causes startup to fail.
+The broker supports schema version **23**. All pending scripts, including the `PRAGMA user_version` update, run in one immediate transaction at startup. A version newer than the binary supports causes startup to fail.
 
 | Migration | Schema change |
 | --- | --- |
@@ -94,6 +94,7 @@ The broker supports schema version **22**. All pending scripts, including the `P
 | 020 | Per-target pause timeline and delivery clock offsets |
 | 021 | Per-namespace automatic retention policies, scan checkpoints and due-time index |
 | 022 | Per-delivery attempts, upgrade boundary and reverse redrive lookup |
+| 023 | Queue and subscription retry policies, delivery snapshots and up to ten attempts |
 
 SDK publishes over AMQP write their short-lived receipt in the same SQLite transaction as the publish. Receipts retain the original result, delivery count and publishing identity without storing payloads or credentials. Subsequent AMQP publishes through the SDK remove expired rows in bounded batches.
 
@@ -103,7 +104,7 @@ Keep verified backups for upgrades. Restore from a compatible backup when revert
 
 Back up the volume before upgrading. Migration 022 records the highest existing delivery ID and seeds only leases still in progress. Their original start time and transport remain unknown. An existing lease retains its actual attempt number even if it predates the five-attempt limit. The broker marks all pre-upgrade deliveries as partial, including those with no known attempts. New reservations are recorded immediately. Allow time for the lease scan and indexing of existing redrive links. Use the pre-upgrade backup if reverting to an older broker.
 
-The broker commits history in the same transaction as each delivery change. Each delivery keeps up to five rows until deletion. Both manual and automatic retention cascade to the attempt rows. Allow additional storage for long-lived histories, especially deduplicated messages and dead letters. See [delivery history](admin.md#delivery-history).
+The broker commits history in the same transaction as each delivery change. Each delivery keeps up to ten rows until deletion. Both manual and automatic retention cascade to the attempt rows. Allow additional storage for long-lived histories, especially deduplicated messages and dead letters. See [delivery history](admin.md#delivery-history).
 
 ### Upgrading from schema 20
 
@@ -114,6 +115,8 @@ Back up the volume before starting the new broker. Migration 021 creates a disab
 Take a consistent [backup](operations.md#backup-and-restore), then start the new broker on the same volume with the same authentication configuration. Migration 020 starts existing queues and subscriptions active with zero accumulated pause time. Existing deadlines, leases, receipts and audit rows keep their values. If you need to return to a binary that supports only schema 19, restore the pre-upgrade backup into a separate volume. That backup represents the state at the time it was created.
 
 The broker records each pause or resume and its audit event in one immediate transaction. It indexes periods by target and start time, so that a late lease recovery can determine how much active time had passed when the lease expired. The indexed delivery columns `available_at_unix_ms` and `message_expires_at_unix_ms` store target-clock deadlines after this migration. Each delivery keeps the offset from its publish time. Lease deadlines, audit times and original message timestamps use wall time. A state change updates the timeline without scanning or rewriting the backlog.
+
+Migration 023 seeds the default policy for existing queues and subscriptions. Existing deliveries keep their original five-attempt limit. The migration rebuilds the attempts table and the exhausted-deliveries index in the startup transaction. Allow temporary disk space and startup time for that work. A rollback to a broker supporting only schema 22 requires a pre-upgrade backup.
 
 ## Durability and crash recovery
 

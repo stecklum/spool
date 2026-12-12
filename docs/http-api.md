@@ -75,6 +75,29 @@ Delivery state contains `paused` and `pausedSinceMs` (Unix milliseconds, or null
 
 Resource list pages return `items` and `nextAfter`. The page limit defaults to 50 and accepts 1–100. Feed the exact `nextAfter` value into the next request's `after` parameter until it is null.
 
+## Retry policies
+
+On the management listener use either target path.
+
+- `/v1/namespaces/{namespace}/queues/{queue}/retry-policy`
+- `/v1/namespaces/{namespace}/topics/{topic}/subscriptions/{subscription}/retry-policy`
+
+Read the policy with `GET` and the namespace permission `retry:read`. For `PUT` or `DELETE` grant `retry:write`. Supply the target's latest revision. For example, if the revision is 12, send this complete JSON body with `PUT`.
+
+```json
+{
+  "initialDelayMs": 30000,
+  "multiplier": 3,
+  "maxDelayMs": 900000,
+  "maxAttempts": 6,
+  "expectedRevision": 12
+}
+```
+
+All three methods return HTTP 200 on success with the four settings, `source` (`custom` or `default`), `revision`, nullable `updatedAtMs`, `appliesTo` (`new_deliveries`), `retryScheduleMs` and `totalRetryDelayMs`. This example yields waits of `[30000, 90000, 270000, 810000, 900000]` for a total of 35 minutes.
+
+To restore the defaults append `?expectedRevision=13` to the target path and use `DELETE` if 13 is the current revision. On HTTP 409 (`retry_revision_conflict`), fetch the policy again and reconcile changes. See [settings and limits](messaging.md#retry-policies). Each delivery in a history response includes its saved settings in `retryPolicy`.
+
 ## Delivery history
 
 Use a management access token with `history:read` for the specified namespace. For example, request `GET /v1/namespaces/demo/messages/123/history` on the management listener. Both endpoints return `namespace`, `messageId`, `targetKind`, `target`, `acceptedAtMs`, `scheduledAtMs`, `deliveries` and `nextBefore`. IDs are decimal strings. Times are Unix milliseconds.

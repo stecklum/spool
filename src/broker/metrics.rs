@@ -27,6 +27,7 @@ pub(super) struct BrokerMetrics {
     pub(super) completed: Counter<u64>,
     pub(super) renewed: Counter<u64>,
     pub(super) abandoned: Counter<u64>,
+    pub(super) retry_delay: Histogram<f64>,
     pub(super) retries_scheduled: Counter<u64>,
     pub(super) dead_lettered: Counter<u64>,
     pub(super) lease_lost: Counter<u64>,
@@ -72,6 +73,12 @@ impl BrokerMetrics {
             completed: counter("deliveries.completed"),
             renewed: counter("deliveries.renewed"),
             abandoned: counter("deliveries.abandoned"),
+            retry_delay: duration(
+                "deliveries.retry_delay",
+                &[
+                    1., 2., 4., 8., 15., 30., 60., 120., 300., 900., 3600., 14400., 43200., 86400.,
+                ],
+            ),
             retries_scheduled: counter("deliveries.retries_scheduled"),
             dead_lettered: counter("deliveries.dead_lettered"),
             lease_lost: counter("deliveries.lease_lost"),

@@ -311,7 +311,6 @@ fn push<T: Into<rusqlite::types::Value>>(
     values.len()
 }
 
-const _: () = assert!(crate::broker::retry::MAX_ATTEMPTS == 5);
 // Keep the clock join indexed by delivery target. The same offset is used for
 // classification, scheduling and projected deadlines throughout the console.
 const PAUSE_JOIN: &str = "
@@ -362,7 +361,7 @@ const EFFECTIVE: &str = concat!(
     "CASE
      WHEN d.state IN ('available','leased') AND d.message_expires_at_unix_ms<=(?1-", pause_offset!(), ") THEN 'ttl_due'
      WHEN d.state='leased' AND d.lease_expires_at_unix_ms<=?1 THEN 'expired_lease'
-     WHEN d.state='available' AND d.attempt_count>=5 THEN 'attempts_exhausted'
+     WHEN d.state='available' AND d.attempt_count>=d.retry_max_attempts THEN 'attempts_exhausted'
      WHEN d.state='available' AND d.available_at_unix_ms>(?1-", pause_offset!(), ")
           AND d.attempt_count=0 AND d.available_at_unix_ms=m.scheduled_at_unix_ms-d.pause_offset_at_publish_ms THEN 'scheduled'
      WHEN d.state='available' AND d.available_at_unix_ms>(?1-", pause_offset!(), ") THEN 'delayed'
@@ -405,13 +404,13 @@ pub(super) fn messages(
         )
     };
     let mut sql = if topics {
-        format!("SELECT {select}, {schedule_order} FROM {source} WHERE ?1>=0")
+        format!("SELECT {select}, {schedule_order}, NULL FROM {source} WHERE ?1>=0")
     } else {
         format!("SELECT m.id,m.subject,m.content_type,m.accepted_at_unix_ms,{EFFECTIVE_EXPIRY},
          length(m.payload),m.namespace,d.id,d.attempt_count,d.state,d.lease_expires_at_unix_ms,
          d.target_name,d.subscription_name,d.dead_letter_reason,NULL,{AVAILABLE_AT},
          d.dead_lettered_at_unix_ms,r.message_id,r.delivery_id,{EFFECTIVE},m.scheduled_at_unix_ms,
-         ({PAUSED}),{WAIT_MS},{TTL_REMAINING_MS},{schedule_order} FROM {source} {PAUSE_JOIN} WHERE ?1>=0")
+         ({PAUSED}),{WAIT_MS},{TTL_REMAINING_MS},{schedule_order},d.retry_max_attempts FROM {source} {PAUSE_JOIN} WHERE ?1>=0")
     };
     match page {
         MessagePage::DeadLettered { before } => {
@@ -523,7 +522,7 @@ pub(super) fn messages(
             "contentType":row.get::<_,String>(2)?, "acceptedAtMs":row.get::<_,i64>(3)?,
             "expiresAtMs":row.get::<_,Option<i64>>(4)?, "bytes":row.get::<_,i64>(5)?,
             "namespace":row.get::<_,String>(6)?, "deliveryId":delivery.map(|id|id.to_string()),
-            "attempt":row.get::<_,Option<i64>>(8)?, "state":row.get::<_,Option<String>>(9)?,
+            "attempt":row.get::<_,Option<i64>>(8)?, "maxAttempts":row.get::<_,Option<u8>>(25)?, "state":row.get::<_,Option<String>>(9)?,
             "leaseExpiresAtMs":row.get::<_,Option<i64>>(10)?, "target":row.get::<_,String>(11)?,
             "subscription":row.get::<_,Option<String>>(12)?, "reason":row.get::<_,Option<String>>(13)?,
             "deliveryCount":row.get::<_,Option<i64>>(14)?,
@@ -628,7 +627,7 @@ fn delivery_rows(
         "SELECT d.id,d.target_kind,d.target_name,d.subscription_name,d.state,d.attempt_count,
             {AVAILABLE_AT},d.lease_expires_at_unix_ms,d.completed_at_unix_ms,d.dead_letter_reason,
             d.dead_lettered_at_unix_ms,d.lease_owner_application,r.removed_at_ms,({EFFECTIVE}),
-            ({PAUSED}), {WAIT_MS}, {EFFECTIVE_EXPIRY}, {TTL_REMAINING_MS}
+            ({PAUSED}), {WAIT_MS}, {EFFECTIVE_EXPIRY}, {TTL_REMAINING_MS}, d.retry_max_attempts
             FROM deliveries d JOIN messages m ON m.id=d.message_id
             LEFT JOIN admin_redrives r ON r.source_delivery=d.id {PAUSE_JOIN}
             WHERE {filter}",
@@ -636,7 +635,7 @@ fn delivery_rows(
     statement.query_map(bindings, |row| {
             Ok(json!({"id":row.get::<_,i64>(0)?.to_string(),"kind":row.get::<_,String>(1)?,
                 "target":row.get::<_,String>(2)?,"subscription":row.get::<_,Option<String>>(3)?,
-                "state":row.get::<_,String>(4)?,"attempt":row.get::<_,i64>(5)?,
+                "state":row.get::<_,String>(4)?,"attempt":row.get::<_,i64>(5)?, "maxAttempts":row.get::<_,u8>(18)?,
                 "availableAtMs":row.get::<_,Option<i64>>(6)?,"leaseExpiresAtMs":row.get::<_,Option<i64>>(7)?,
                 "completedAtMs":row.get::<_,Option<i64>>(8)?,"reason":row.get::<_,Option<String>>(9)?,
                 "deadLetteredAtMs":row.get::<_,Option<i64>>(10)?,"leaseOwner":row.get::<_,Option<String>>(11)?,

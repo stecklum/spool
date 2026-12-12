@@ -1,3 +1,4 @@
+import { Attempts, RetryControl } from './retry-policy'
 import { DeliveryHistory, useDeliveryHistory } from './delivery-history'
 import { Fragment, lazy, Suspense, useEffect, useMemo, useReducer, useRef, useState, type FormEvent } from 'react'
 import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Box, ChevronRight, Clock3, Copy, Gauge, GitBranch, Layers3, ListTodo, Pause, Play, Plus, Radio, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Trash2, TriangleAlert } from 'lucide-react'
@@ -480,7 +481,10 @@ function ResourceDetail({ resource, auth, listNamespace }: { resource: Resource;
         </a>
       </div>
     </div>
-    {isDeliveryTarget(resource.kind) && <DeliveryControl resource={resource} auth={auth} live={live} />}
+    {isDeliveryTarget(resource.kind) && <>
+      <DeliveryControl resource={resource} auth={auth} live={live} />
+      <RetryControl key={[resource.namespace, resource.topic, resource.name].join('/')} resource={resource} auth={auth} />
+    </>}
     <div className="metrics-grid metric-band" aria-label="Delivery totals">
       <Metric label="Pending" value={counts?.pending} icon={<Layers3 size={17} />} />
       <Metric label="Ready now" value={counts?.ready} icon={<Gauge size={17} />} />
@@ -686,7 +690,7 @@ function Messages({ scope, auth, view, dead = false }: {
             {item.deliveryPaused && item.availableInMs != null ? <FrozenWait ms={item.availableInMs} />
               : <>{item.status === 'scheduled' ? 'Scheduled for' : 'Retry at'} <MessageTime value={item.availableAtMs} /></>}
           </small>}</td>
-        <td>{item.attempt ?? item.deliveryCount ?? '—'}</td>
+        <td>{item.attempt != null ? <Attempts count={item.attempt} limit={item.maxAttempts} /> : item.deliveryCount ?? '—'}</td>
         <td>{timestamp(dead ? item.deadLetteredAtMs : item.acceptedAtMs)}
           {topic && item.scheduledAtMs != null &&
             <small>Original schedule <MessageTime value={item.scheduledAtMs} /></small>}</td>
@@ -840,7 +844,7 @@ function MessageDialog({ item, auth, close, open }: { item: MessageReference; au
             return <Fragment key={delivery.id}><tr>
             <td><span className="mono">#{delivery.id}</span><br />{toggle(delivery.id)}</td><td>{delivery.target}{delivery.subscription ? '/' + delivery.subscription : ''}</td>
             <td><DeliveryState state={delivery.state} status={delivery.removedAtMs ? 'removed_after_redrive' : delivery.status} />
-              {delivery.reason && <small>{delivery.reason.replaceAll('_', ' ')}</small>}</td><td>{delivery.attempt}</td>
+              {delivery.reason && <small>{delivery.reason.replaceAll('_', ' ')}</small>}</td><td><Attempts count={delivery.attempt} limit={delivery.maxAttempts} /></td>
             <td>{(delivery.status === 'scheduled' || delivery.status === 'delayed') && delivery.availableInMs != null
               && <div><FrozenWait ms={delivery.availableInMs} /></div>}
               {delivery.availableAtMs != null && ['scheduled', 'delayed', 'ready'].includes(delivery.status) &&
