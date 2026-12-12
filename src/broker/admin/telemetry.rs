@@ -197,10 +197,11 @@ impl PushMetricExporter for MetricTap {
                                 format!("{name}.{outcome}/s")
                             }
                             "amqp.handshakes" => {
-                                if string_attribute(point.attributes(), "outcome") == Some("failed")
+                                if let Some(outcome @ ("failed" | "rejected")) =
+                                    string_attribute(point.attributes(), "outcome")
                                 {
                                     *values
-                                        .entry("amqp.handshakes.failed/s".into())
+                                        .entry(format!("amqp.handshakes.{outcome}/s"))
                                         .or_default() += point.value() as f64 / seconds;
                                 }
                                 format!("{name}/s")
@@ -272,6 +273,7 @@ impl PushMetricExporter for MetricTap {
         if values.contains_key("amqp.connections.current") {
             for rate in [
                 "amqp.handshakes.failed/s",
+                "amqp.handshakes.rejected/s",
                 "amqp.connections.refused/s",
                 "amqp.publish.outcomes.accepted/s",
                 "amqp.publish.outcomes.rejected/s",
@@ -384,6 +386,10 @@ impl LogExporter for LogTap {
                             | "broker component failed"
                             | "Broker storage operation failed"
                             | "broker retention batch committed"
+                            | "broker retention batch failed"
+                            | "broker retention recovered"
+                            | "broker retention scheduler failed"
+                            | "broker retention scheduler recovered"
                             | "Administrative read failed"
                             | "statistics sampling failed"
                             | "Broker is waiting for its first access policy"
@@ -472,12 +478,19 @@ impl Capture {
 }
 
 #[derive(Clone)]
+struct TargetSample {
+    time_ms: i64,
+    counts: Value,
+    delivery_state: Option<crate::broker::store::delivery_pause::DeliveryState>,
+}
+
+#[derive(Clone)]
 pub(super) struct Telemetry {
     path: PathBuf,
     reader: Reader,
     history_slots: Arc<Semaphore>,
     capture: Arc<RwLock<Capture>>,
-    live: Arc<Mutex<BTreeMap<String, (i64, Value)>>>,
+    live: Arc<Mutex<BTreeMap<String, TargetSample>>>,
 }
 
 impl Telemetry {
@@ -505,13 +518,14 @@ impl Telemetry {
         let mut target = None;
         let mut sampled = None;
         let mut target_status = None;
+        let mut delivery_state = None;
         if key != "broker" {
             let cached = self
                 .live
                 .lock()
                 .map_err(|_| AdminError::Unavailable)?
                 .get(&key)
-                .filter(|(ts, _)| time - *ts < 4_000)
+                .filter(|sample| time - sample.time_ms < 4_000)
                 .cloned();
             let point = match cached {
                 Some(cached) => Ok(Some(cached)),
@@ -522,7 +536,11 @@ impl Telemetry {
                             if !scope.exists(&tx)? {
                                 return Ok(None);
                             }
-                            Ok(Some((now_ms(), inspect::counts(&tx, &scope)?)))
+                            Ok(Some(TargetSample {
+                                time_ms: now_ms(),
+                                delivery_state: scope.delivery_state(&tx)?,
+                                counts: inspect::counts(&tx, &scope)?,
+                            }))
                         })
                         .await
                 }
@@ -532,21 +550,28 @@ impl Telemetry {
                 Ok(None) => "missing",
                 Err(_) => "unavailable",
             });
-            if let Ok(Some((timestamp, value))) = point {
+            if let Ok(Some(point)) = point {
                 let mut live = self.live.lock().map_err(|_| AdminError::Unavailable)?;
                 if live.len() >= 64 {
-                    live.retain(|_, (ts, _)| time - *ts < 10_000);
+                    live.retain(|_, sample| time - sample.time_ms < 10_000);
                 }
                 if live.len() < 64 {
-                    live.insert(key.clone(), (timestamp, value.clone()));
+                    live.insert(key.clone(), point.clone());
                 }
-                sampled = Some(timestamp);
-                target = Some(value);
+                sampled = Some(point.time_ms);
+                target = Some(point.counts);
+                delivery_state = point.delivery_state;
             }
         }
         Ok(
-            json!({"scope":key,"timeMs":time,"global":global,"target":target,"targetAtMs":sampled,"targetStatus":target_status}),
+            json!({"scope":key,"timeMs":time,"global":global,"target":target,"targetAtMs":sampled,"targetStatus":target_status,"deliveryState":delivery_state}),
         )
+    }
+
+    pub(super) fn invalidate_targets(&self) {
+        if let Ok(mut live) = self.live.lock() {
+            live.clear();
+        }
     }
 
     pub(super) async fn run(
@@ -643,11 +668,19 @@ impl Telemetry {
         .map_err(|_| AdminError::Unavailable)
     }
 
-    pub(super) async fn history(&self, scope: Scope, minutes: i64) -> Result<Value, AdminError> {
+    pub(super) async fn history(
+        &self,
+        scope: Scope,
+        minutes: i64,
+        peaks: bool,
+    ) -> Result<Value, AdminError> {
         let key = scope.key();
         let from = now_ms() - minutes * 60_000;
         let bucket = (minutes * 60_000 / 360).max(if key == "broker" { 5_000 } else { 15_000 });
         self.query(move |db|{
+            if peaks {
+                return peak_history_on(&db, &key, from, bucket);
+            }
             let mut stmt=db.prepare("SELECT time_ms,data FROM samples WHERE scope=?1 AND time_ms IN
                  (SELECT max(time_ms) FROM samples WHERE scope=?1 AND time_ms>=?2 GROUP BY time_ms/?3)
                  ORDER BY time_ms")?;
@@ -693,6 +726,39 @@ impl Telemetry {
         response["capture"] = capture;
         Ok(response)
     }
+}
+
+// Keep each series' observed peak. Picking one row per interval can erase short incidents.
+fn peak_history_on(
+    db: &Connection,
+    scope: &str,
+    from: i64,
+    bucket: i64,
+) -> rusqlite::Result<Value> {
+    let mut statement = db.prepare(
+        "SELECT time_ms,data FROM samples WHERE scope=?1 AND time_ms>=?2 ORDER BY time_ms",
+    )?;
+    let mut rows = statement.query(params![scope, from])?;
+    let mut points = BTreeMap::<i64, BTreeMap<String, f64>>::new();
+    while let Some(row) = rows.next()? {
+        let timestamp = row.get::<_, i64>(0)?.div_euclid(bucket) * bucket;
+        let data = value(row.get(1)?);
+        if let Some(fields) = data.as_object() {
+            let peak = points.entry(timestamp).or_default();
+            for (key, val) in fields {
+                if let Some(val) = val.as_f64() {
+                    peak.entry(key.clone())
+                        .and_modify(|previous| *previous = previous.max(val))
+                        .or_insert(val);
+                }
+            }
+        }
+    }
+    let points: Vec<_> = points
+        .into_iter()
+        .map(|(time_ms, values)| Sample { time_ms, values })
+        .collect();
+    Ok(json!({"scope":scope,"fromMs":from,"bucketMs":bucket,"points":points,"aggregation":"peaks"}))
 }
 
 fn diagnostics_on(db: &Connection, query: DiagnosticQuery, now: i64) -> rusqlite::Result<Value> {
@@ -864,6 +930,51 @@ fn persist(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_preserves_each_series_peak_without_filling_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peaks.sqlite");
+        let interval = 240_000;
+        let start = now_ms().div_euclid(interval) * interval - 3 * interval;
+        persist(
+            &path,
+            vec![
+                (
+                    "broker".into(),
+                    start + 5_000,
+                    json!({"http.server_errors/s": 2, "queue.wait": 1}),
+                ),
+                (
+                    "broker".into(),
+                    start + 10_000,
+                    json!({"http.server_errors/s": 0, "queue.wait": 3}),
+                ),
+                (
+                    "demo/queue/jobs".into(),
+                    start + 10_000,
+                    json!({"ready": 20}),
+                ),
+                (
+                    "broker".into(),
+                    start + 2 * interval + 5_000,
+                    json!({"queue.wait": null}),
+                ),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let db = Connection::open(path).unwrap();
+        let history = peak_history_on(&db, "broker", start, interval).unwrap();
+        assert_eq!(
+            history["points"],
+            json!([
+                {"timeMs": start, "values": {"http.server_errors/s": 2.0, "queue.wait": 3.0}},
+                {"timeMs": start + 2 * interval, "values": {}}
+            ])
+        );
+        assert_eq!(history["aggregation"], "peaks");
+    }
 
     #[test]
     fn overview_history_sums_events_inside_every_bucket_size() {

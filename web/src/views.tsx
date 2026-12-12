@@ -1,11 +1,13 @@
-import { lazy, Suspense, useMemo, useReducer, useState, type FormEvent } from 'react'
-import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Box, ChevronRight, Clock3, Copy, Gauge, GitBranch, Layers3, ListTodo, Plus, Radio, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Trash2, TriangleAlert } from 'lucide-react'
+import { Attempts, RetryControl } from './retry-policy'
+import { DeliveryHistory, useDeliveryHistory } from './delivery-history'
+import { Fragment, lazy, Suspense, useEffect, useMemo, useReducer, useRef, useState, type FormEvent } from 'react'
+import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Box, ChevronRight, Clock3, Copy, Gauge, GitBranch, Layers3, ListTodo, Pause, Play, Plus, Radio, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Trash2, TriangleAlert } from 'lucide-react'
 import { activity, amqpPublishOutcomes, backlog, deliveryEligibility, deliveryProblems, httpTraffic, latency, messageActivity, operationalFailures, pollingTraffic, receiveOutcomes, settlements, throughput, waitLatency } from './series'
 import { overviewSeries, type OverviewHistory } from './overview-series'
-import { createMessageViewState, followsFirstPage, messageViewReducer, summarizeRedrive, type RedriveResult } from './message-view-state'
+import { createMessageViewState, followsFirstPage, messageViewReducer, summarizeRedrive, type MessageReference, type RedriveResult } from './message-view-state'
 import { Button, Empty, Field, LiveStatus, Metric, Modal, Notice, Pager, Refresh, Status } from './components'
 import {
-  type History, type Item, type Kind, type Message,
+  type DeliveryState as ResourceDeliveryState, type History, type Item, type Kind, type Message,
   type Page, type Point, type Resource, type Scope,
   canAccess, namespacesWithRole, useLoad, useLive, useRefreshInterval, path, request, scopeFor, timestamp, number, type Auth,
 } from './api'
@@ -30,27 +32,48 @@ const diagnosticGroups = {
   Reliability: [
     { title: 'Delivery failure rates', description: 'Retry, dead-letter and lease loss events per second', series: activity },
     { title: 'Request and component failures', description: 'Failures per second. HTTP excludes health probes.', series: operationalFailures },
-    { title: 'AMQP admission failures', description: 'Failed handshakes and capacity refusals per second', amqp: true,
-      series: [{ key: 'amqp.handshakes.failed/s', label: 'Handshakes failed' },
+    { title: 'AMQP admission failures', description: 'Handshake rejections, technical failures and capacity refusals per second', amqp: true,
+      series: [{ key: 'amqp.handshakes.rejected/s', label: 'Rejected handshakes' },
+        { key: 'amqp.handshakes.failed/s', label: 'Handshakes failed' },
         { key: 'amqp.connections.refused/s', label: 'Capacity refusals' }] },
     { title: 'Lease & publish activity', description: 'Lease renewals, abandons and deduplication per second', series: settlements },
   ],
 }
 
 function useSeries(scope: Scope, live: Live, minutes: number) {
-  const history = useLoad<History>(path('/telemetry/history', { ...scope, minutes }))
+  const history = useLoad<History>(path('/telemetry/history', { ...scope, minutes, aggregation: 'peaks' }))
+  useRefreshInterval(history.refresh, 60_000)
+  const previousStatus = useRef(live.status)
+  useEffect(() => {
+    if (previousStatus.current === 'stale' && live.status === 'live') history.refresh()
+    previousStatus.current = live.status
+  }, [live.status, history.refresh])
   const end = live.sample?.timeMs
+  const peakIntervalMs = history.data?.aggregation === 'peaks' ? history.data.bucketMs : undefined
   const points = useMemo(() => {
     const floor = (end ?? Date.now()) - minutes * 60_000
     const values = new Map<number, Point>()
     for (const point of [...(history.data?.points ?? []), ...live.points]) {
-      if (point.timeMs >= floor) values.set(point.timeMs, point)
+      const timeMs = peakIntervalMs ? Math.floor(point.timeMs / peakIntervalMs) * peakIntervalMs : point.timeMs
+      if (timeMs + (peakIntervalMs ?? 0) < floor) continue
+      if (peakIntervalMs == null) {
+        values.set(timeMs, point)
+        continue
+      }
+      const peak = values.get(timeMs) ?? { timeMs, values: {} }
+      for (const [key, value] of Object.entries(point.values)) {
+        const previous = peak.values[key]
+        if (value != null && (previous == null || value > previous)) peak.values[key] = value
+      }
+      values.set(timeMs, peak)
     }
     return [...values.values()].sort((a, b) => a.timeMs - b.timeMs)
-  }, [history.data, live.points, minutes, end])
+  }, [history.data, live.points, minutes, end, peakIntervalMs])
+  const start = end == null ? undefined : end - minutes * 60_000
   return {
-    points, cadence: history.data?.bucketMs, error: history.error, refresh: history.refresh,
-    loading: history.loading, bounds: end == null ? undefined : [end - minutes * 60_000, end] as const,
+    points, cadence: history.data?.bucketMs, peakIntervalMs, error: history.error,
+    loading: history.loading, bounds: start == null || end == null ? undefined
+      : [peakIntervalMs ? Math.floor(start / peakIntervalMs) * peakIntervalMs : start, end] as const,
   }
 }
 function Range({ minutes, change }: { minutes: number; change: (minutes: number) => void }) {
@@ -73,6 +96,7 @@ const operationalSignals = [
   ] },
   { component: 'amqp', title: 'AMQP', readings: [
     ['Connections', 'amqp.connections.current', ''], ['Failed handshakes', 'amqp.handshakes.failed/s', '/s'],
+    ['Rejected handshakes', 'amqp.handshakes.rejected/s', '/s'],
     ['Capacity refusals', 'amqp.connections.refused/s', '/s'],
   ] },
   { component: 'storage', title: 'Storage', readings: [
@@ -259,6 +283,7 @@ function ResourceCatalog({ kind, auth, namespace }: { kind: Kind; auth: Auth; na
       {list.loading ? <Empty text="Loading resources…" /> : list.data?.items.length ? <div className="table-wrap">
         <table><thead><tr><th>Name</th>{kind !== 'namespace' && <th>Namespace</th>}
           {kind === 'subscription' && <><th>Topic</th><th>Filters</th></>}
+          {isDeliveryTarget(kind) && <th>Delivery</th>}
           <th>Pending</th><th>Dead letters</th><th>Actions</th></tr></thead>
           <tbody>{list.data.items.map(resource => {
             const url = resource.kind === 'namespace' ? resourceLink('queue', resource.name)
@@ -268,6 +293,8 @@ function ResourceCatalog({ kind, auth, namespace }: { kind: Kind; auth: Auth; na
               <td><a className="table-link" href={url}><ResourceIcon size={16} aria-hidden />{resource.name}</a></td>
               {kind !== 'namespace' && <td className="mono">{resource.namespace}</td>}
               {kind === 'subscription' && <><td>{resource.topic}</td><td>{resource.filters.join(', ')}</td></>}
+              {isDeliveryTarget(kind) && <td>{resource.deliveryState
+                ? <TargetDeliveryBadge paused={resource.deliveryState.paused} /> : '—'}</td>}
               <td>{resource.counts ? number.format(resource.counts.pending) : '—'}</td>
               <td>{resource.counts ? number.format(resource.counts.deadLettered) : '—'}</td>
               <td><div className="row-actions">
@@ -285,17 +312,25 @@ function ResourceCatalog({ kind, auth, namespace }: { kind: Kind; auth: Auth; na
         loading={list.loading || list.refreshing} count={list.data?.items.length} />}
     </section>
     {editor && <ResourceEditor {...editor} auth={auth} close={() => setEditor(undefined)}
-      saved={() => { setMessage(`Resource ${editor.mode === 'delete' ? 'deleted' : 'saved'}.`); list.refresh(); setEditor(undefined) }} />}
+      saved={() => {
+        setMessage(`Resource ${editor.mode === 'delete' ? 'deleted' : 'saved'}.`)
+        list.refresh()
+        setEditor(current => current === editor ? undefined : current)
+      }} />}
   </>
 }
 
 function ResourceEditor({ resource, mode, auth, close, saved }: { resource: Resource; mode: 'create' | 'update' | 'delete'; auth: Auth; close: () => void; saved: () => void }) {
-  const [form, setForm] = useState(resource)
+  const [form, setForm] = useState({
+    kind: resource.kind, namespace: resource.namespace, name: resource.name, topic: resource.topic,
+  })
   const [filters, setFilters] = useState(resource.filters.join('\n'))
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const submit = async (event: FormEvent) => {
-    event.preventDefault(); setBusy(true); setError('')
+    event.preventDefault()
+    if (busy) return
+    setBusy(true); setError('')
     try {
       await request('/resources', mode === 'create' ? 'POST' : mode === 'update' ? 'PUT' : 'DELETE', {
         ...form, namespace: form.kind === 'namespace' ? form.name : form.namespace,
@@ -304,35 +339,114 @@ function ResourceEditor({ resource, mode, auth, close, saved }: { resource: Reso
       saved()
     } catch (error) { setError((error as Error).message) } finally { setBusy(false) }
   }
-  return <Modal title={mode === 'delete' ? `Delete ${resource.kind}` : mode === 'update' ? 'Edit subject filters' : `New ${resource.kind}`} close={close}>
+  return <Modal title={mode === 'delete' ? `Delete ${resource.kind}` : mode === 'update' ? 'Edit subject filters' : `New ${resource.kind}`} close={close} busy={busy}>
     <form className="stack" onSubmit={submit}>
-      {mode === 'delete' ? <p>Delete <strong>{resource.name}</strong>? The resource must be empty and unreferenced.</p> :
-        <>
-          {resource.kind !== 'namespace' && <Field label="Namespace">
-            {mode === 'create' && !canAccess(auth, 'admin') ?
-              <select required value={form.namespace} onChange={event => setForm({ ...form, namespace: event.target.value })}>
-                <option value="">Choose a namespace</option>
-                {namespacesWithRole(auth, 'admin').map(namespace => <option key={namespace}>{namespace}</option>)}
-              </select> :
-              <input required disabled={mode !== 'create'} value={form.namespace}
-                onChange={event => setForm({ ...form, namespace: event.target.value })} />}
-          </Field>}
-          {resource.kind === 'subscription' && <Field label="Topic"><input required disabled={mode !== 'create'}
-            value={form.topic ?? ''} onChange={event => setForm({ ...form, topic: event.target.value })} /></Field>}
-          <Field label="Name"><input required disabled={mode !== 'create'} value={form.name}
-            onChange={event => setForm({ ...form, name: event.target.value })} /></Field>
-          {resource.kind === 'subscription' && <Field label="Subject filters, one per line"><textarea required rows={4} value={filters}
-            onChange={event => setFilters(event.target.value)} /></Field>}
-        </>}
+      <fieldset className="stack dialog-fields" disabled={busy}>
+        {mode === 'delete' ? <p>Delete <strong>{resource.name}</strong>? The resource must be empty and unreferenced.</p> :
+          <>
+            {resource.kind !== 'namespace' && <Field label="Namespace">
+              {mode === 'create' && !canAccess(auth, 'admin') ?
+                <select required value={form.namespace} onChange={event => setForm({ ...form, namespace: event.target.value })}>
+                  <option value="">Choose a namespace</option>
+                  {namespacesWithRole(auth, 'admin').map(namespace => <option key={namespace}>{namespace}</option>)}
+                </select> :
+                <input required disabled={mode !== 'create'} value={form.namespace}
+                  onChange={event => setForm({ ...form, namespace: event.target.value })} />}
+            </Field>}
+            {resource.kind === 'subscription' && <Field label="Topic"><input required disabled={mode !== 'create'}
+              value={form.topic ?? ''} onChange={event => setForm({ ...form, topic: event.target.value })} /></Field>}
+            <Field label="Name"><input required disabled={mode !== 'create'} value={form.name}
+              onChange={event => setForm({ ...form, name: event.target.value })} /></Field>
+            {resource.kind === 'subscription' && <Field label="Subject filters, one per line"><textarea required rows={4} value={filters}
+              onChange={event => setFilters(event.target.value)} /></Field>}
+          </>}
+      </fieldset>
       <Notice message={error} />
-      <div className="form-actions"><Button onClick={close}>Cancel</Button>
-        <Button type="submit" disabled={busy} variant={mode === 'delete' ? 'danger' : 'primary'}>{mode === 'delete' ? 'Delete resource' : 'Save resource'}</Button></div>
+      <div className="form-actions"><Button onClick={close} disabled={busy}>Cancel</Button>
+        <Button type="submit" disabled={busy} variant={mode === 'delete' ? 'danger' : 'primary'}>
+          {mode === 'delete' ? busy ? 'Deleting…' : 'Delete resource' : busy ? 'Saving…' : 'Save resource'}</Button></div>
     </form>
   </Modal>
 }
 
 const pendingAge = [{ key: 'oldestMs', label: 'Oldest pending (ms)' }]
 const readyAge = { key: 'oldestReadyAgeMs', label: 'Oldest ready (ms)' }
+
+function isDeliveryTarget(kind: Kind) {
+  return kind === 'queue' || kind === 'subscription'
+}
+
+function TargetDeliveryBadge({ paused }: { paused: boolean }) {
+  return <Status value={paused ? 'paused' : 'active'} label={paused ? 'Paused' : 'Active'} />
+}
+
+function DeliveryControl({ resource, auth, live }: { resource: Resource; auth: Auth; live: Live }) {
+  const route = path('/resources/delivery-state', {
+    kind: resource.kind, namespace: resource.namespace, name: resource.name, topic: resource.topic,
+  })
+  const liveState = live.status === 'live' && live.sample?.deliveryState ? live.sample.deliveryState : undefined
+  const fallback = useLoad<ResourceDeliveryState>(liveState ? null : route)
+  useRefreshInterval(fallback.refresh, 10_000, !liveState)
+  const [confirmed, setConfirmed] = useState<{ state: ResourceDeliveryState; sampleTime?: number }>()
+  const [pending, setPending] = useState<boolean>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const canWrite = canAccess(auth, 'admin', resource.namespace)
+  const current = confirmed && (liveState ? live.sample?.targetAtMs === confirmed.sampleTime : fallback.refreshing || fallback.loading)
+    ? confirmed.state : liveState ?? fallback.data
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    if (busy || pending === undefined) return
+    setBusy(true)
+    setError('')
+    try {
+      const updated = await request<ResourceDeliveryState>(route, 'PUT', { paused: pending }, auth.csrf)
+      setConfirmed({ state: updated, sampleTime: live.sample?.targetAtMs })
+      setNotice(updated.paused ? 'Delivery paused.' : 'Delivery resumed.')
+      setPending(undefined)
+      fallback.refresh()
+    } catch (error) {
+      setError((error as Error).message)
+      fallback.refresh()
+    } finally { setBusy(false) }
+  }
+
+  return <>
+    <section className="scope-banner delivery-control" aria-label="Delivery control">
+      <div>
+        <div className="delivery-control-title"><strong>Delivery</strong>
+          {current ? <TargetDeliveryBadge paused={current.paused} />
+            : <span>{fallback.loading ? 'Checking status…' : 'Status unavailable'}</span>}
+        </div>
+        {current?.paused && <p>Paused since {timestamp(current.pausedSinceMs)}. Publishing and settlement of valid leases continue.</p>}
+        {!liveState && fallback.error && <p>{fallback.error}</p>}
+      </div>
+      {current && canWrite && <Button disabled={!liveState && !!fallback.error} onClick={() => {
+        setError('')
+        setNotice('')
+        setPending(!current.paused)
+      }}>{current.paused ? <Play size={16} aria-hidden /> : <Pause size={16} aria-hidden />}
+        {current.paused ? 'Resume delivery' : 'Pause delivery'}
+      </Button>}
+    </section>
+    <Notice message={notice} success />
+    {pending !== undefined && <Modal title={pending ? 'Pause delivery' : 'Resume delivery'} busy={busy} close={() => setPending(undefined)}>
+      <form className="stack" onSubmit={submit}>
+        <p>{pending ? 'Pause' : 'Resume'} delivery for <strong>{resource.topic ? resource.topic + '/' : ''}{resource.name}</strong> in {resource.namespace}?</p>
+        <p>{pending
+          ? 'Consumers stop receiving new leases. Publishing continues, and consumers can settle leases that are still valid. TTL, scheduled deliveries and retry waits freeze until you resume.'
+          : 'Consumers can lease eligible deliveries again. TTL, scheduled deliveries and retry waits continue from where they paused.'}</p>
+        <Notice message={error} />
+        <div className="form-actions"><Button disabled={busy} onClick={() => setPending(undefined)}>Cancel</Button>
+          <Button type="submit" variant="primary" disabled={busy}>
+            {pending ? busy ? 'Pausing…' : 'Pause delivery' : busy ? 'Resuming…' : 'Resume delivery'}
+          </Button></div>
+      </form>
+    </Modal>}
+  </>
+}
 
 function ResourceDetail({ resource, auth, listNamespace }: { resource: Resource; auth: Auth; listNamespace: string }) {
   const scope = scopeFor(resource)
@@ -367,20 +481,27 @@ function ResourceDetail({ resource, auth, listNamespace }: { resource: Resource;
         </a>
       </div>
     </div>
+    {isDeliveryTarget(resource.kind) && <>
+      <DeliveryControl resource={resource} auth={auth} live={live} />
+      <RetryControl key={[resource.namespace, resource.topic, resource.name].join('/')} resource={resource} auth={auth} />
+    </>}
     <div className="metrics-grid metric-band" aria-label="Delivery totals">
       <Metric label="Pending" value={counts?.pending} icon={<Layers3 size={17} />} />
-      <Metric label="Ready" value={counts?.ready} icon={<Gauge size={17} />} />
+      <Metric label="Ready now" value={counts?.ready} icon={<Gauge size={17} />} />
       <Metric label="Stored as leased" value={counts?.leased} icon={<Clock3 size={17} />} />
       <Metric label="Dead letters" value={counts?.deadLettered} icon={<Radio size={17} />} />
     </div>
     <dl className="delivery-breakdown" aria-label="Delivery lifecycle totals">
       {resource.kind !== 'topic' && <>
+        {live.sample?.deliveryState?.paused && <div><dt>Ready after resume</dt><dd>{counts?.readyAfterResume == null
+          ? '—' : number.format(counts.readyAfterResume)}</dd></div>}
         <div><dt>Scheduled</dt><dd>{counts?.scheduled == null ? '—' : number.format(counts.scheduled)}</dd></div>
         <div><dt>Oldest ready</dt><dd>{counts?.oldestReadyAgeMs != null
           ? `${number.format(counts.oldestReadyAgeMs / 1000)} s`
           : counts?.ready === 0 ? 'No ready deliveries' : 'Unavailable'}</dd></div>
         <div><dt>Next scheduled</dt><dd>{counts?.nextScheduledAtMs != null
           ? <MessageTime value={counts.nextScheduledAtMs} />
+          : counts?.nextScheduledInMs != null ? <FrozenWait ms={counts.nextScheduledInMs} />
           : counts?.scheduled === 0 ? 'No scheduled deliveries' : 'Unavailable'}</dd></div>
       </>}
       {([['Delayed retry', 'retryDelayed'], ['Expired leases', 'expiredLeases'], ['TTL due', 'ttlDue'], ['Completed', 'completed']] as const)
@@ -408,7 +529,7 @@ function ResourceDetail({ resource, auth, listNamespace }: { resource: Resource;
           : 'Pending age starts at acceptance. Ready age starts when a delivery becomes eligible.'}
           series={resource.kind === 'topic' ? pendingAge : [...pendingAge, readyAge]} {...series} cadence={series.cadence ?? 15000} />
         {resource.kind !== 'topic' && <Chart title="Delivery availability"
-          description="Deliveries eligible now, scheduled for later or waiting for retry"
+          description="Ready now, ready after resume, scheduled or waiting for retry"
           series={deliveryEligibility} {...series} cadence={series.cadence ?? 15000} />}
       </div></Suspense>
     </section>
@@ -441,7 +562,7 @@ export function DeadLetters({ auth, params }: { auth: Auth; params: URLSearchPar
 }
 
 const deliveryStates: Record<string, string> = {
-  ready: 'Ready now', scheduled: 'Scheduled', retry_delayed: 'Delayed retry', available: 'Stored as available', leased: 'Stored as leased',
+  ready: 'Ready now', paused: 'Ready after resume', scheduled: 'Scheduled', retry_delayed: 'Delayed retry', available: 'Stored as available', leased: 'Stored as leased',
   expired_lease: 'Expired lease', completed: 'Completed', dead_lettered: 'Dead lettered', ttl_due: 'TTL due',
   attempts_exhausted: 'Attempts exhausted',
 }
@@ -465,7 +586,7 @@ function Messages({ scope, auth, view, dead = false }: {
   const topic = scope.kind === 'topic'
   const firstPage = !cursors.length
   const list = useLoad<Page<Item>>(path('/messages', { ...scope, before: cursors.at(-1), subject: applied.subject,
-    id: applied.id, state: dead ? 'dead_lettered' : applied.state, fromMs: dateResult(applied.from), toMs: dateResult(applied.to) }))
+    id: applied.id, state: dead ? 'dead_lettered' : applied.state, sort: dead ? 'dead_lettered' : undefined, fromMs: dateResult(applied.from), toMs: dateResult(applied.to) }))
   const items = list.data?.items ?? []
   const canRedrive = (item: Item) => item.state === 'dead_lettered' && canAccess(auth, 'operator', item.namespace)
   const eligible = items.flatMap(item => item.deliveryId && canRedrive(item) ? [item.deliveryId] : [])
@@ -482,21 +603,21 @@ function Messages({ scope, auth, view, dead = false }: {
 
   const setFilter = (key: keyof typeof filters, value: string) => dispatch({ type: 'editFilter', key, value })
   const toggleIds = (ids: string[], checked: boolean) => dispatch({ type: 'toggleSelection', ids, checked })
-  const showMessage = (item: Pick<Item, 'messageId' | 'deliveryId'>) => dispatch({ type: 'showMessage', item })
+  const showMessage = (item: MessageReference) => dispatch({ type: 'showMessage', item })
   const confirmRedrive = (ids: string[]) => dispatch({ type: 'confirmRedrive', ids })
   const closeDialog = () => dispatch({ type: 'closeDialog' })
   const filtered = Object.values(applied).some(Boolean)
   const hasDraft = Object.values(filters).some(Boolean)
   const labels = {
     id: topic ? 'Message ID' : 'Delivery ID', subject: 'Subject', state: topic ? 'Delivery state' : 'State',
-    from: 'Accepted after', to: 'Accepted before',
+    from: dead ? 'Dead-lettered after' : 'Accepted after', to: dead ? 'Dead-lettered before' : 'Accepted before',
   }
   return <section className="panel data-panel messages" aria-label={topic ? 'Published messages' : 'Deliveries'} aria-busy={list.loading}>
     <div className="table-toolbar">
       <div><h2 id="broker-results" tabIndex={-1}>{topic ? 'Published messages' : 'Deliveries'}</h2>
         <p>{follow && marked.size ? 'Auto-refresh paused while items are selected.'
           : follow && !firstPage ? 'Auto-refresh resumes on the first page.'
-            : applied.state === 'scheduled' ? 'Earliest scheduled first' : 'Newest entries first'}</p>
+            : dead ? 'Most recent failure first' : applied.state === 'scheduled' ? 'Earliest scheduled first' : 'Newest entries first'}</p>
       </div>
       <div className="heading-actions"><label className="check"><input type="checkbox" checked={follow}
         onChange={event => dispatch({ type: 'setFollow', follow: event.target.checked })} /> Live first page</label>
@@ -565,12 +686,14 @@ function Messages({ scope, auth, view, dead = false }: {
         <td><button className="table-link subject-link" onClick={() => showMessage(item)}>{item.subject}</button></td>
         {dead && <td className="mono">{item.namespace} / {item.target}{item.subscription && `/${item.subscription}`}</td>}
         <td><DeliveryState state={item.state} status={item.status} />
-          {item.status === 'scheduled' && <small>Scheduled for <MessageTime value={item.scheduledAtMs} /></small>}
-          {item.status === 'delayed' && <small>Retry at <MessageTime value={item.availableAtMs} /></small>}</td>
-        <td>{item.attempt ?? item.deliveryCount ?? '—'}</td>
+          {(item.status === 'scheduled' || item.status === 'delayed') && <small>
+            {item.deliveryPaused && item.availableInMs != null ? <FrozenWait ms={item.availableInMs} />
+              : <>{item.status === 'scheduled' ? 'Scheduled for' : 'Retry at'} <MessageTime value={item.availableAtMs} /></>}
+          </small>}</td>
+        <td>{item.attempt != null ? <Attempts count={item.attempt} limit={item.maxAttempts} /> : item.deliveryCount ?? '—'}</td>
         <td>{timestamp(dead ? item.deadLetteredAtMs : item.acceptedAtMs)}
-          {!dead && item.status !== 'scheduled' && item.scheduledAtMs != null &&
-            <small>Scheduled for <MessageTime value={item.scheduledAtMs} /></small>}</td>
+          {topic && item.scheduledAtMs != null &&
+            <small>Original schedule <MessageTime value={item.scheduledAtMs} /></small>}</td>
         {dead && <><td>{item.reason?.replaceAll('_', ' ')}</td>
           <td>{item.redriveMessageId ? <button className="table-link" onClick={() => showMessage({ messageId: item.redriveMessageId!,
             deliveryId: item.redriveDeliveryId })}>Delivery #{item.redriveDeliveryId}</button> : '—'}</td></>}
@@ -584,7 +707,7 @@ function Messages({ scope, auth, view, dead = false }: {
         : 'No entries match the applied filters.' : dead ? 'No dead letters in this scope.' : 'No entries in this resource yet.'} />}
     {(list.data || cursors.length > 0) && <Pager cursors={cursors} next={list.data?.nextBefore} update={cursors => dispatch({ type: 'changePage', cursors })}
       loading={list.loading || list.refreshing} count={list.data?.items.length} />}
-    {dialog?.kind === 'message' && <MessageDialog key={dialog.item.messageId} item={dialog.item} auth={auth} close={closeDialog} />}
+    {dialog?.kind === 'message' && <MessageDialog key={dialog.item.messageId} item={dialog.item} open={showMessage} auth={auth} close={closeDialog} />}
     {dialog?.kind === 'redrive' && <Redrive ids={dialog.ids} auth={auth} close={closeDialog} saved={redriven} />}
   </section>
 }
@@ -592,11 +715,20 @@ function Messages({ scope, auth, view, dead = false }: {
 function decodePayload(message: Message): { bytes: Uint8Array<ArrayBuffer>; text?: string; mode: string } | null {
   if (message.payloadBase64 == null) return null
   const bytes = Uint8Array.from(atob(message.payloadBase64), char => char.charCodeAt(0))
-  const media = message.contentType.toLowerCase().split(';')[0]
-  if (media === 'application/json' || media.endsWith('+json') || media.startsWith('text/')) {
-    const text = new TextDecoder().decode(bytes)
-    if (media === 'application/json' || media.endsWith('+json')) {
-      try { return { bytes, text: JSON.stringify(JSON.parse(text), null, 2), mode: 'JSON' } } catch { return { bytes, text, mode: 'Text' } }
+  const media = message.contentType.split(';', 1)[0].trim().toLowerCase()
+  const json = media === 'application/json' || media.endsWith('+json')
+  if (json || media.startsWith('text/')) {
+    const parameters = message.contentType.matchAll(/;\s*([^=;\s]+)\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;\s]+))/g)
+    const charset = Array.from(parameters).find(([, name]) => name.toLowerCase() === 'charset')
+    let text: string
+    try {
+      text = new TextDecoder(charset ? (charset[2] ?? charset[3]).replace(/\\(.)/g, '$1') : 'utf-8', { fatal: true }).decode(bytes)
+    } catch {
+      return { bytes, mode: 'Text preview unavailable' }
+    }
+    if (json) {
+      try { return { bytes, text: JSON.stringify(JSON.parse(text), null, 2), mode: 'JSON' } }
+      catch { return { bytes, text, mode: 'Text' } }
     }
     return { bytes, text, mode: 'Text' }
   }
@@ -606,6 +738,14 @@ const messageTimeFormat = new Intl.DateTimeFormat(undefined, {
   year: 'numeric', month: 'short', day: 'numeric',
   hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short',
 })
+
+function duration(ms: number) {
+  return ms < 60_000 ? `${number.format(ms / 1000)} s` : `${number.format(ms / 60_000)} min`
+}
+
+function FrozenWait({ ms }: { ms: number }) {
+  return <>{duration(ms)} after resume</>
+}
 
 function MessageTime({ value }: { value?: number | null }) {
   if (value == null) return <>—</>
@@ -618,7 +758,9 @@ function DeliveryState({ state, status }: { state?: string; status: string }) {
     {state && state !== status && <small>Stored as {state.replaceAll('_', ' ')}</small>}</>
 }
 
-function MessageDialog({ item, auth, close }: { item: Pick<Item, 'messageId' | 'deliveryId'>; auth: Auth; close: () => void }) {
+function MessageDialog({ item, auth, close, open }: { item: MessageReference; auth: Auth; close: () => void
+  open: (link: MessageReference) => void }) {
+  const [expanded, setExpanded] = useState(item.focusHistory ? item.deliveryId : undefined)
   const [reveal, setReveal] = useState(false)
   const [cursors, setCursors] = useState<string[]>([])
   const [copied, setCopied] = useState(false)
@@ -630,6 +772,18 @@ function MessageDialog({ item, auth, close }: { item: Pick<Item, 'messageId' | '
   const canReadPayload = !!message && canAccess(auth, 'operator', message.namespace)
   const payload = useLoad<Message>(reveal && canReadPayload ? path(route, { payload: 'true' }) : null)
   const deliveries = cursors.length ? page.data : message
+  const history = useDeliveryHistory(message?.namespace, expanded)
+  const refreshPage = cursors.length ? page.refresh : metadata.refresh
+  const selectedOutsidePage = deliveries && item.deliveryId && !cursors.length &&
+    !deliveries.deliveries.some(d => d.id === item.deliveryId)
+  const toggle = (id: string) => <button className="table-link" aria-label={`History for delivery #${id}`}
+    aria-expanded={expanded === id} onClick={() => {
+      if (expanded) refreshPage()
+      setExpanded(expanded === id ? undefined : id)
+    }}>{expanded === id ? 'Hide history' : 'History'}</button>
+  const timeline = expanded && message && <DeliveryHistory key={expanded} id={expanded} view={history}
+    acceptedAtMs={message.acceptedAtMs} focus={!!item.focusHistory && expanded === item.deliveryId}
+    open={link => open({ ...link, focusHistory: true })} />
   const body = useMemo(() => payload.data ? decodePayload(payload.data) : null, [payload.data])
   const download = () => {
     if (!body) return
@@ -651,8 +805,8 @@ function MessageDialog({ item, auth, close }: { item: Pick<Item, 'messageId' | '
         <p>{message.namespace}{item.deliveryId && ` · Selected delivery #${item.deliveryId}`}</p></div></div>
       <dl className="definition message-definition">
         {Object.entries({ Accepted: <MessageTime value={message.acceptedAtMs} />,
-          'Scheduled for': message.scheduledAtMs != null ? <MessageTime value={message.scheduledAtMs} /> : null,
-          Expires: message.expiresAtMs != null ? <MessageTime value={message.expiresAtMs} /> : null,
+          'Original schedule': message.scheduledAtMs != null ? <MessageTime value={message.scheduledAtMs} /> : null,
+          'Original expiry': message.expiresAtMs != null ? <MessageTime value={message.expiresAtMs} /> : null,
           'TTL (ms)': message.ttlMs, 'Content type': message.contentType,
           Correlation: message.correlationId, Deduplication: message.deduplicationKey }).filter(([, value]) => value != null)
           .map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
@@ -676,25 +830,40 @@ function MessageDialog({ item, auth, close }: { item: Pick<Item, 'messageId' | '
       </section>
       <section className="drawer-section" aria-label="Delivery history">
         <div className="payload-head"><h3>Delivery details</h3>
-          <Refresh run={cursors.length ? page.refresh : metadata.refresh}
-            busy={page.loading || page.refreshing || metadata.refreshing} /></div>
+          <Refresh run={() => { refreshPage(); if (expanded) history.refresh() }}
+            busy={page.loading || page.refreshing || metadata.refreshing || history.refreshing} /></div>
         <Notice message={page.error} />
         {page.loading && <Empty text="Loading deliveries…" />}
-        {deliveries && <div className="table-wrap"><table><thead><tr><th>ID</th><th>Target</th><th>State</th><th>Attempt</th><th>Timing</th></tr></thead>
-          <tbody>{deliveries.deliveries.map(delivery => <tr key={delivery.id}>
-            <td className="mono">#{delivery.id}</td><td>{delivery.target}{delivery.subscription ? '/' + delivery.subscription : ''}</td>
+        {selectedOutsidePage && item.deliveryId && <div className="delivery-pages">
+          <p>Selected delivery #{item.deliveryId} is on another page. {toggle(item.deliveryId)}</p>
+          {expanded === item.deliveryId && timeline}
+        </div>}
+        {deliveries && <div className="table-wrap delivery-pages"><table><thead><tr><th>ID</th><th>Target</th><th>State</th><th>Attempt</th><th>Timing</th></tr></thead>
+          <tbody>{deliveries.deliveries.map(snapshot => {
+            const delivery = history.data?.id === snapshot.id ? history.data : snapshot
+            return <Fragment key={delivery.id}><tr>
+            <td><span className="mono">#{delivery.id}</span><br />{toggle(delivery.id)}</td><td>{delivery.target}{delivery.subscription ? '/' + delivery.subscription : ''}</td>
             <td><DeliveryState state={delivery.state} status={delivery.removedAtMs ? 'removed_after_redrive' : delivery.status} />
-              {delivery.reason && <small>{delivery.reason.replaceAll('_', ' ')}</small>}</td><td>{delivery.attempt}</td>
-            <td>{delivery.state === 'available' && <div>{delivery.status === 'scheduled' ? 'Scheduled for'
-              : delivery.status === 'delayed' ? 'Retry at' : 'Available since'} <MessageTime value={delivery.availableAtMs} /></div>}
+              {delivery.reason && <small>{delivery.reason.replaceAll('_', ' ')}</small>}</td><td><Attempts count={delivery.attempt} limit={delivery.maxAttempts} /></td>
+            <td>{(delivery.status === 'scheduled' || delivery.status === 'delayed') && delivery.availableInMs != null
+              && <div><FrozenWait ms={delivery.availableInMs} /></div>}
+              {delivery.availableAtMs != null && ['scheduled', 'delayed', 'ready'].includes(delivery.status) &&
+                <div>{delivery.status === 'scheduled' ? 'Scheduled for'
+                : delivery.status === 'delayed' ? 'Retry at' : 'Available since'} <MessageTime value={delivery.availableAtMs} /></div>}
+              {delivery.deliveryPaused && delivery.ttlRemainingMs != null && <div>TTL remaining {duration(delivery.ttlRemainingMs)} (frozen)</div>}
+              {delivery.expiresAtMs != null && <div>TTL ends <MessageTime value={delivery.expiresAtMs} /></div>}
               {delivery.leaseExpiresAtMs != null && <div>Lease end {timestamp(delivery.leaseExpiresAtMs)}</div>}
               {delivery.completedAtMs != null && <div>Completed {timestamp(delivery.completedAtMs)}</div>}
               {delivery.deadLetteredAtMs != null && <div>Dead-lettered {timestamp(delivery.deadLetteredAtMs)}</div>}
               {delivery.removedAtMs != null && <small>Removed {timestamp(delivery.removedAtMs)}</small>}
               {delivery.leaseOwner && <small>Owner {delivery.leaseOwner}</small>}</td>
-          </tr>)}</tbody></table></div>}
+          </tr>
+          {expanded === delivery.id && <tr><td colSpan={5} className="history-cell">
+            {timeline}
+          </td></tr>}
+          </Fragment>})}</tbody></table></div>}
         {(cursors.length > 0 || deliveries?.nextBefore) && <Pager cursors={cursors} next={deliveries?.nextBefore}
-          update={setCursors} loading={page.loading} count={deliveries?.deliveries.length} />}
+          update={next => { setExpanded(undefined); setCursors(next) }} loading={page.loading} count={deliveries?.deliveries.length} />}
       </section>
     </>}
   </Modal>

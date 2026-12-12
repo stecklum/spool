@@ -50,7 +50,7 @@ The example assumes the queue and application exist. [Provision them in the quic
 
 ## Administration endpoints
 
-In the [federated profile](auth-profiles.md#federated-setup), send a token for the management audience to the management origin. A management binding grants specific list and create actions on queues, topics and subscriptions in its namespace. Use the private control socket for namespace provisioning, policy and application keys. Paths are relative to `/v1`.
+In the [federated profile](auth-profiles.md#federated-setup), send a token for the management audience to the management origin. A management binding grants specific list, create and delivery-state actions on queues, topics and subscriptions in its namespace. Retention has separate read and write permissions. Use the private control socket for namespace provisioning, policy and application keys. Paths are relative to `/v1`.
 
 | Method and path | Request or query | Success |
 | --- | --- | --- |
@@ -60,8 +60,51 @@ In the [federated profile](auth-profiles.md#federated-setup), send a token for t
 | `GET /namespaces/{namespace}/topics` | Optional `limit` and `after`. | 200 name page. |
 | `POST /namespaces/{namespace}/topics/{topic}/subscriptions` | `{"name":"audit","filters":["orders.*"]}` | 201 with `name` and `filters`. |
 | `GET /namespaces/{namespace}/topics/{topic}/subscriptions` | Path namespace and topic. | 200 with `subscriptions`. |
+| `GET /namespaces/{namespace}/queues/{queue}/delivery-state` | Requires `queue:list`. | 200 with delivery state. |
+| `PUT /namespaces/{namespace}/queues/{queue}/delivery-state` | `{"paused":true}` or `{"paused":false}`. Requires `queue:pause`. | 200 with delivery state. |
+| `GET /namespaces/{namespace}/topics/{topic}/subscriptions/{subscription}/delivery-state` | Requires `subscription:list`. | 200 with delivery state. |
+| `PUT /namespaces/{namespace}/topics/{topic}/subscriptions/{subscription}/delivery-state` | `{"paused":true}` or `{"paused":false}`. Requires `subscription:pause`. | 200 with delivery state. |
+| `GET /namespaces/{namespace}/messages/{id}/history` | `history:read`, optional `before` delivery ID. | 200 with up to ten deliveries and their attempts. |
+| `GET /namespaces/{namespace}/deliveries/{id}/history` | `history:read`. | 200 with a single delivery and its attempts. |
+| `GET /namespaces/{namespace}/retention` | Requires `retention:read`. | 200 with the policy and scan status. |
+| `PUT /namespaces/{namespace}/retention` | Requires `retention:write`. Supply `{"enabled":true,"retentionDays":30,"expectedRevision":42}`. | 200 with the saved policy and scan status. |
 
-Pages return `items` and `nextAfter`. The page limit defaults to 50 and accepts 1–100. Feed the exact `nextAfter` value into the next request's `after` parameter until it is null.
+Read the current `revision` before updating. New namespaces start with `enabled=false` and `retentionDays=30`. Revisions are opaque and can skip numbers. Replace `42` with the returned revision. Set `retentionDays` to a whole number of at least seven. Setting `enabled=false` stops automatic cleanup. A stale revision returns HTTP 409, including after deletion and recreation of the namespace. Fetch the latest policy and reconcile changes before retrying. [Scan status and eligibility](operations.md#automatic-cleanup)
+
+Delivery state contains `paused` and `pausedSinceMs` (Unix milliseconds, or null while active). Pause and resume are idempotent and available on the management listener using a token for the configured management audience.
+
+Resource list pages return `items` and `nextAfter`. The page limit defaults to 50 and accepts 1–100. Feed the exact `nextAfter` value into the next request's `after` parameter until it is null.
+
+## Retry policies
+
+On the management listener use either target path.
+
+- `/v1/namespaces/{namespace}/queues/{queue}/retry-policy`
+- `/v1/namespaces/{namespace}/topics/{topic}/subscriptions/{subscription}/retry-policy`
+
+Read the policy with `GET` and the namespace permission `retry:read`. For `PUT` or `DELETE` grant `retry:write`. Supply the target's latest revision. For example, if the revision is 12, send this complete JSON body with `PUT`.
+
+```json
+{
+  "initialDelayMs": 30000,
+  "multiplier": 3,
+  "maxDelayMs": 900000,
+  "maxAttempts": 6,
+  "expectedRevision": 12
+}
+```
+
+All three methods return HTTP 200 on success with the four settings, `source` (`custom` or `default`), `revision`, nullable `updatedAtMs`, `appliesTo` (`new_deliveries`), `retryScheduleMs` and `totalRetryDelayMs`. This example yields waits of `[30000, 90000, 270000, 810000, 900000]` for a total of 35 minutes.
+
+To restore the defaults append `?expectedRevision=13` to the target path and use `DELETE` if 13 is the current revision. On HTTP 409 (`retry_revision_conflict`), fetch the policy again and reconcile changes. See [settings and limits](messaging.md#retry-policies). Each delivery in a history response includes its saved settings in `retryPolicy`.
+
+## Delivery history
+
+Use a management access token with `history:read` for the specified namespace. For example, request `GET /v1/namespaces/demo/messages/123/history` on the management listener. Both endpoints return `namespace`, `messageId`, `targetKind`, `target`, `acceptedAtMs`, `scheduledAtMs`, `deliveries` and `nextBefore`. IDs are decimal strings. Times are Unix milliseconds.
+
+Message pages list the highest delivery IDs first. Pass `nextBefore` as `?before=...` until it is null. Each delivery includes its ID, subscription, stored state, terminal timestamps and reason, optional redrive links, `partial` flag and newest-first `attempts`. A missing or pruned record returns HTTP 404 with `history_not_found`. Missing permissions return HTTP 403.
+
+Each attempt reports `attempt`, `application`, `transport` (http, amqp or webhook), `startedAtMs`, `leaseExpiresAtMs`, `renewals`, `releases`, `lastReleaseMs`, `finishedAtMs`, `outcome`, `failure` and `retryDelayMs`. Outcomes are `leased`, `released`, `completed`, `retry` and `dead_lettered`. Failure causes are `abandoned`, `lease_expired` and `ttl_expired`. Fields without an applicable or known value are null. [Interpreting attempts](admin.md#delivery-history)
 
 ## Errors
 
@@ -72,9 +115,9 @@ Broker-generated API errors have the shape `{"code":"lease_lost","message":"The 
 | 400 | `invalid_request`, `invalid_lease_token`, `invalid_payload_encoding`. Check the path, JSON and field values. |
 | 401 | `unauthorized`. The response carries a Bearer challenge. Invalid OAuth2 access tokens can include `error="invalid_token"` in the challenge. |
 | 403 | `forbidden`. Check the logical identity and its permissions. |
-| 404 | `namespace_not_found`, `target_not_found`, `topic_not_found`, `api_key_not_found`. |
+| 404 | `namespace_not_found`, `target_not_found`, `topic_not_found`, `api_key_not_found`, `history_not_found`. |
 | 408 | `request_body_timeout`. The request body did not arrive within its read budget. |
-| 409 | `namespace_already_exists`, `resource_already_exists`, `lease_lost`, `deduplication_conflict`, `no_matching_subscriptions`. |
+| 409 | `namespace_already_exists`, `resource_already_exists`, `lease_lost`, `deduplication_conflict`, `retention_revision_conflict`, `no_matching_subscriptions`. |
 | 413 | `payload_too_large`. Reduce the HTTP body or decoded message size. |
 | 415 | `unsupported_media_type`. Supply a JSON request with the corresponding content type. |
 | 429 | `rate_limited`, `request_capacity_exhausted`, `authentication_capacity_exhausted`, `consumer_capacity_exhausted`. Honor `Retry-After` when present. |

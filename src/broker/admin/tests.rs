@@ -197,6 +197,27 @@ async fn administration_roles_inspection_redrive_and_revisions() {
             response.text().await.unwrap()
         );
     }
+    let retry = "/admin/api/v1/resources/retry-policy?kind=subscription&namespace=demo&topic=events&name=one";
+    let settings = json!({"initialDelayMs":1500, "maxDelayMs":8500, "multiplier":1.5, "maxAttempts":10, "expectedRevision":1});
+    for (method, body) in [
+        (Method::PUT, settings.clone()),
+        (Method::DELETE, json!({"expectedRevision":1})),
+    ] {
+        assert_eq!(
+            call(
+                &client,
+                &recovery,
+                method,
+                retry,
+                Some(&admin),
+                None,
+                Some(body)
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
     let publish_body = json!({"subject":"jobs.requested","target":{"kind":"topic","name":"events"},
         "contentType":"text/plain","payloadBase64":"ZGVtbw==","deduplicationKey":"original"});
     let publish_url = public.endpoint.join("/v1/namespaces/demo/publish").unwrap();
@@ -232,6 +253,50 @@ async fn administration_roles_inspection_redrive_and_revisions() {
         .next()
         .unwrap()
         .to_owned();
+    let session_info = json_body(
+        call(
+            &client,
+            &public,
+            Method::GET,
+            "/admin/api/v1/session",
+            Some(&viewer),
+            None,
+            None,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    let read_csrf = session_info["csrf"].as_str().unwrap();
+    let policy = json_body(
+        call(
+            &client,
+            &public,
+            Method::GET,
+            retry,
+            Some(&viewer),
+            None,
+            None,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(policy["maxAttempts"], 5);
+    assert_eq!(
+        call(
+            &client,
+            &public,
+            Method::PUT,
+            retry,
+            Some(&viewer),
+            Some(read_csrf),
+            Some(settings)
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
     let list = json_body(call(&client, &public, Method::GET,
         &format!("/admin/api/v1/messages?namespace=demo&kind=topic&name=events&state=ready&id={id}&limit=1"),
         Some(&viewer), None, None).await, StatusCode::OK).await;
@@ -290,6 +355,20 @@ async fn administration_roles_inspection_redrive_and_revisions() {
         .write()
         .unwrap()
         .insert(key.clone(), Role::Operator);
+    assert_eq!(
+        call(
+            &client,
+            &public,
+            Method::DELETE,
+            retry,
+            Some(&viewer),
+            Some(read_csrf),
+            Some(json!({"expectedRevision":policy["revision"]}))
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
     let data = json_body(
         call(
             &client,
@@ -483,7 +562,7 @@ async fn administration_roles_inspection_redrive_and_revisions() {
         assert_eq!(
             db.query_row(
                 include_str!("../store/scripts/select_target_statistics.sql"),
-                rusqlite::params!["demo", "topic", "events", sub, 2000],
+                rusqlite::params!["demo", "topic", "events", sub, 2000, 2000],
                 |row| row.get::<_, i64>(6)
             )
             .unwrap(),
@@ -734,6 +813,22 @@ namespace = "demo"
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
+    let callback = call(
+        &Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+        &server,
+        Method::GET,
+        "/admin/api/v1/session/callback?error=access_denied",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(callback.status(), StatusCode::SEE_OTHER);
+    assert_eq!(callback.headers()[header::LOCATION], "/admin/?auth=failed");
+
     let namespaces = "/admin/api/v1/resources?kind=namespace";
     let items = json_body(
         call(
@@ -754,6 +849,27 @@ namespace = "demo"
     assert!(items["items"][0].get("counts").is_none());
     assert!(items["sampledAtMs"].is_null());
 
+    for (ns, name, status) in [
+        ("demo", "jobs-000", StatusCode::OK),
+        ("private", "jobs", StatusCode::FORBIDDEN),
+    ] {
+        let path =
+            format!("/admin/api/v1/resources/retry-policy?kind=queue&namespace={ns}&name={name}");
+        assert_eq!(
+            call(
+                &client,
+                &server,
+                Method::GET,
+                &path,
+                Some(&session),
+                None,
+                None
+            )
+            .await
+            .status(),
+            status
+        );
+    }
     let queues = "/admin/api/v1/resources?kind=queue&counts=true";
     for (route, start, end, next) in [
         (queues, 0, 100, json!("demo/jobs-099")),
@@ -787,7 +903,8 @@ namespace = "demo"
                 *row,
                 json!({
                     "kind": "queue", "namespace": "demo", "name": format!("jobs-{index:03}"),
-                    "topic": null, "filters": [], "counts": { "pending": 0, "deadLettered": 0 }
+                    "topic": null, "filters": [], "counts": { "pending": 0, "deadLettered": 0 },
+                    "deliveryState": { "paused": false, "pausedSinceMs": null }
                 })
             );
         }

@@ -105,6 +105,23 @@ public sealed partial class BrokerIntegrationTests
             await worker.CompleteAsync(retried.Lease);
             await receiver.CloseAsync().WaitAsync(AmqpTimeout);
 
+            await Ctl("queue", "pause", "--namespace", "demo", "jobs");
+            httpReceipt = await producer.PublishAsync(Publication());
+            Assert.Empty(await worker.ReceiveAsync(Queue, new()));
+            var pausedDrain = new ReceiverLink(consumer, "paused-drain", "queue:jobs");
+            pausedDrain.SetCredit(1, CreditMode.Drain);
+            Assert.Null(await pausedDrain.ReceiveAsync(TimeSpan.FromMilliseconds(250)));
+            await pausedDrain.CloseAsync().WaitAsync(AmqpTimeout);
+
+            var waiting = new ReceiverLink(consumer, "wait-for-resume", "queue:jobs");
+            waiting.SetCredit(1, CreditMode.Manual);
+            Assert.Null(await waiting.ReceiveAsync(TimeSpan.FromMilliseconds(250)));
+            await Ctl("queue", "resume", "--namespace", "demo", "jobs");
+            var resumed = Assert.IsType<Message>(await waiting.ReceiveAsync(AmqpTimeout));
+            Assert.Equal(httpReceipt.MessageId, resumed.Properties.GetMessageId().ToString());
+            waiting.Accept(resumed);
+            await waiting.CloseAsync().WaitAsync(AmqpTimeout);
+
             // Fill one recovery block before draining a queue that already has a ready delivery.
             await RunCommandAsync("sqlite3", database, """
                 BEGIN IMMEDIATE;

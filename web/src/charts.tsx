@@ -14,9 +14,9 @@ const axisTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '
 const intervalTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 const intervalLabel = (start: number, interval: number) => `${timestamp(start)} – ${intervalTime.format(start + interval)}`
 
-export default function Chart({ title, description, series, points, cadence = 5000, bounds, loading, bucketMs, embedded }: {
+export default function Chart({ title, description, series, points, cadence = 5000, bounds, loading, bucketMs, peakIntervalMs, embedded }: {
   title: string; description: string; series: Series[]; points: (Point & { incomplete?: boolean })[]; cadence?: number;
-  bounds?: readonly [number, number]; loading?: boolean; bucketMs?: number; embedded?: boolean;
+  bounds?: readonly [number, number]; loading?: boolean; bucketMs?: number; peakIntervalMs?: number; embedded?: boolean;
 }) {
   const element = useRef<HTMLDivElement>(null)
   const instance = useRef<echarts.EChartsType | null>(null)
@@ -24,6 +24,7 @@ export default function Chart({ title, description, series, points, cadence = 50
   const [tableOpen, setTableOpen] = useState(false)
   const selectedCount = series.filter(item => !hidden.includes(item.key)).length
   const hasData = points.some(point => series.some(({ key }) => point.values[key] != null))
+  const tableInterval = bucketMs ?? peakIntervalMs
   const showCoverage = hasData && bucketMs != null && points.some(point => point.incomplete)
   useEffect(() => {
     if (!hasData || !element.current) return
@@ -87,7 +88,9 @@ export default function Chart({ title, description, series, points, cadence = 50
     }, { replaceMerge: ['series'] })
   }, [title, description, series, points, cadence, bounds, hasData, hidden, bucketMs])
   return <section className={embedded ? 'chart chart-embedded' : 'panel chart'} aria-label={title}>
-    <header>{!embedded && <h2>{title}</h2>}<p>{description}</p></header>
+    <header>{!embedded && <h2>{title}</h2>}<p>{description}</p>
+      {peakIntervalMs && <p>Highest observed value per {number.format(peakIntervalMs / 1000)}-second interval.</p>}
+    </header>
     {hasData && <div className="chart-legend" role="group" aria-label={`${title} series`}>
       {series.map((item, index) => {
         const visible = !hidden.includes(item.key)
@@ -109,10 +112,10 @@ export default function Chart({ title, description, series, points, cadence = 50
     </div>}
     {hasData && <details className="sample-details" onToggle={event => setTableOpen(event.currentTarget.open)}>
       <summary>{bucketMs ? 'View interval data' : 'Recent samples'}</summary>{tableOpen && <div className="table-wrap">
-      <table><thead><tr><th>{bucketMs ? 'Interval' : 'Time'}</th>{series.map(item => <th key={item.key}>{item.label}</th>)}
+      <table><thead><tr><th>{tableInterval ? 'Interval' : 'Time'}</th>{series.map(item => <th key={item.key}>{item.label}</th>)}
         {showCoverage && <th>Coverage</th>}</tr></thead>
         <tbody>{(bucketMs ? points.slice() : points.slice(-8)).reverse().map(point => <tr key={point.timeMs}>
-          <td>{bucketMs ? intervalLabel(point.timeMs, bucketMs) : new Date(point.timeMs).toLocaleTimeString()}</td>
+          <td>{tableInterval ? intervalLabel(point.timeMs, tableInterval) : new Date(point.timeMs).toLocaleTimeString()}</td>
           {series.map(item => <td key={item.key}>{point.values[item.key] == null ? '—' : number.format(point.values[item.key]!)}</td>)}
           {showCoverage && <td>{point.incomplete ? 'Incomplete' : 'Available'}</td>}
         </tr>)}</tbody></table></div>}

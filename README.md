@@ -12,6 +12,8 @@ SPOOL keeps background jobs and application events in a durable queue while your
 | --- | --- |
 | **Move slow work out of a request** | Put report generation, imports, or notifications on a queue. Workers reserve jobs and acknowledge them after processing. |
 | **Send an event to multiple services** | Publish once to a topic. Each matching subscription receives its own delivery and tracks its own progress. |
+| **Give each worker its own recovery window** | Set retry delays and attempt limits per queue or subscription. Preview the waits before saving. [Retry policies](docs/messaging.md#retry-policies) |
+| **Pause consumers during maintenance** | Pause a queue or subscription while publishers continue. Scheduled deliveries, retry waits, and TTL resume with their remaining time. [Delivery pause](docs/messaging.md#pause-delivery) |
 | **Retry when a response goes missing** | Publish again with the same deduplication key and content to recover the original receipt. |
 | **Deliver to an existing HTTP service** | Bind a queue or subscription to the built-in webhook worker. The receiver gets the original payload and a stable idempotency key. |
 
@@ -50,7 +52,7 @@ Choose HTTP or AMQPS in configuration. A topic publish returns the number of del
 
 ## See your broker in action
 
-Open the [broker console](docs/admin.md) to watch throughput and backlog, follow a topic message into its subscriptions, or inspect and redrive a dead letter. Administrators can manage resources, API keys and configuration revisions from the same container. Sign in through the identity provider configured for the federated profile.
+Open the [broker console](docs/admin.md) to watch throughput and backlog, follow a topic message into its subscriptions, or inspect and redrive a dead letter. Open [delivery history](docs/admin.md#delivery-history) to see which worker took a job, why it retried and when it completed. Administrators can manage resources, API keys and configuration revisions from the same container. Sign in through the identity provider configured for the federated profile.
 
 ## Run and operate SPOOL
 
@@ -59,7 +61,7 @@ Open the [broker console](docs/admin.md) to watch throughput and backlog, follow
 | `tstecklum/spool` | Linux containers on amd64 and arm64 |
 | `Spool.Client` | .NET 10 |
 
-Run one broker per SQLite database. Configure application permissions per namespace with API keys or OAuth2 access tokens. Use the health endpoints to probe the process and storage, and enable OpenTelemetry exports if you operate a compatible backend. [Authentication and authorization](docs/security.md) · [Operations](docs/operations.md) · [Architecture and module index](docs/README.md)
+Run one broker per SQLite database. To clean up completed history, opt into [automatic retention](docs/operations.md#automatic-cleanup) per namespace. Configure application permissions per namespace with API keys or OAuth2 access tokens. Use the health endpoints to probe the process and storage, and enable OpenTelemetry exports if you operate a compatible backend. [Authentication and authorization](docs/security.md) · [Operations](docs/operations.md) · [Architecture and module index](docs/README.md)
 
 [Release versions and image digests](https://github.com/stecklum/spool/releases) · [MIT license](LICENSE)
 

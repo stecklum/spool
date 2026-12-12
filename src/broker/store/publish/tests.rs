@@ -120,7 +120,8 @@ fn publishing_to_queue_creates_exactly_one_delivery() {
             "exports",
             Option::<&str>::None,
             available_at,
-            None::<i64>
+            None::<i64>,
+            0
         ],
     );
     assert!(
@@ -188,14 +189,17 @@ fn topic_publish_creates_deliveries_only_for_matching_subscriptions() {
             "work",
             "audit",
             available_at,
-            None::<i64>
+            None::<i64>,
+            0
         ],
     );
     assert!(
         matches!(duplicate, Err(rusqlite::Error::SqliteFailure(error, _)) if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
     );
 
-    let missing_subscription = store.connection.execute(
+    // No target policy means the insert selects no row. The publish path
+    // treats that as a transaction failure. Also verify the underlying FK.
+    let missing_policy = store.connection.execute(
         INSERT_DELIVERY,
         params![
             namespace.as_str(),
@@ -204,8 +208,14 @@ fn topic_publish_creates_deliveries_only_for_matching_subscriptions() {
             "work",
             "missing",
             available_at,
-            None::<i64>
+            None::<i64>,
+            0
         ],
+    );
+    assert_eq!(missing_policy.unwrap(), 0);
+    let missing_subscription = store.connection.execute(
+        "UPDATE deliveries SET subscription_name='missing' WHERE message_id=?1 AND subscription_name='audit'",
+        [id],
     );
     assert!(
         matches!(missing_subscription, Err(rusqlite::Error::SqliteFailure(error, _)) if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY)
@@ -226,7 +236,8 @@ fn topic_publish_creates_deliveries_only_for_matching_subscriptions() {
             "other",
             "other-audit",
             available_at,
-            None::<i64>
+            None::<i64>,
+            0
         ],
     );
     assert!(
@@ -602,7 +613,7 @@ fn delivery_expiration_remains_consistent() {
     assert!(matches!(
         store.connection.execute(
             INSERT_DELIVERY,
-            params!["demo", 2, "queue", "jobs", None::<String>, 0, None::<i64>],
+            params!["demo", 2, "queue", "jobs", None::<String>, 0, None::<i64>, 0],
         ),
         Err(rusqlite::Error::SqliteFailure(error, _))
             if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER

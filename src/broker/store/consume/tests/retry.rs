@@ -33,7 +33,7 @@ fn assert_dead_letter(
     );
 }
 
-fn publish_ttl_at(
+pub(super) fn publish_ttl_at(
     store: &mut SqliteMessageStore,
     namespace: &EntityName,
     target: &PublishTarget,
@@ -863,20 +863,23 @@ fn optimized_recovery_preserves_delivery_semantics() {
         for (kind, name, subscription) in
             [("queue", "jobs", None), ("topic", "work", Some("audit"))]
         {
+            let mut values = vec![
+                rusqlite::types::Value::from("demo".to_owned()),
+                kind.to_owned().into(),
+                name.to_owned().into(),
+                subscription.map(str::to_owned).into(),
+                101_000_i64.into(),
+                (RECOVERY_BUDGET as i64).into(),
+            ];
+            if index == "deliveries_active_ttl" {
+                values.push(101_000_i64.into());
+            }
             let plan = conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap()
-                .query_map(
-                    params![
-                        "demo",
-                        kind,
-                        name,
-                        subscription,
-                        101_000,
-                        RECOVERY_BUDGET as i64
-                    ],
-                    |row| row.get::<_, String>(3),
-                )
+                .query_map(rusqlite::params_from_iter(values), |row| {
+                    row.get::<_, String>(3)
+                })
                 .unwrap()
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap();
@@ -965,4 +968,132 @@ fn bounded_recovery_shares_budget_and_preserves_ttl_priority() {
         "SELECT count(*) FROM deliveries WHERE subscription_name='sibling' AND state='available'",
         [], |r| r.get(0)).unwrap();
     assert_eq!(untouched, (3 * RECOVERY_BUDGET + 2) as i64);
+}
+
+#[test]
+fn retry_policy_is_frozen_per_subscription_and_redrive_gets_current_settings() {
+    use crate::broker::{
+        retry::RetryPolicy,
+        store::history::{Lookup, read},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&dir.path().join("store.db")).unwrap();
+    let ns = "demo".parse().unwrap();
+    store.create_namespace(&ns).unwrap();
+    let target = create_topic(&mut store, &ns, &["mail", "audit"]);
+    let mail = subscription_target("mail");
+    let audit = subscription_target("audit");
+    let once = RetryPolicy::new(1000, 10, 1000, 1).unwrap();
+    let ten = RetryPolicy::new(2500, 15, 4000, 10).unwrap();
+    store.set_test_retry(&ns, &mail, once);
+    store.set_test_retry(&ns, &audit, ten);
+    let request = message(target, Bytes::from_static(b"job"));
+    let first = created(store.publish(&ns, request.clone()).unwrap());
+    store.set_test_retry(&ns, &mail, ten);
+    store.set_test_retry(&ns, &audit, once);
+    assert!(matches!(
+        store.publish(&ns, request).unwrap(),
+        PublishOutcome::Existing(_)
+    ));
+    let mut now = first
+        .accepted_at()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let first = receive_at(&mut store, &ns, &mail, now);
+    store
+        .abandon_with_clock(
+            &ConsumerAccess::Trusted,
+            &LeaseSettlement::new(ns.clone(), first.id(), first.lease().token()),
+            || time(now),
+        )
+        .unwrap();
+    assert_eq!(store.list_dead_letters(&ns, &mail, 1).unwrap().len(), 1);
+    let (receipts, _) = store
+        .redrive(
+            &[delivery_id_to_sql(first.id()).unwrap()],
+            true,
+            "operator",
+            None,
+        )
+        .unwrap();
+    let crate::broker::store::administration::RedriveOutcome::Redriven(copy) = &receipts[0] else {
+        panic!("redrive failed")
+    };
+    let history = read(
+        &mut store.connection,
+        "demo",
+        Lookup::Delivery(copy.delivery),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(history["deliveries"][0]["retryPolicy"], ten.snapshot());
+    drop(store);
+    let mut store = SqliteMessageStore::open(&dir.path().join("store.db")).unwrap();
+    for attempt in 1..=10 {
+        let item = receive_at(&mut store, &ns, &audit, now);
+        assert_eq!(item.attempt_count().get(), attempt);
+        store
+            .abandon_with_clock(
+                &ConsumerAccess::Trusted,
+                &LeaseSettlement::new(ns.clone(), item.id(), item.lease().token()),
+                || time(now),
+            )
+            .unwrap();
+        if attempt < 10 {
+            now += match attempt {
+                1 => 2500,
+                2 => 3750,
+                _ => 4000,
+            };
+            assert_empty(&mut store, &ns, &audit, now - 1);
+        } else {
+            let history = read(
+                &mut store.connection,
+                "demo",
+                Lookup::Delivery(delivery_id_to_sql(item.id()).unwrap()),
+            )
+            .unwrap()
+            .unwrap();
+            let row = &history["deliveries"][0];
+            assert_eq!(row["attempts"].as_array().unwrap().len(), 10);
+            assert_eq!(row["deadLetterReason"], "max_attempts");
+            assert_eq!(row["retryPolicy"], ten.snapshot());
+        }
+    }
+}
+
+#[test]
+fn long_retry_respects_ttl_and_does_not_create_an_extra_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&dir.path().join("store.db")).unwrap();
+    let ns = "demo".parse().unwrap();
+    store.create_namespace(&ns).unwrap();
+    let (target, queue) = create_queue(&mut store, &ns, "jobs");
+    store.set_test_retry(
+        &ns,
+        &queue,
+        crate::broker::retry::RetryPolicy::new(86_400_000, 20, 86_400_000, 10).unwrap(),
+    );
+    publish_ttl_at(&mut store, &ns, &target, b"job", 1000, 2000);
+    let item = receive_at(&mut store, &ns, &queue, 1000);
+    store
+        .abandon_with_clock(
+            &ConsumerAccess::Trusted,
+            &LeaseSettlement::new(ns.clone(), item.id(), item.lease().token()),
+            || time(1100),
+        )
+        .unwrap();
+    assert_eq!(
+        assert_available(&store.connection, item.id(), 1),
+        86_401_100
+    );
+    assert_empty(&mut store, &ns, &queue, 3000);
+    assert_dead_letter(
+        &store.connection,
+        item.id(),
+        1,
+        DeadLetterReason::TtlExpired,
+        3000,
+    );
 }

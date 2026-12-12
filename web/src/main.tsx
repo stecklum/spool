@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Activity, ArrowRight, Box, ChartNoAxesCombined, CircleAlert, Database, Eye, EyeOff, GitBranch, Layers3, ListTodo, LogOut, Menu, ScrollText, Settings2, ShieldCheck, Trash2, X } from 'lucide-react'
 import { createRoot } from 'react-dom/client'
 import { ApiError, base, request, useLive, useLoad, type Role, type Session } from './api'
-import { Button, Notice } from './components'
+import { Button, Notice, ReauthenticateLink } from './components'
 import { ConfirmLocalPassword, LocalSignIn, StarterQueue } from './local-setup'
 import { Dashboard, DeadLetters, Resources } from './views'
 import { AccessView, AuditView, ConfigurationView, RetentionView, TelemetryView } from './admin-views'
@@ -68,6 +68,30 @@ function SignIn({ data, loadError, refresh }: { data?: Extract<Session, { signed
   </section></main>
 }
 
+const sessionChannel = 'spool-console-session'
+
+function Overview({ refresh }: { refresh: () => void }) {
+  const live = useLive()
+  useEffect(() => { if (live.status === 'stale') refresh() }, [live.status, refresh])
+  return <Dashboard live={live} />
+}
+
+function SignInResult({ success }: { success: boolean }) {
+  useEffect(() => {
+    if (!success || typeof BroadcastChannel === 'undefined') return
+    const channel = new BroadcastChannel(sessionChannel)
+    channel.postMessage('renewed')
+    channel.close()
+  }, [success])
+  return <main className="sign-in"><section className="panel sign-in-card">
+    <Brand />
+    <h1>{success ? 'Security confirmation complete' : 'Sign-in could not be completed'}</h1>
+    <p>{success ? 'Return to your original console tab to continue. You can close this tab.'
+      : 'Return to the console and try again. If you opened this tab to confirm a change, return to your original tab.'}</p>
+    <a className="button secondary" href="/admin/">Open console</a>
+  </section></main>
+}
+
 function Console({ session, refresh, sessionError }: {
   session: Extract<Session, { signedIn: true }>; refresh: () => void; sessionError?: string
 }) {
@@ -90,7 +114,16 @@ function Console({ session, refresh, sessionError }: {
   }, [])
   useEffect(() => {
     const timer = window.setInterval(refresh, 60_000)
-    return () => window.clearInterval(timer)
+    window.addEventListener('focus', refresh)
+    const channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(sessionChannel) : undefined
+    if (channel) {
+      channel.onmessage = event => { if (event.data === 'renewed') refresh() }
+    }
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('focus', refresh)
+      channel?.close()
+    }
   }, [refresh])
   const visible = sections.map(section => ({
     ...section,
@@ -105,8 +138,6 @@ function Console({ session, refresh, sessionError }: {
   const params = new URLSearchParams(search)
   const active = visible.flatMap(section => section.links).find(link => link.id === route) ?? visible[0].links[0]
   const page = active.id
-  const live = useLive({}, page === 'overview')
-  useEffect(() => { if (live.status === 'stale') refresh() }, [live.status, refresh])
   const auth = session
   async function signOut() {
     setSigningOut(true)
@@ -132,7 +163,10 @@ function Console({ session, refresh, sessionError }: {
         aria-controls="console-nav" onClick={() => setMenuOpen(!menuOpen)}>{menuOpen ? <X size={21} /> : <Menu size={21} />}</button>
         <nav id="console-nav" aria-label="Console navigation">
         {visible.filter(section => section.links.length > 0).map(section => <div className="nav-section" key={section.title}><h2>{section.title}</h2>
-          {section.links.map(({ id, name, icon: Icon }) => <a href={`#${id}`} key={id} onClick={() => setMenuOpen(false)}
+          {section.links.map(({ id, name, icon: Icon }) => <a href={`#${id}`} key={id} onClick={() => {
+            if (menuOpen && window.location.hash === `#${id}`) menuToggle.current?.focus()
+            setMenuOpen(false)
+          }}
             className={id === page ? 'active' : ''} aria-current={id === page ? 'page' : undefined}>
             <Icon size={17} strokeWidth={1.75} aria-hidden />{name}
           </a>)}
@@ -147,9 +181,9 @@ function Console({ session, refresh, sessionError }: {
         <Notice message={error || (sessionError && 'Could not verify the session. The console will retry.')} />
         {session.managedPolicy && session.role === 'admin' && (session.local
           ? <Button variant="ghost" onClick={() => setConfirming(true)}>Confirm password for security changes</Button>
-          : <a className="button ghost" href={base + '/session/reauthenticate'}>Sign in again for security changes</a>)}
+          : <ReauthenticateLink />)}
         {confirming && <ConfirmLocalPassword csrf={session.csrf} close={() => setConfirming(false)} refresh={refresh} />}
-        {page === 'overview' && <Dashboard live={live} />}
+        {page === 'overview' && <Overview refresh={refresh} />}
         {page === 'namespaces' && <Resources key={page} kind="namespace" auth={auth} params={params} />}
         {page === 'queues' && <Resources key={page} kind="queue" auth={auth} params={params} />}
         {page === 'topics' && <Resources key={page} kind="topic" auth={auth} params={params} />}
@@ -157,7 +191,7 @@ function Console({ session, refresh, sessionError }: {
         {page === 'dead-letters' && <DeadLetters key={params.toString()} auth={auth} params={params} />}
         {page === 'diagnostics' && <TelemetryView key={params.toString()} params={params} />}
         {page === 'retention' && <RetentionView auth={auth} />}
-        {page === 'configuration' && <ConfigurationView auth={auth} managedPolicy={session.managedPolicy} />}
+        {page === 'configuration' && <ConfigurationView auth={auth} managedPolicy={session.managedPolicy} federated={session.managedPolicy && !session.local} />}
         {page === 'access' && <AccessView auth={auth} managedPolicy={session.managedPolicy} canIssueKeys={session.canIssueKeys}
           keyTtlSeconds={session.keyTtlSeconds} local={session.local} />}
         {page === 'audit' && <AuditView />}
@@ -170,10 +204,13 @@ function App() {
   const identity = useLoad<Session>('/session')
   const [starter, setStarter] = useState(false)
   const session = identity.data
+  const authResult = new URLSearchParams(window.location.search).get('auth')
+  if (authResult === 'failed') return <SignInResult success={false} />
+  if (authResult === 'renewed' && !identity.loading) return <SignInResult success={session?.signedIn === true} />
   if (session?.signedIn && session.local && starter) {
     return <main className="sign-in"><section className="panel sign-in-card setup-card">
-      <Brand /><StarterQueue csrf={session.csrf} finish={() => {
-        window.location.hash = 'queues?namespace=default'
+      <Brand /><StarterQueue csrf={session.csrf} finish={destination => {
+        window.location.hash = destination === 'access' ? 'access' : 'queues?namespace=default'
         setStarter(false)
       }} />
     </section></main>

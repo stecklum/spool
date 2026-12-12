@@ -42,6 +42,7 @@ fn readiness_probe() -> Request<Body> {
 async fn broker_readiness_tracks_storage_and_shutdown() {
     let (sender, mut receiver) = mpsc::channel(1);
     let store = MessageStoreHandle {
+        retention_enabled: Arc::default(),
         sender,
         availability: Arc::new(Notify::new()),
         access_guard: None,
@@ -252,6 +253,11 @@ fn broker_metrics_record_committed_transitions_only() {
     store
         .create_entity(&EntityKey::new(namespace.clone(), target.clone()))
         .unwrap();
+    store.set_test_retry(
+        &namespace,
+        &delivery_target,
+        crate::broker::retry::RetryPolicy::new(1500, 15, 8000, 5).unwrap(),
+    );
     let message = |payload: &'static [u8], key| {
         message_with_key(target.clone(), Bytes::from_static(payload), key)
     };
@@ -410,6 +416,26 @@ fn broker_metrics_record_committed_transitions_only() {
             _ => assert!(keys.is_empty(), "{name}: {keys:?}"),
         }
     }
+    let delay = exported
+        .iter()
+        .flat_map(|r| r.scope_metrics())
+        .flat_map(|s| s.metrics())
+        .find(|m| m.name() == "spool.broker.deliveries.retry_delay")
+        .unwrap();
+    let AggregatedMetrics::F64(MetricData::Histogram(delays)) = delay.data() else {
+        panic!("expected retry delay histogram")
+    };
+    let points = delays.data_points().collect::<Vec<_>>();
+    assert_eq!(points.len(), 1);
+    assert_eq!(points[0].count(), 1);
+    assert_eq!(points[0].sum(), 1.5);
+    let labels = points[0]
+        .attributes()
+        .map(|pair| (pair.key.as_str(), pair.value.as_str()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(labels.len(), 2);
+    assert_eq!(labels["reason"], "abandoned");
+    assert_eq!(labels["target_kind"], "queue");
     provider.shutdown().unwrap();
 }
 
@@ -559,4 +585,52 @@ async fn broker_records_receive_outcomes_without_tracing_the_poll_wait() {
             .any(|span| matches!(span.status, Status::Error { .. }))
     );
     provider.shutdown().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn retention_worker_skips_pressure_and_cancels_one_outstanding_tick() {
+    let (sender, mut receiver) = mpsc::channel(2);
+    let store = MessageStoreHandle {
+        sender: sender.clone(),
+        retention_enabled: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        availability: Arc::new(Notify::new()),
+        access_guard: None,
+    };
+    let permit = sender.try_reserve().unwrap();
+    assert!(store.retention_tick().await.is_none());
+    assert!(receiver.is_empty());
+    drop(permit);
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(crate::broker::runtime::retention_worker(
+        store,
+        stop.clone(),
+    ));
+    let MessageStoreCommand::RetentionTick { response } = receiver.recv().await.unwrap().command
+    else {
+        panic!("expected retention tick")
+    };
+    let permit = sender.try_reserve().unwrap();
+    response.send(Err(StoreError::AdminConflict)).unwrap();
+    tokio::task::yield_now().await;
+    // The failed tick starts a two-second delay. A skipped retry must keep it.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    assert!(receiver.is_empty());
+    drop(permit);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(receiver.is_empty());
+    drop(sender);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    let MessageStoreCommand::RetentionTick { response } = receiver.try_recv().unwrap().command
+    else {
+        panic!("expected retry")
+    };
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(receiver.is_empty());
+    stop.cancel();
+    task.await.unwrap();
+    assert!(response.is_closed());
+    assert!(receiver.recv().await.is_none());
 }

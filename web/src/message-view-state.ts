@@ -3,7 +3,7 @@ import type { Item } from './api'
 const emptyFilters = { subject: '', id: '', state: '', from: '', to: '' }
 const redriveLimit = 100
 type Filters = typeof emptyFilters
-type MessageReference = Pick<Item, 'messageId' | 'deliveryId'>
+export type MessageReference = Pick<Item, 'messageId' | 'deliveryId'> & { focusHistory?: boolean }
 
 export type RedriveResult = {
   sourceDeliveryId: string
@@ -63,7 +63,7 @@ export function messageViewReducer(state: MessageViewState, action: MessageViewA
       const draft = action.type === 'showScheduled' ? { ...emptyFilters, state: 'scheduled' }
         : action.type === 'clearFilters' ? emptyFilters : state.draft
       if (draft.from && draft.to && new Date(draft.from) > new Date(draft.to)) {
-        return { ...state, filterError: 'The start of the acceptance range must be before its end.' }
+        return { ...state, filterError: 'The start of the date range must be before its end.' }
       }
       return {
         ...state, draft, applied: { ...draft, subject: draft.subject.trim() },

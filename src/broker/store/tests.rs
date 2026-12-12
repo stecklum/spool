@@ -1177,7 +1177,11 @@ pub(super) fn assert_retention_indexes(connection: &Connection) {
         ),
         (
             "SELECT name FROM pragma_index_info('deduplication_by_message') ORDER BY seqno",
-            &["message_id"][..],
+            &["message_id", "namespace", "target_kind", "target_name"][..],
+        ),
+        (
+            "SELECT name FROM pragma_index_info('deliveries_by_message') ORDER BY seqno",
+            &["message_id", "namespace", "target_kind", "target_name"][..],
         ),
         (
             "SELECT name FROM pragma_index_info('messages_publish_identity') ORDER BY seqno",
@@ -1200,7 +1204,10 @@ fn migration_011_preserves_schema_ten_data_and_reopens() {
     let path = dir.path().join("spool.db");
     let db = version_ten_delivery_database(&path);
     assert_database_integrity(&db, 10);
-    let deliveries = "SELECT * FROM deliveries ORDER BY id";
+    let deliveries = "SELECT id, namespace, message_id, target_kind, target_name, subscription_name,
+        queue_name, state, attempt_count, available_at_unix_ms, lease_token, lease_expires_at_unix_ms,
+        completed_at_unix_ms, dead_lettered_at_unix_ms, dead_letter_reason, lease_owner_application,
+        message_expires_at_unix_ms FROM deliveries ORDER BY id";
     let before = broker_data_snapshot(&db);
     let deliveries_before = snapshot_rows(&db, deliveries);
     drop(db);
@@ -1224,7 +1231,10 @@ fn migration_012_preserves_existing_broker_data_and_adds_administration() {
         .unwrap();
     db.pragma_update(None, "user_version", 11).unwrap();
     let before = broker_data_snapshot(&db);
-    let deliveries = "SELECT * FROM deliveries ORDER BY id";
+    let deliveries = "SELECT id, namespace, message_id, target_kind, target_name, subscription_name,
+        queue_name, state, attempt_count, available_at_unix_ms, lease_token, lease_expires_at_unix_ms,
+        completed_at_unix_ms, dead_lettered_at_unix_ms, dead_letter_reason, lease_owner_application,
+        message_expires_at_unix_ms FROM deliveries ORDER BY id";
     let deliveries_before = snapshot_rows(&db, deliveries);
     drop(db);
 
@@ -1325,4 +1335,172 @@ fn migration_18_preserves_schema_17_messages_leases_and_receipts() {
         &upgraded.connection,
         LATEST_SCHEMA_VERSION,
     );
+}
+
+#[test]
+fn migration_020_starts_existing_targets_active_and_preserves_delivery_deadlines() {
+    use crate::broker::{delivery::DeliveryTarget, security::authorization::ConsumerAccess};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("broker.db");
+    let connection = database_at_version(&path, 19);
+    connection.execute_batch(
+        "INSERT INTO namespaces(name) VALUES ('demo');
+         INSERT INTO queues(namespace,name) VALUES ('demo','jobs');
+         INSERT INTO messages(namespace,target_kind,target_name,subject,content_type,payload,
+             headers_json,accepted_at_unix_ms,scheduled_at_unix_ms,ttl_ms,acceptance_expires_at_unix_ms)
+         VALUES ('demo','queue','jobs','jobs.test','text/plain',X'00','[]',10000,15000,5000,15000);
+         INSERT INTO deliveries(namespace,message_id,target_kind,target_name,state,attempt_count,
+             available_at_unix_ms,message_expires_at_unix_ms)
+         VALUES ('demo',1,'queue','jobs','available',0,15000,20000);"
+    ).unwrap();
+    let before = broker_data_snapshot(&connection);
+    drop(connection);
+
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    assert_eq!(broker_data_snapshot(&store.connection), before);
+    let namespace = "demo".parse().unwrap();
+    let target = DeliveryTarget::Queue("jobs".parse().unwrap());
+    assert!(!store.delivery_state(&namespace, &target).unwrap().paused);
+    let at = |ms| std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms);
+    let early = store
+        .receive_batch_with_clock(&ConsumerAccess::Trusted, &namespace, &target, 1, || {
+            at(14_999)
+        })
+        .unwrap();
+    assert_eq!(early.next_wakeup_at_unix_ms, Some(15_000));
+    let due = store
+        .receive_batch_with_clock(&ConsumerAccess::Trusted, &namespace, &target, 1, || {
+            at(15_000)
+        })
+        .unwrap();
+    assert_eq!(due.deliveries[0].lease().expires_at(), at(20_000));
+    crate::broker::crash_support::assert_database_integrity(
+        &store.connection,
+        LATEST_SCHEMA_VERSION,
+    );
+}
+
+#[test]
+fn migration_021_preserves_history_and_leaves_existing_namespaces_disabled() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("broker.db");
+    let db = database_at_version(&path, 20);
+    db.execute_batch("INSERT INTO namespaces(name) VALUES ('demo');
+        INSERT INTO queues(namespace,name) VALUES ('demo','jobs');
+        INSERT INTO messages(namespace,target_kind,target_name,subject,content_type,payload,headers_json,accepted_at_unix_ms)
+        VALUES ('demo','queue','jobs','jobs.test','text/plain',X'00','[]',1);
+        INSERT INTO deliveries(namespace,message_id,target_kind,target_name,state,attempt_count,available_at_unix_ms,completed_at_unix_ms)
+        VALUES ('demo',1,'queue','jobs','completed',1,1,2);").unwrap();
+    let before = broker_data_snapshot(&db);
+    drop(db);
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    let policy = store.retention_policy(&"demo".parse().unwrap()).unwrap();
+    assert_eq!((policy.enabled, policy.retention_days), (false, 30));
+    assert!(policy.revision > 0);
+    store.retention_tick(1_800_000_000_000).unwrap();
+    assert_eq!(broker_data_snapshot(&store.connection), before);
+}
+
+#[test]
+fn migration_022_preserves_active_leases_without_inventing_attempts() {
+    use crate::broker::{delivery::LeaseToken, security::authorization::ConsumerAccess};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("store.db");
+    let db = database_at_version(&path, 5);
+    db.execute_batch("INSERT INTO queues(namespace,name) VALUES ('demo','jobs');
+        INSERT INTO messages(namespace,target_kind,target_name,subject,content_type,payload,headers_json,accepted_at_unix_ms)
+        VALUES ('demo','queue','jobs','jobs.test','text/plain',X'00','[]',1), ('demo','queue','jobs','jobs.test','text/plain',X'00','[]',1);
+        INSERT INTO deliveries(namespace,message_id,target_kind,target_name,state,attempt_count,available_at_unix_ms,lease_token,lease_expires_at_unix_ms)
+        VALUES ('demo',1,'queue','jobs','leased',2,1,X'00112233445546778899AABBCCDDEEFF',31000),
+            ('demo',2,'queue','jobs','leased',6,1,X'FF112233445566778899AABBCCDDEE00',31000);").unwrap();
+    drop(db);
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    let token = LeaseToken::try_from_wire("00112233-4455-4677-8899-aabbccddeeff").unwrap();
+    let settlement = LeaseSettlement::new(
+        "demo".parse().unwrap(),
+        delivery_id_from_sql(1).unwrap(),
+        token,
+    );
+    store
+        .complete_with_clock(&ConsumerAccess::Trusted, &settlement, || {
+            UNIX_EPOCH + Duration::from_secs(2)
+        })
+        .unwrap();
+    let page = history::read(&mut store.connection, "demo", history::Lookup::Delivery(1))
+        .unwrap()
+        .unwrap();
+    let d = &page["deliveries"][0];
+    assert_eq!(d["partial"], true);
+    assert_eq!(d["attempts"].as_array().unwrap().len(), 1);
+    let a = &d["attempts"][0];
+    assert_eq!(a["attempt"], 2);
+    assert!(a["startedAtMs"].is_null() && a["transport"].is_null());
+    assert_eq!(a["outcome"], "completed");
+    assert_eq!(a["finishedAtMs"], 2000);
+
+    // Prior to schema 006 the sixth reservation was still valid.
+    let queue = crate::broker::delivery::DeliveryTarget::Queue("jobs".parse().unwrap());
+    assert!(
+        store
+            .receive(&"demo".parse().unwrap(), &queue)
+            .unwrap()
+            .is_none()
+    );
+    let page = history::read(&mut store.connection, "demo", history::Lookup::Delivery(2))
+        .unwrap()
+        .unwrap();
+    let d = &page["deliveries"][0];
+    assert_eq!(d["partial"], true);
+    assert_eq!(d["deadLetterReason"], "max_attempts");
+    assert_eq!(d["attempts"].as_array().unwrap().len(), 1);
+    assert_eq!(d["attempts"][0]["attempt"], 6);
+    assert_eq!(d["attempts"][0]["failure"], "lease_expired");
+}
+
+#[test]
+fn migration_023_preserves_retries_and_seeds_both_target_kinds() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("broker.db");
+    let db = database_at_version(&path, 22);
+    db.execute_batch(
+        "INSERT INTO namespaces(name) VALUES ('demo');
+         INSERT INTO queues(namespace,name) VALUES ('demo','jobs');
+         INSERT INTO topics(namespace,name) VALUES ('demo','jobs');
+         INSERT INTO subscriptions(namespace,topic_name,name) VALUES ('demo','jobs','mail');
+         INSERT INTO messages(namespace,target_kind,target_name,subject,content_type,payload,headers_json,accepted_at_unix_ms)
+         VALUES ('demo','queue','jobs','jobs.test','text/plain',X'00','[]',1);
+         INSERT INTO deliveries(namespace,message_id,target_kind,target_name,state,attempt_count,available_at_unix_ms)
+         VALUES ('demo',1,'queue','jobs','available',1,1400);
+         INSERT INTO delivery_attempts VALUES (1,1,100,'worker','amqp',30100,1,2,90,400,'retry','abandoned',1000);"
+    ).unwrap();
+    let sql = "SELECT * FROM delivery_attempts";
+    let before = snapshot_rows(&db, sql);
+    drop(db);
+
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    assert_eq!(snapshot_rows(&store.connection, sql), before);
+    assert!(snapshot_rows(&store.connection, "PRAGMA foreign_key_check").is_empty());
+    let ns = "demo".parse().unwrap();
+    let custom = crate::broker::retry::RetryPolicy::new(5000, 20, 60000, 1).unwrap();
+    for target in [
+        crate::broker::delivery::DeliveryTarget::Queue("jobs".parse().unwrap()),
+        crate::broker::delivery::DeliveryTarget::Subscription {
+            topic: "jobs".parse().unwrap(),
+            subscription: "mail".parse().unwrap(),
+        },
+    ] {
+        store.set_test_retry(&ns, &target, custom);
+    }
+    let page = history::read(&mut store.connection, "demo", history::Lookup::Delivery(1))
+        .unwrap()
+        .unwrap();
+    let row = &page["deliveries"][0];
+    assert_eq!(
+        row["retryPolicy"],
+        crate::broker::retry::RetryPolicy::default().snapshot()
+    );
+    assert_eq!(row["partial"], false);
+    assert_eq!(row["attempts"][0]["releases"], 2);
+    assert_eq!(row["attempts"][0]["retryDelayMs"], 1000);
 }

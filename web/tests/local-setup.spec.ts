@@ -59,6 +59,18 @@ test('set up a fresh container profile, use its starter queue and reset the admi
     const target = { kind: 'queue', name: 'jobs' }
     const message = { target, subject: 'jobs.test', contentType: 'text/plain', payloadBase64: 'aGVsbG8=' }
     expect((await request.post(queue + '/publish', { data: message })).status()).toBe(401)
+    const retention = async (action: string, ...args: string[]) =>
+      JSON.parse(await code('retention', action, '--namespace', 'default', ...args))
+    const initial = await retention('status')
+    expect(initial).toMatchObject({ enabled: false, retentionDays: 30 })
+    await expect(retention('enable', '--days', '6')).rejects.toThrow()
+    const enabled = await retention('enable', '--days', '14')
+    expect(enabled).toMatchObject({ enabled: true, retentionDays: 14 })
+    expect(enabled.revision).toBeGreaterThan(initial.revision)
+    await expect.poll(async () => (await retention('status')).lastScanMs).not.toBeNull()
+    const disabled = await retention('disable')
+    expect(disabled).toMatchObject({ enabled: false, retentionDays: 14 })
+    expect(disabled.revision).toBeGreaterThan(enabled.revision)
     const setup = await code('setup-code')
     expect((await request.post(admin + '/session/local/setup', {
       headers: { Origin: 'http://untrusted.test' }, data: { code: setup, password: firstPassword },
@@ -74,14 +86,29 @@ test('set up a fresh container profile, use its starter queue and reset the admi
     expect((await page.request.post(admin + '/keys', {
       headers: { Origin: origin }, data: { namespace: 'default', application: 'starter' },
     })).status()).toBe(403)
+    await page.route('**/admin/api/v1/keys', async route => {
+      await route.fulfill({ status: 429, json: { code: 'busy', message: 'Try again shortly.' } })
+    }, { times: 1 })
     await page.getByRole('button', { name: 'Create application key' }).click()
+    await expect(page.getByRole('alert')).toHaveText('Try again shortly.')
+    await page.getByRole('button', { name: 'Retry key issuance' }).click()
     const keyField = page.getByLabel('Application API key')
     await expect(keyField).toBeVisible()
     const credential = { Authorization: 'Bearer ' + await keyField.inputValue() }
     await expect(page.getByRole('button', { name: 'Create application key' })).toHaveCount(0)
 
+    const policy = async (op: string, ...args: string[]) => JSON.parse(await code(
+      'retry-policy', op, '--namespace', 'default', '--queue', 'jobs', ...args))
+    const defaults = await policy('show')
+    expect(defaults.retryScheduleMs).toEqual([1000, 2000, 4000, 8000])
+    const custom = await policy('set', '--initial-delay', '1500ms', '--multiplier', '1.5',
+      '--max-delay', '3s', '--max-attempts', '4', '--expected-revision', String(defaults.revision))
+    expect(custom.retryScheduleMs).toEqual([1500, 2250, 3000])
+
     const publish = await request.post(queue + '/publish', { headers: credential, data: message })
     expect(publish.status()).toBe(201)
+    await expect(policy('reset', '--expected-revision', String(defaults.revision))).rejects.toThrow()
+    expect(await policy('reset', '--expected-revision', String(custom.revision))).toMatchObject({ source: 'default' })
     const receive = await request.post(queue + '/receive', { headers: credential, data: { target, limit: 1, waitMs: 0 } })
     expect(receive.status()).toBe(200)
     const [delivery] = (await receive.json()).deliveries
@@ -89,6 +116,12 @@ test('set up a fresh container profile, use its starter queue and reset the admi
     expect((await request.post(queue + '/deliveries/' + delivery.deliveryId + '/complete', {
       headers: credential, data: { leaseToken: delivery.lease.token },
     })).status()).toBe(204)
+    const history = JSON.parse(await code('message', 'history', '--namespace', 'default', '--id', delivery.message.messageId))
+    expect(history.deliveries[0].retryPolicy).toEqual({ initialDelayMs: 1500, multiplier: 1.5, maxDelayMs: 3000, maxAttempts: 4 })
+    expect(history.deliveries[0].attempts).toMatchObject([{ attempt: 1, transport: 'http', application: 'starter', outcome: 'completed' }])
+    expect(JSON.parse(await code('delivery', 'history', '--namespace', 'default', '--id', delivery.deliveryId))).toEqual(history)
+    expect(JSON.stringify(history)).not.toContain(delivery.lease.token)
+    await expect(code('delivery', 'history', '--namespace', 'other', '--id', delivery.deliveryId)).rejects.toThrow()
     await page.getByRole('button', { name: 'Open queue' }).click()
     await expect(page.getByRole('link', { name: 'jobs', exact: true })).toBeVisible()
     await expect(keyField).toHaveCount(0)

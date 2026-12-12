@@ -19,19 +19,22 @@ export function namespacesWithRole(auth: Auth, minimum: Role): string[] {
 }
 
 export type Kind = 'namespace' | 'queue' | 'topic' | 'subscription'
+export type DeliveryState = { paused: boolean; pausedSinceMs: number | null }
 export type Resource = { kind: Kind; namespace: string; name: string; topic?: string; filters: string[];
-  counts?: { pending: number; deadLettered: number } }
+  counts?: { pending: number; deadLettered: number }; deliveryState?: DeliveryState }
 export type Scope = { namespace?: string; kind?: string; name?: string; subscription?: string }
 export type Page<T> = { items: T[]; nextAfter?: string; nextBefore?: string; sampledAtMs?: number | null }
 export type Item = {
   messageId: string; deliveryId?: string; subject: string; contentType: string; status: string;
   state?: string; acceptedAtMs: number; expiresAtMs?: number; scheduledAtMs?: number | null; namespace: string; target: string;
-  subscription?: string; attempt?: number; deliveryCount?: number; bytes: number; reason?: string
-  availableAtMs?: number; leaseExpiresAtMs?: number; deadLetteredAtMs?: number
+  subscription?: string; attempt?: number; maxAttempts?: number; deliveryCount?: number; bytes: number; reason?: string
+  availableAtMs?: number | null; leaseExpiresAtMs?: number; deadLetteredAtMs?: number
+  availableInMs?: number | null; deliveryPaused?: boolean; ttlRemainingMs?: number | null
   redriveMessageId?: string; redriveDeliveryId?: string
 }
 export type Delivery = { id: string; kind: string; target: string; subscription?: string; state: string; status: string;
-  attempt: number; availableAtMs: number; leaseExpiresAtMs?: number; completedAtMs?: number;
+  attempt: number; maxAttempts?: number; availableAtMs?: number | null; leaseExpiresAtMs?: number; completedAtMs?: number;
+  deliveryPaused?: boolean; availableInMs?: number | null; expiresAtMs?: number | null; ttlRemainingMs?: number | null;
   deadLetteredAtMs?: number; reason?: string; leaseOwner?: string; removedAtMs?: number }
 export type Message = { messageId: string; namespace: string; subject: string; contentType: string;
   headers: [string, string][]; acceptedAtMs: number; expiresAtMs?: number; scheduledAtMs?: number | null; ttlMs?: number;
@@ -39,8 +42,8 @@ export type Message = { messageId: string; namespace: string; subject: string; c
 export type Values = Record<string, number | null>
 export type Point = { timeMs: number; values: Values }
 export type Sample = { timeMs: number; scope: string; ready?: boolean; readinessReason?: string | null; amqpEnabled?: boolean; global?: Point;
-  target?: Values; targetAtMs?: number; targetStatus?: 'fresh' | 'unavailable' | 'missing'; targetHistoryEnabled?: boolean }
-export type History = { scope: string; bucketMs: number; points: Point[] }
+  deliveryState?: DeliveryState | null; target?: Values; targetAtMs?: number; targetStatus?: 'fresh' | 'unavailable' | 'missing'; targetHistoryEnabled?: boolean }
+export type History = { scope: string; bucketMs: number; points: Point[]; aggregation?: 'peaks' }
 export type Document = { authorizationToml: string; oauth2Toml: string; monitoringToml: string;
   webhook: { namespace: string; target: string; url: string } | null; historyTargets: { namespace: string; target: string }[] }
 export type Revision = { revision: number; document: Document }
@@ -51,7 +54,7 @@ export type Diagnostic = { id: string; timeMs: number; kind: string; traceId?: s
     durationMs?: number; fields?: Record<string, string>; attributes?: Record<string, string> } }
 
 export class ApiError extends Error {
-  constructor(public readonly status: number, message: string) { super(message) }
+  constructor(public readonly status: number, message: string, public readonly code?: string) { super(message) }
 }
 export async function request<T>(route: string, method = 'GET', body?: unknown, csrf?: string, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
@@ -80,7 +83,8 @@ export async function request<T>(route: string, method = 'GET', body?: unknown, 
       503: 'The broker is temporarily unavailable. Try again shortly.',
     }
     throw new ApiError(response.status, typeof error?.message === 'string' ? error.message
-      : fallback[response.status] ?? `The broker returned HTTP ${response.status}.`)
+      : fallback[response.status] ?? `The broker returned HTTP ${response.status}.`,
+    typeof error?.code === 'string' ? error.code : undefined)
   }
   return response.status === 204 ? undefined as T : response.json()
 }
@@ -115,16 +119,16 @@ export function useLoad<T>(route: string | null) {
     error: result.route === route ? result.error : undefined,
     loading: pending && (result.route !== route || result.data === undefined),
     refreshing: pending && result.route === route && result.data !== undefined,
+    replace: (data: T) => setResult({ route, stamp, data }),
     refresh,
   }
 }
-export function useLive(scope: Scope = {}, enabled = true) {
+export function useLive(scope: Scope = {}) {
   const route = path('/telemetry/live', scope)
   const [state, setState] = useState<{ route: string; sample?: Sample; status: 'connecting' | 'live' | 'stale'; points: Point[] }>({
     route: '', status: 'connecting', points: [],
   })
   useEffect(() => {
-    if (!enabled) return
     const events = new EventSource(base + route)
     let lastReceived = performance.now()
     events.addEventListener('sample', event => {
@@ -146,8 +150,8 @@ export function useLive(scope: Scope = {}, enabled = true) {
       if (performance.now() - lastReceived >= 15_000) markStale()
     }, 5000)
     return () => { events.close(); window.clearInterval(watchdog) }
-  }, [route, enabled])
-  return enabled && state.route === route ? state : { status: 'connecting' as const, points: [] as Point[], sample: undefined }
+  }, [route])
+  return state.route === route ? state : { status: 'connecting' as const, points: [] as Point[], sample: undefined }
 }
 export function useRefreshInterval(refresh: () => void, interval: number, enabled = true) {
   useEffect(() => {
