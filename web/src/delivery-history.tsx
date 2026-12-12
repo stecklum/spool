@@ -1,4 +1,4 @@
-import { describePolicy, type RetrySettings } from './retry-policy'
+import { Attempts, describePolicy, duration, type RetrySettings } from './retry-policy'
 import { useEffect, useRef } from 'react'
 import { number, useLoad, useRefreshInterval, type Delivery } from './api'
 import { Notice, Refresh } from './components'
@@ -46,7 +46,7 @@ function AttemptRow({ attempt: a, status }: { attempt: Attempt; status: string }
     <p>Lease deadline <When ms={a.leaseExpiresAtMs} /> · Renewals {a.renewals}</p>
     {a.lastReleaseMs != null && <p>AMQP releases {a.releases} · Last <When ms={a.lastReleaseMs} /></p>}
     {a.failure && <p>{failures[a.failure]}
-      {a.retryDelayMs != null && <> · Retry delay {number.format(a.retryDelayMs / 1000)} s</>}
+      {a.retryDelayMs != null && <> · Retry delay {duration(a.retryDelayMs)}</>}
     </p>}
   </li>
 }
@@ -68,8 +68,8 @@ export function DeliveryHistory({ id, acceptedAtMs, view, open, focus }: {
     <Notice message={view.error} />
     {!view.error && row && delivery && <>
       {view.active && <p>Updates every 5 seconds</p>}
-      {row.retryPolicy && <p><strong>Policy at creation</strong> · {describePolicy(row.retryPolicy)}<br />
-        Attempts used {delivery.attempt} / {row.retryPolicy.maxAttempts}</p>}
+      {row.retryPolicy && <p><strong>{row.partial ? 'Effective policy after upgrade' : 'Policy at creation'}</strong> · {describePolicy(row.retryPolicy)}<br />
+        Attempts used <Attempts count={delivery.attempt} limit={row.retryPolicy.maxAttempts} /></p>}
       {row.partial && <p>Partial history. Activity before the broker upgrade may be missing.</p>}
       {row.redrivenFrom && <button className="table-link" onClick={() => open(row.redrivenFrom!)}>
         Original message #{row.redrivenFrom.messageId} · Delivery #{row.redrivenFrom.deliveryId}</button>}

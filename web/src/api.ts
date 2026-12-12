@@ -119,6 +119,7 @@ export function useLoad<T>(route: string | null) {
     error: result.route === route ? result.error : undefined,
     loading: pending && (result.route !== route || result.data === undefined),
     refreshing: pending && result.route === route && result.data !== undefined,
+    replace: (data: T) => setResult({ route, stamp, data }),
     refresh,
   }
 }

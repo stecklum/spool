@@ -42,7 +42,7 @@ Open **Queues** or **Subscriptions** and choose **Inspect**. The retry policy sh
 
 Namespace admins can select **Edit retry policy**, change the delays, multiplier and attempt limit, and check the preview before saving. Choose **Restore defaults** and confirm to return to five attempts. If another admin saved a change, close the dialog and review the refreshed settings before editing again.
 
-The attempt column shows attempts used and the limit for that delivery. In **History**, compare **Policy at creation** with the current settings to explain why an older message follows a different schedule. [Retry rules](messaging.md#retry-policies)
+The attempt column shows attempts used and the limit for that delivery. In **History**, compare **Policy at creation** with the current settings to explain why an older message follows a different schedule. Partial histories show the effective policy after upgrade. A historical attempt count can exceed that limit. [Retry rules](messaging.md#retry-policies)
 
 ## Delivery history
 

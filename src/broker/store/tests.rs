@@ -1457,3 +1457,50 @@ fn migration_022_preserves_active_leases_without_inventing_attempts() {
     assert_eq!(d["attempts"][0]["attempt"], 6);
     assert_eq!(d["attempts"][0]["failure"], "lease_expired");
 }
+
+#[test]
+fn migration_023_preserves_retries_and_seeds_both_target_kinds() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("broker.db");
+    let db = database_at_version(&path, 22);
+    db.execute_batch(
+        "INSERT INTO namespaces(name) VALUES ('demo');
+         INSERT INTO queues(namespace,name) VALUES ('demo','jobs');
+         INSERT INTO topics(namespace,name) VALUES ('demo','jobs');
+         INSERT INTO subscriptions(namespace,topic_name,name) VALUES ('demo','jobs','mail');
+         INSERT INTO messages(namespace,target_kind,target_name,subject,content_type,payload,headers_json,accepted_at_unix_ms)
+         VALUES ('demo','queue','jobs','jobs.test','text/plain',X'00','[]',1);
+         INSERT INTO deliveries(namespace,message_id,target_kind,target_name,state,attempt_count,available_at_unix_ms)
+         VALUES ('demo',1,'queue','jobs','available',1,1400);
+         INSERT INTO delivery_attempts VALUES (1,1,100,'worker','amqp',30100,1,2,90,400,'retry','abandoned',1000);"
+    ).unwrap();
+    let sql = "SELECT * FROM delivery_attempts";
+    let before = snapshot_rows(&db, sql);
+    drop(db);
+
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    assert_eq!(snapshot_rows(&store.connection, sql), before);
+    assert!(snapshot_rows(&store.connection, "PRAGMA foreign_key_check").is_empty());
+    let ns = "demo".parse().unwrap();
+    let custom = crate::broker::retry::RetryPolicy::new(5000, 20, 60000, 1).unwrap();
+    for target in [
+        crate::broker::delivery::DeliveryTarget::Queue("jobs".parse().unwrap()),
+        crate::broker::delivery::DeliveryTarget::Subscription {
+            topic: "jobs".parse().unwrap(),
+            subscription: "mail".parse().unwrap(),
+        },
+    ] {
+        store.set_test_retry(&ns, &target, custom);
+    }
+    let page = history::read(&mut store.connection, "demo", history::Lookup::Delivery(1))
+        .unwrap()
+        .unwrap();
+    let row = &page["deliveries"][0];
+    assert_eq!(
+        row["retryPolicy"],
+        crate::broker::retry::RetryPolicy::default().snapshot()
+    );
+    assert_eq!(row["partial"], false);
+    assert_eq!(row["attempts"][0]["releases"], 2);
+    assert_eq!(row["attempts"][0]["retryDelayMs"], 1000);
+}

@@ -253,6 +253,11 @@ fn broker_metrics_record_committed_transitions_only() {
     store
         .create_entity(&EntityKey::new(namespace.clone(), target.clone()))
         .unwrap();
+    store.set_test_retry(
+        &namespace,
+        &delivery_target,
+        crate::broker::retry::RetryPolicy::new(1500, 15, 8000, 5).unwrap(),
+    );
     let message = |payload: &'static [u8], key| {
         message_with_key(target.clone(), Bytes::from_static(payload), key)
     };
@@ -411,6 +416,26 @@ fn broker_metrics_record_committed_transitions_only() {
             _ => assert!(keys.is_empty(), "{name}: {keys:?}"),
         }
     }
+    let delay = exported
+        .iter()
+        .flat_map(|r| r.scope_metrics())
+        .flat_map(|s| s.metrics())
+        .find(|m| m.name() == "spool.broker.deliveries.retry_delay")
+        .unwrap();
+    let AggregatedMetrics::F64(MetricData::Histogram(delays)) = delay.data() else {
+        panic!("expected retry delay histogram")
+    };
+    let points = delays.data_points().collect::<Vec<_>>();
+    assert_eq!(points.len(), 1);
+    assert_eq!(points[0].count(), 1);
+    assert_eq!(points[0].sum(), 1.5);
+    let labels = points[0]
+        .attributes()
+        .map(|pair| (pair.key.as_str(), pair.value.as_str()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(labels.len(), 2);
+    assert_eq!(labels["reason"], "abandoned");
+    assert_eq!(labels["target_kind"], "queue");
     provider.shutdown().unwrap();
 }
 
