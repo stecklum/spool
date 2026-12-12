@@ -5,7 +5,7 @@ use rusqlite::{OptionalExtension, Row, Transaction, params};
 use crate::broker::{
     delivery::{DeliveryTarget, LeaseToken},
     message::EntityName,
-    retry::{FailureDecision, MAX_ATTEMPTS, after_failure},
+    retry::{FailureDecision, RetryPolicy},
 };
 
 use super::{
@@ -21,29 +21,49 @@ const TRANSITION_FAILED_DELIVERY: &str = include_str!("scripts/transition_failed
 const EXPIRE_DELIVERIES: &str = include_str!("scripts/expire_deliveries.sql");
 const DEAD_LETTER_EXHAUSTED: &str = include_str!("scripts/dead_letter_exhausted.sql");
 
-// Keep the SQL predicate and its partial index aligned with the retry policy.
-const _: () = assert!(MAX_ATTEMPTS == 5);
-
 #[derive(Default)]
 pub(super) struct RecoveryDelta {
     pub(super) ttl_expired: usize,
     pub(super) max_attempts: usize,
-    pub(super) retries_scheduled: usize,
+    retries: Vec<(i64, FailureSource, &'static str)>,
 }
 
 impl RecoveryDelta {
-    fn record(&mut self, decision: FailureDecision) {
+    pub(super) fn retry_count(&self) -> usize {
+        self.retries.len()
+    }
+
+    fn record(
+        &mut self,
+        decision: FailureDecision,
+        failed_at: i64,
+        source: FailureSource,
+        kind: &'static str,
+    ) {
         match decision {
-            FailureDecision::RetryAt { .. } => self.retries_scheduled += 1,
+            FailureDecision::RetryAt {
+                available_at_unix_ms,
+            } => self
+                .retries
+                .push((available_at_unix_ms - failed_at, source, kind)),
             FailureDecision::DeadLetter { .. } => self.max_attempts += 1,
         }
     }
 
     pub(super) fn emit(&self, metrics: &crate::broker::metrics::BrokerMetrics) {
-        if self.retries_scheduled != 0 {
+        if !self.retries.is_empty() {
             metrics
                 .retries_scheduled
-                .add(self.retries_scheduled as u64, &[]);
+                .add(self.retry_count() as u64, &[]);
+            for &(ms, source, kind) in &self.retries {
+                metrics.retry_delay.record(
+                    ms as f64 / 1000.,
+                    &[
+                        opentelemetry::KeyValue::new("reason", source.reason()),
+                        opentelemetry::KeyValue::new("target_kind", kind),
+                    ],
+                );
+            }
         }
         for (reason, count) in [
             ("ttl_expired", self.ttl_expired),
@@ -64,6 +84,8 @@ struct FailureCandidate {
     attempt_count: i64,
     lease_token: Vec<u8>,
     lease_expires_at_unix_ms: i64,
+    policy: RetryPolicy,
+    kind: &'static str,
 }
 
 impl FailureCandidate {
@@ -73,6 +95,12 @@ impl FailureCandidate {
             attempt_count: row.get(1)?,
             lease_token: row.get(2)?,
             lease_expires_at_unix_ms: row.get(3)?,
+            policy: super::retry_policy::from_row(row, 4)?,
+            kind: if row.get::<_, String>(8)? == "queue" {
+                "queue"
+            } else {
+                "subscription"
+            },
         })
     }
 }
@@ -108,7 +136,12 @@ pub(super) fn abandon_on(
         FailureSource::Abandon,
     )?;
     let mut delta = RecoveryDelta::default();
-    delta.record(decision);
+    delta.record(
+        decision,
+        clock.logical_ms(),
+        FailureSource::Abandon,
+        candidate.kind,
+    );
     Ok(delta)
 }
 
@@ -149,14 +182,19 @@ pub(super) fn recover_expired_on(
     for candidate in candidates {
         let failed_at_ms = candidate.lease_expires_at_unix_ms;
         let logical_failure = failed_at_ms - offset_at(tx, namespace, target, failed_at_ms)?;
-        delta.record(transition_failed_on(
-            tx,
-            namespace,
-            &candidate,
+        delta.record(
+            transition_failed_on(
+                tx,
+                namespace,
+                &candidate,
+                logical_failure,
+                now_ms,
+                FailureSource::Expired,
+            )?,
             logical_failure,
-            now_ms,
             FailureSource::Expired,
-        )?);
+            candidate.kind,
+        );
     }
     Ok(delta)
 }
@@ -206,9 +244,19 @@ pub(super) fn dead_letter_exhausted_on(
     .map_err(StoreError::Receive)
 }
 
+#[derive(Clone, Copy)]
 enum FailureSource {
     Abandon,
     Expired,
+}
+
+impl FailureSource {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Abandon => "abandoned",
+            Self::Expired => "lease_expired",
+        }
+    }
 }
 
 fn transition_failed_on(
@@ -234,7 +282,10 @@ fn transition_failed_on(
             None,
         ));
     }
-    let decision = after_failure(attempt_count, failed_at_ms).map_err(StoreError::Retry)?;
+    let decision = candidate
+        .policy
+        .after_failure(attempt_count, failed_at_ms)
+        .map_err(StoreError::Retry)?;
     let (state, available_at, reason, dead_lettered_at) = match decision {
         FailureDecision::RetryAt {
             available_at_unix_ms,
@@ -265,16 +316,16 @@ fn transition_failed_on(
             None,
         ));
     }
-    let (finished, reason) = match source {
-        FailureSource::Abandon => (now_ms, "abandoned"),
-        FailureSource::Expired => (candidate.lease_expires_at_unix_ms, "lease_expired"),
+    let finished = match source {
+        FailureSource::Abandon => now_ms,
+        FailureSource::Expired => candidate.lease_expires_at_unix_ms,
     };
     super::history::fail(
         tx,
         candidate.id,
         candidate.attempt_count,
         finished,
-        reason,
+        source.reason(),
         available_at.map(|at| at - failed_at_ms),
     )
     .map_err(sql_error)?;

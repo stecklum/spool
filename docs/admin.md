@@ -36,6 +36,14 @@ Assign a role to an exact OIDC issuer and subject at broker or namespace scope. 
 - The dead-letter list shows the most recent failures first. Its date filters use the time the delivery was dead-lettered. Each entry links to its redrive copy when present. Redrive receipts identify each source and copy, including originals removed from the list. Search the audit log by actor, action or target.
 - **Retention** shows authorized namespaces, scan progress, last deletion, skipped oversized fan-outs and retry details. The list refreshes every 15 seconds. Operators can preview a manual page. Admins can apply the preview or configure [automatic retention](operations.md#retention). If the set of messages to delete changes, the console discards the preview and asks for a new one. Enabling cleanup or shortening a window requires confirmation. If the policy changed while you were editing, reopen it to review the latest revision.
 
+## Retry policies
+
+Open **Queues** or **Subscriptions** and choose **Inspect**. The retry policy shows the settings for new deliveries. Expand **Schedule for new deliveries** to see each wait. A topic has independent policies on its subscriptions.
+
+Namespace admins can select **Edit retry policy**, change the delays, multiplier and attempt limit, and check the preview before saving. Choose **Restore defaults** and confirm to return to five attempts. If another admin saved a change, close the dialog and review the refreshed settings before editing again.
+
+The attempt column shows attempts used and the limit for that delivery. In **History**, compare **Policy at creation** with the current settings to explain why an older message follows a different schedule. [Retry rules](messaging.md#retry-policies)
+
 ## Delivery history
 
 Open a message in a queue, topic, subscription or dead-letter list. In **Delivery details**, choose **History** under the delivery ID. Each subscription has its own timeline. The newest attempt appears first. Active histories refresh every five seconds while visible. Use **Refresh** to retry a failed read.

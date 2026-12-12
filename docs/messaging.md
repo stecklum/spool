@@ -77,8 +77,25 @@ stateDiagram-v2
 - **Complete** confirms processing and clears the token and owner. Completed deliveries cannot be received again. Batch complete commits the valid entries together and reports individual lost leases in the input order.
 - **Renew** retains the token and extends eligibility to settle, subject to the 30-second window measured from renewal and to the message's expiry.
 - **Abandon** ends the current lease and schedules retry or terminal failure. When a lease expires, the retry delay is measured from the lease expiry. For explicit abandon it is measured from the failure operation.
-- **Retry** delays after attempts 1–4 are 1, 2, 4 and 8 seconds. On the fifth failed attempt the delivery can become a dead letter with reason `max_attempts`. TTL wins when it is reached during recovery and produces `ttl_expired`.
+- **Retry** follows the [policy saved with the delivery](#retry-policies). Failure on the last allowed attempt sends the delivery to dead letters with reason `max_attempts`. TTL wins when it is reached during recovery and produces `ttl_expired`.
 
 Recovery is scoped to the target and happens as part of the store's receive path. An expired lease can therefore still appear in the persisted leased count before recovery. Within a target, available deliveries are selected by availability time and then delivery ID. Retry and competing workers can change completion order.
 
 SPOOL supports at-least-once processing within the broker's lease, retry and TTL rules. A consumer that writes to another system should use an inbox or other idempotent write keyed by the delivery or a stable business ID. If completion returns an unknown outcome, the handler may run again. [Crash and recovery behavior](storage.md#durability-and-crash-recovery)
+
+## Retry policies
+
+A queue or subscription owns its retry policy. For example, an email service can wait for its provider to recover while a subscription storing the same event locally retries quickly. The default allows five attempts with waits of 1, 2, 4 and 8 seconds.
+
+| Setting | Range | Default |
+| --- | --- | --- |
+| Initial delay | 1 second to 24 hours, whole milliseconds | 1 second |
+| Multiplier | 1 to 10, at most one decimal place | 2 |
+| Maximum delay | Initial delay to 24 hours | 8 seconds |
+| Attempts including the first | 1 to 10 | 5 |
+
+After failed attempt `n`, the broker waits `min(maxDelayMs, initialDelayMs × multiplier^(n−1))`. It rounds once to the nearest millisecond, with ties rounded up. A multiplier of 1 gives a fixed delay. One attempt disables retries. The 24-hour limit applies to each wait. The sum of waits excludes processing, leases and pauses. TTL can expire first.
+
+Each new delivery stores its own settings in the publish transaction, even if scheduled or paused. A topic can therefore have a different schedule for every matching subscription. Changing or resetting a policy leaves the backlog, active leases, pending retries and dead letters unchanged. Repeating a deduplicated publish returns the original receipt. Redrive creates a delivery under the current target policy.
+
+HTTP Abandon, AMQP Rejected, webhook failures and lease expiry use the same policy. AMQP Released returns the attempt for reuse. SDK retries for communication failures are separate. Use the [console](admin.md#retry-policies), [management API](http-api.md#retry-policies) or [control socket](operations.md#configure-retries) to change a policy.

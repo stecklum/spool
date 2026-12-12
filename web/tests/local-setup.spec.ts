@@ -97,8 +97,18 @@ test('set up a fresh container profile, use its starter queue and reset the admi
     const credential = { Authorization: 'Bearer ' + await keyField.inputValue() }
     await expect(page.getByRole('button', { name: 'Create application key' })).toHaveCount(0)
 
+    const policy = async (op: string, ...args: string[]) => JSON.parse(await code(
+      'retry-policy', op, '--namespace', 'default', '--queue', 'jobs', ...args))
+    const defaults = await policy('show')
+    expect(defaults.retryScheduleMs).toEqual([1000, 2000, 4000, 8000])
+    const custom = await policy('set', '--initial-delay', '1500ms', '--multiplier', '1.5',
+      '--max-delay', '3s', '--max-attempts', '4', '--expected-revision', String(defaults.revision))
+    expect(custom.retryScheduleMs).toEqual([1500, 2250, 3000])
+
     const publish = await request.post(queue + '/publish', { headers: credential, data: message })
     expect(publish.status()).toBe(201)
+    await expect(policy('reset', '--expected-revision', String(defaults.revision))).rejects.toThrow()
+    expect(await policy('reset', '--expected-revision', String(custom.revision))).toMatchObject({ source: 'default' })
     const receive = await request.post(queue + '/receive', { headers: credential, data: { target, limit: 1, waitMs: 0 } })
     expect(receive.status()).toBe(200)
     const [delivery] = (await receive.json()).deliveries
@@ -107,6 +117,7 @@ test('set up a fresh container profile, use its starter queue and reset the admi
       headers: credential, data: { leaseToken: delivery.lease.token },
     })).status()).toBe(204)
     const history = JSON.parse(await code('message', 'history', '--namespace', 'default', '--id', delivery.message.messageId))
+    expect(history.deliveries[0].retryPolicy).toEqual({ initialDelayMs: 1500, multiplier: 1.5, maxDelayMs: 3000, maxAttempts: 4 })
     expect(history.deliveries[0].attempts).toMatchObject([{ attempt: 1, transport: 'http', application: 'starter', outcome: 'completed' }])
     expect(JSON.parse(await code('delivery', 'history', '--namespace', 'default', '--id', delivery.deliveryId))).toEqual(history)
     expect(JSON.stringify(history)).not.toContain(delivery.lease.token)

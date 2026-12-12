@@ -3,10 +3,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::broker::{
     access::{Access, DataConfig, ManagementPermission, OAuthProfile, Snapshot},
     delivery::DeliveryTarget,
+    retry::PolicyUpdate,
     security::{
         ApiKey, ApiKeyId, OAuth2Identity,
         oauth2::{AccessTokenVerifier, OAuth2Error, VerifiedAccessToken},
     },
+    store::retry_policy::PolicyView,
     store::{
         AccessGuard, StoreError,
         administration::{Audit, Resource, ResourceKind},
@@ -234,6 +236,14 @@ pub(in crate::broker) fn management(
         .route(
             "/namespaces/{namespace}/retention",
             get(retention_policy).put(configure_retention),
+        )
+        .route(
+            "/namespaces/{namespace}/queues/{queue}/retry-policy",
+            get(get_retry).put(set_retry).delete(reset_retry),
+        )
+        .route(
+            "/namespaces/{namespace}/topics/{topic}/subscriptions/{subscription}/retry-policy",
+            get(get_retry).put(set_retry).delete(reset_retry),
         )
         .route(
             "/namespaces/{namespace}/queues/{queue}/delivery-state",
@@ -649,6 +659,98 @@ async fn configure_retention(
         })
 }
 
+#[derive(serde::Deserialize)]
+struct RetryPath {
+    namespace: String,
+    queue: Option<String>,
+    topic: Option<String>,
+    subscription: Option<String>,
+}
+
+impl RetryPath {
+    fn parse(
+        self,
+        caller: &ManagementCaller,
+        permission: ManagementPermission,
+    ) -> Result<(EntityName, DeliveryTarget), ApiError> {
+        let ns = parse_namespace(&self.namespace)?;
+        caller.require(&ns, permission)?;
+        let target = match (self.queue, self.topic, self.subscription) {
+            (Some(q), None, None) => DeliveryTarget::Queue(q.parse()?),
+            (None, Some(topic), Some(sub)) => DeliveryTarget::Subscription {
+                topic: topic.parse()?,
+                subscription: sub.parse()?,
+            },
+            _ => return Err(ApiError::InvalidRequest),
+        };
+        Ok((ns, target))
+    }
+}
+
+async fn get_retry(
+    State(state): State<BrokerApiState>,
+    Extension(caller): Extension<ManagementCaller>,
+    ApiPath(path): ApiPath<RetryPath>,
+) -> Result<Json<PolicyView>, ApiError> {
+    let (ns, target) = path.parse(&caller, ManagementPermission::RetryRead)?;
+    Ok(Json(
+        state
+            .store
+            .with_access_guard(Some(caller.guard))
+            .retry_policy(ns, target)
+            .await?,
+    ))
+}
+
+async fn set_retry(
+    State(state): State<BrokerApiState>,
+    Extension(caller): Extension<ManagementCaller>,
+    ApiPath(path): ApiPath<RetryPath>,
+    ApiJson(input): ApiJson<PolicyUpdate>,
+) -> Result<Json<PolicyView>, ApiError> {
+    let policy = input.policy().map_err(|_| ApiError::InvalidRequest)?;
+    write_retry(state, caller, path, Some(policy), input.expected_revision).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ResetQuery {
+    expected_revision: i64,
+}
+
+async fn reset_retry(
+    State(state): State<BrokerApiState>,
+    Extension(caller): Extension<ManagementCaller>,
+    ApiPath(path): ApiPath<RetryPath>,
+    ApiQuery(query): ApiQuery<ResetQuery>,
+) -> Result<Json<PolicyView>, ApiError> {
+    write_retry(state, caller, path, None, query.expected_revision).await
+}
+
+async fn write_retry(
+    state: BrokerApiState,
+    caller: ManagementCaller,
+    path: RetryPath,
+    policy: Option<crate::broker::retry::RetryPolicy>,
+    expected: i64,
+) -> Result<Json<PolicyView>, ApiError> {
+    let (ns, target) = path.parse(&caller, ManagementPermission::RetryWrite)?;
+    if expected <= 0 {
+        return Err(ApiError::InvalidRequest);
+    }
+    let actor = caller.actor();
+    state
+        .store
+        .with_access_guard(Some(caller.guard))
+        .configure_retry(ns, target, policy, expected, actor)
+        .await
+        .map(Json)
+        .map_err(|err| match err {
+            StoreError::AdminConflict => ApiError::RetryConflict,
+            other => other.into(),
+        })
+}
+
 async fn queue_delivery_state(
     State(state): State<BrokerApiState>,
     Extension(caller): Extension<ManagementCaller>,
@@ -859,13 +961,13 @@ issuer = "{issuer_name}"
 subject = "viewer"
 client_id = "worker"
 namespace = "demo"
-permissions = ["queue:list", "subscription:list", "retention:read", "history:read"]
+permissions = ["queue:list", "subscription:list", "retention:read", "history:read", "retry:read"]
 [[management_oauth_bindings]]
 issuer = "{issuer_name}"
 subject = "queue-admin"
 client_id = "worker"
 namespace = "demo"
-permissions = ["queue:pause", "retention:write"]
+permissions = ["queue:pause", "retention:write", "retry:write"]
 [[management_oauth_bindings]]
 issuer = "{issuer_name}"
 subject = "subscription-admin"
@@ -1103,6 +1205,95 @@ permissions = ["subscription:pause"]
                 assert_eq!(body["enabled"], method == Method::PUT);
                 assert_eq!(body["revision"] != revision, method == Method::PUT);
             }
+        }
+        let lookup = async |subject: &str,
+                            method: Method,
+                            path: &str,
+                            body: serde_json::Value,
+                            status: StatusCode| {
+            let bearer = sign("key-a", &claims(subject, "worker", now - 1, now + 60));
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/v1/namespaces/{path}"))
+                        .method(method)
+                        .header(AUTHORIZATION, format!("Bearer {bearer}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{subject} {path}");
+            serde_json::from_slice::<serde_json::Value>(
+                &to_bytes(response.into_body(), 4096).await.unwrap(),
+            )
+            .unwrap()
+        };
+        use serde_json::{Value::Null, json};
+        lookup(
+            "viewer",
+            Method::GET,
+            "other/queues/jobs/retry-policy",
+            Null,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        for path in [
+            "demo/queues/jobs/retry-policy",
+            "demo/topics/events/subscriptions/audit/retry-policy",
+        ] {
+            let initial = lookup("viewer", Method::GET, path, Null, StatusCode::OK).await;
+            assert_eq!(initial["retryScheduleMs"], json!([1000, 2000, 4000, 8000]));
+            let change = json!({"initialDelayMs":30000,"multiplier":3.0,"maxDelayMs":900000,"maxAttempts":6,"expectedRevision":initial["revision"]});
+            lookup(
+                "viewer",
+                Method::PUT,
+                path,
+                change.clone(),
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+            let mut invalid = change.clone();
+            invalid["multiplier"] = json!(1.25);
+            lookup(
+                "queue-admin",
+                Method::PUT,
+                path,
+                invalid,
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+            let saved = lookup(
+                "queue-admin",
+                Method::PUT,
+                path,
+                change.clone(),
+                StatusCode::OK,
+            )
+            .await;
+            assert_eq!(saved["totalRetryDelayMs"], 2100000);
+            lookup(
+                "queue-admin",
+                Method::PUT,
+                path,
+                change,
+                StatusCode::CONFLICT,
+            )
+            .await;
+            let reset = format!("{path}?expectedRevision={}", saved["revision"]);
+            lookup(
+                "viewer",
+                Method::DELETE,
+                &reset,
+                Null,
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+            let cleared = lookup("queue-admin", Method::DELETE, &reset, Null, StatusCode::OK).await;
+            assert_eq!(cleared["source"], "default");
+            assert_ne!(cleared["revision"], initial["revision"]);
         }
         drop(router);
         drop(store);

@@ -337,3 +337,13 @@ td small { display: block; color: var(--muted); margin-top: .2rem; }
 .attempt-history li::before { content: ''; position: absolute; left: -6px; top: .25rem; width: 10px; height: 10px; background: var(--accent); border-radius: 50%; }
 .attempt-history li[data-outcome="retry"]::before, .attempt-history li[data-outcome="released"]::before { background: #975408; }
 .attempt-history li[data-outcome="dead_lettered"]::before { background: #aa3346; }
+
+.retry-summary { background: var(--surface); border: 1px solid var(--line); }
+.retry-summary summary { color: var(--accent); margin-top: .3rem; cursor: pointer; }
+.retry-fields { min-width: 0; border: 0; padding: 0; margin: 0; }
+.retry-duration { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: .4rem; }
+.retry-preview { font-size: .85rem; padding: .8rem 0; }
+.retry-preview ol { padding: 0; margin: .6rem 0; }
+.retry-preview li { display: grid; grid-template-columns: 5.2rem minmax(1.5rem, 1fr) auto; gap: .5rem;
+  align-items: center; padding: .17rem 0; font-variant-numeric: tabular-nums; }
+.retry-preview meter { width: 100%; }

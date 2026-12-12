@@ -202,10 +202,19 @@ fn pause_preserves_schedule_and_ttl_per_subscription_across_restart() {
 
 #[test]
 fn retries_use_actual_failure_time_including_leases_expired_during_pause() {
-    for (pause_at, recovery_ready) in [(31_500, 60_500), (10_000, 61_000)] {
+    for (pause_at, delay, recovery_ready) in [
+        (31_500, 1000, 60_500),
+        (10_000, 1000, 61_000),
+        (10_000, 5000, 65_000),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let mut store = SqliteMessageStore::open(&dir.path().join("spool.db")).unwrap();
         let (ns, target) = queue(&mut store);
+        store.set_test_retry(
+            &ns,
+            &target,
+            crate::broker::retry::RetryPolicy::new(delay, 20, 8000, 5).unwrap(),
+        );
         let id = seed(
             &mut store,
             &ns,

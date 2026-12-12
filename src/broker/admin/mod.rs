@@ -39,12 +39,14 @@ use super::{
     health::Health,
     message::EntityName,
     operations::Statistics,
+    retry::{PolicyUpdate, RetryPolicy},
     store::{
         AccessGuard, StoreError,
         actor::MessageStoreHandle,
         administration::{Audit, RedriveOutcome, Redriven, Resource, ResourceKind},
         delivery_pause::{DeliveryState, DeliveryStateInput},
         retention::{PruneOptions, RetentionPolicy, RetentionUpdate, policies},
+        retry_policy::PolicyView,
     },
 };
 use crate::config::ApiToken;
@@ -573,6 +575,10 @@ impl Console {
                 "/resources/delivery-state",
                 get(delivery_state).put(set_delivery_state),
             )
+            .route(
+                "/resources/retry-policy",
+                get(get_retry).put(set_retry).delete(reset_retry),
+            )
             .route("/messages", get(messages))
             .route("/messages/{id}", get(message))
             .route(
@@ -1094,6 +1100,77 @@ impl DeliveryStateQuery {
         };
         Ok((resource.namespace, target))
     }
+}
+
+async fn get_retry(
+    State(state): State<Console>,
+    headers: HeaderMap,
+    Query(query): Query<DeliveryStateQuery>,
+) -> Result<Json<PolicyView>, AdminError> {
+    let (ns, target) = query.parse()?;
+    let (_, guard) =
+        state.authorize_namespace(&headers, Role::Viewer, Some(ns.as_str()), false, true)?;
+    Ok(Json(
+        state
+            .shared
+            .store
+            .with_access_guard(guard)
+            .retry_policy(ns, target)
+            .await?,
+    ))
+}
+
+async fn set_retry(
+    State(state): State<Console>,
+    headers: HeaderMap,
+    Query(query): Query<DeliveryStateQuery>,
+    Json(input): Json<PolicyUpdate>,
+) -> Result<Json<PolicyView>, AdminError> {
+    let policy = input.policy().map_err(AdminError::Invalid)?;
+    change_retry(state, headers, query, Some(policy), input.expected_revision).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ResetRetry {
+    expected_revision: i64,
+}
+
+async fn reset_retry(
+    State(state): State<Console>,
+    headers: HeaderMap,
+    Query(query): Query<DeliveryStateQuery>,
+    Json(input): Json<ResetRetry>,
+) -> Result<Json<PolicyView>, AdminError> {
+    change_retry(state, headers, query, None, input.expected_revision).await
+}
+
+async fn change_retry(
+    state: Console,
+    headers: HeaderMap,
+    query: DeliveryStateQuery,
+    policy: Option<RetryPolicy>,
+    expected: i64,
+) -> Result<Json<PolicyView>, AdminError> {
+    let (ns, target) = query.parse()?;
+    let (identity, guard) =
+        state.authorize_namespace(&headers, Role::Admin, Some(ns.as_str()), true, true)?;
+    if expected <= 0 {
+        return Err(AdminError::Invalid("Invalid retry policy revision."));
+    }
+    state
+        .shared
+        .store
+        .with_access_guard(guard)
+        .configure_retry(ns, target, policy, expected, identity.label())
+        .await
+        .map(Json)
+        .map_err(|error| match error {
+            StoreError::AdminConflict => AdminError::Conflict(
+                "This retry policy changed. Close the dialog and review the current settings.",
+            ),
+            other => other.into(),
+        })
 }
 
 async fn delivery_state(

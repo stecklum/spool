@@ -27,13 +27,13 @@ export type Page<T> = { items: T[]; nextAfter?: string; nextBefore?: string; sam
 export type Item = {
   messageId: string; deliveryId?: string; subject: string; contentType: string; status: string;
   state?: string; acceptedAtMs: number; expiresAtMs?: number; scheduledAtMs?: number | null; namespace: string; target: string;
-  subscription?: string; attempt?: number; deliveryCount?: number; bytes: number; reason?: string
+  subscription?: string; attempt?: number; maxAttempts?: number; deliveryCount?: number; bytes: number; reason?: string
   availableAtMs?: number | null; leaseExpiresAtMs?: number; deadLetteredAtMs?: number
   availableInMs?: number | null; deliveryPaused?: boolean; ttlRemainingMs?: number | null
   redriveMessageId?: string; redriveDeliveryId?: string
 }
 export type Delivery = { id: string; kind: string; target: string; subscription?: string; state: string; status: string;
-  attempt: number; availableAtMs?: number | null; leaseExpiresAtMs?: number; completedAtMs?: number;
+  attempt: number; maxAttempts?: number; availableAtMs?: number | null; leaseExpiresAtMs?: number; completedAtMs?: number;
   deliveryPaused?: boolean; availableInMs?: number | null; expiresAtMs?: number | null; ttlRemainingMs?: number | null;
   deadLetteredAtMs?: number; reason?: string; leaseOwner?: string; removedAtMs?: number }
 export type Message = { messageId: string; namespace: string; subject: string; contentType: string;

@@ -1,11 +1,11 @@
 SELECT
     count(*) FILTER (WHERE d.state = 'available'),
     count(*) FILTER (
-        WHERE d.state = 'available' AND d.available_at_unix_ms <= ?5 AND d.attempt_count < 5
+        WHERE d.state = 'available' AND d.available_at_unix_ms <= ?5 AND d.attempt_count < d.retry_max_attempts
           AND (d.message_expires_at_unix_ms IS NULL OR d.message_expires_at_unix_ms > ?5)
     ),
     count(*) FILTER (
-        WHERE d.state = 'available' AND d.available_at_unix_ms > ?5 AND d.attempt_count < 5
+        WHERE d.state = 'available' AND d.available_at_unix_ms > ?5 AND d.attempt_count < d.retry_max_attempts
           AND (d.message_expires_at_unix_ms IS NULL OR d.message_expires_at_unix_ms > ?5)
     ),
     count(*) FILTER (WHERE d.state = 'leased'),
@@ -24,7 +24,7 @@ SELECT
           AND (d.message_expires_at_unix_ms IS NULL OR d.message_expires_at_unix_ms > ?5)
     ),
     min(d.available_at_unix_ms) FILTER (
-        WHERE d.state = 'available' AND d.available_at_unix_ms <= ?5 AND d.attempt_count < 5
+        WHERE d.state = 'available' AND d.available_at_unix_ms <= ?5 AND d.attempt_count < d.retry_max_attempts
           AND (d.message_expires_at_unix_ms IS NULL OR d.message_expires_at_unix_ms > ?5)
     )
 FROM deliveries d JOIN messages m ON m.id = d.message_id

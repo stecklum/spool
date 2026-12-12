@@ -11,6 +11,14 @@ use tokio::{
     time::timeout,
 };
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum RetryAction {
+    Show,
+    Set(crate::retry_update::PolicyUpdate),
+    Reset { expected_revision: i64 },
+}
+
 pub(super) const MAX_DOCUMENT_BYTES: usize = 128 * 1024;
 pub(super) const MAX_REQUEST_BYTES: usize = MAX_DOCUMENT_BYTES * 6 + 4096;
 pub(super) const MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -24,6 +32,12 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Command {
+    RetryPolicy {
+        namespace: String,
+        name: String,
+        topic: Option<String>,
+        action: RetryAction,
+    },
     CreateNamespace {
         namespace: String,
     },
@@ -92,6 +106,9 @@ pub(super) enum Command {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Response {
+    RetryPolicy {
+        policy: serde_json::Value,
+    },
     Done,
     LocalAdminCode {
         code: String,

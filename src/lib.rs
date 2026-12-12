@@ -1,5 +1,6 @@
 pub mod broker;
 mod config;
+mod retry_update;
 mod telemetry;
 #[cfg(test)]
 mod test_support;
