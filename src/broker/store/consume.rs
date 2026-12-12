@@ -15,6 +15,7 @@ use crate::broker::{
     security::authorization::ConsumerAccess,
 };
 
+use super::history::{self, Transport};
 use super::{
     RawStoredMessage, ReceiveBatchResult, SqliteMessageStore, StoreError, delivery_id_from_sql,
     delivery_pause::{TargetClock, target_clock},
@@ -165,6 +166,7 @@ impl SqliteMessageStore {
             .map_err(StoreError::Renew)?
             .ok_or(StoreError::LeaseLost)?;
 
+        history::renew(&tx, id, expires_at_ms).map_err(StoreError::Renew)?;
         let lease = Lease::new(settlement.token, unix_ms_to_system_time(expires_at_ms)?);
 
         tx.commit().map_err(StoreError::Renew)?;
@@ -234,6 +236,7 @@ impl SqliteMessageStore {
         if changed != 1 {
             return Err(StoreError::LeaseLost);
         }
+        history::release(&tx, id, now_ms).map_err(StoreError::Release)?;
         tx.commit().map_err(StoreError::Release)
     }
 
@@ -321,12 +324,19 @@ impl SqliteMessageStore {
         limit: usize,
         now: impl FnOnce() -> SystemTime,
     ) -> Result<ReceiveBatchResult, StoreError> {
-        self.receive_batch_checked(access, namespace, target, limit, now, |_| Ok(()))
+        self.receive_batch_checked(
+            (access, Transport::Http),
+            namespace,
+            target,
+            limit,
+            now,
+            |_| Ok(()),
+        )
     }
 
     pub(super) fn receive_batch_checked(
         &mut self,
-        access: &ConsumerAccess,
+        (access, transport): (&ConsumerAccess, Transport),
         namespace: &EntityName,
         target: &DeliveryTarget,
         limit: usize,
@@ -376,7 +386,7 @@ impl SqliteMessageStore {
                     target,
                     candidate,
                     clock,
-                    access.lease_owner(),
+                    (access.lease_owner(), transport),
                     &check,
                 )
             })
@@ -522,7 +532,7 @@ fn reserve_delivery(
     target: &DeliveryTarget,
     candidate: ReceiveCandidate,
     clock: TargetClock,
-    owner_application: Option<&str>,
+    (owner_application, transport): (Option<&str>, Transport),
     check: &impl Fn(&LeasedDelivery) -> Result<(), StoreError>,
 ) -> Result<LeasedDelivery, StoreError> {
     let id = delivery_id_from_sql(candidate.id)?;
@@ -589,6 +599,16 @@ fn reserve_delivery(
         ));
     }
 
+    history::reserve(
+        tx,
+        candidate.id,
+        next_attempt,
+        clock.wall_ms,
+        expires_at_ms,
+        owner_application,
+        transport,
+    )
+    .map_err(StoreError::Receive)?;
     Ok(delivery)
 }
 

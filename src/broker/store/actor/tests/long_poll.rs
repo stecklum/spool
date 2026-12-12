@@ -70,6 +70,7 @@ async fn guarded_receive_waits_stop_on_key_revocation_policy_change_and_expiry()
     let start_poll = |guard| {
         let (entered, waiting) = oneshot::channel();
         let request = ReceiveBatchRequest {
+            transport: Transport::Http,
             access: ConsumerAccess::Trusted,
             namespace: namespace.clone(),
             target: queue.clone(),
@@ -784,6 +785,7 @@ async fn paused_receive_wait_restarts_on_committed_resume() {
     );
 
     let request = ReceiveBatchRequest {
+        transport: Transport::Http,
         access: ConsumerAccess::Trusted,
         namespace: namespace.clone(),
         target: target.clone(),

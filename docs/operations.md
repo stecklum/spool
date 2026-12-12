@@ -92,6 +92,17 @@ Storage counters record transitions after commit. A crash between commit and rec
 
 Useful signals include sustained 429s, low readiness, a growing pending backlog, new dead letters, and sustained growth in actor queue wait. Separate long-poll latency from other API routes before interpreting HTTP tail latency.
 
+## Inspect delivery history
+
+Use the private control socket as the configured operator. Start with a message ID to inspect all destinations or look up a single delivery directly.
+
+```sh
+spoolctl message history --namespace demo --id 123
+spoolctl delivery history --namespace demo --id 4821
+```
+
+If the message response includes a non-null `nextBefore`, pass its exact value as `--before` to the next message lookup. Keep IDs as strings when processing JSON. A delivery marked `partial` predates the upgrade. History expires with the message. These reads do not reserve messages or run recovery. See [the response fields and management permission](http-api.md#delivery-history).
+
 ## Retention
 
 Automatic retention is **off by default**, including after an upgrade. It applies to a whole namespace across queues and topic subscriptions. Before enabling it, take a backup and use the manual preview to check which histories would disappear.

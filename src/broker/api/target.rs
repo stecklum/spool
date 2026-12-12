@@ -11,6 +11,7 @@ use crate::broker::{
         AccessGuard, StoreError,
         administration::{Audit, Resource, ResourceKind},
         delivery_pause::{DeliveryState, DeliveryStateInput},
+        history::Lookup,
         retention::{RetentionPolicy, RetentionUpdate},
     },
 };
@@ -221,6 +222,14 @@ pub(in crate::broker) fn management(
         .route(
             "/namespaces/{namespace}/topics/{topic}/subscriptions",
             get(management_list_subscriptions).post(management_create_subscription),
+        )
+        .route(
+            "/namespaces/{namespace}/messages/{id}/history",
+            get(message_history),
+        )
+        .route(
+            "/namespaces/{namespace}/deliveries/{id}/history",
+            get(delivery_history),
         )
         .route(
             "/namespaces/{namespace}/retention",
@@ -551,6 +560,58 @@ async fn management_create_subscription(
     Ok((StatusCode::CREATED, Json(response)))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryPage {
+    before: Option<i64>,
+}
+
+async fn message_history(
+    State(state): State<BrokerApiState>,
+    Extension(caller): Extension<ManagementCaller>,
+    ApiPath((name, id)): ApiPath<(String, i64)>,
+    ApiQuery(page): ApiQuery<HistoryPage>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    history(
+        state,
+        caller,
+        name,
+        Lookup::Message {
+            id,
+            before: page.before,
+        },
+    )
+    .await
+}
+
+async fn delivery_history(
+    State(state): State<BrokerApiState>,
+    Extension(caller): Extension<ManagementCaller>,
+    ApiPath((name, id)): ApiPath<(String, i64)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    history(state, caller, name, Lookup::Delivery(id)).await
+}
+
+async fn history(
+    state: BrokerApiState,
+    caller: ManagementCaller,
+    name: String,
+    lookup: Lookup,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let namespace = parse_namespace(&name)?;
+    caller.require(&namespace, ManagementPermission::HistoryRead)?;
+    if !lookup.valid() {
+        return Err(ApiError::InvalidRequest);
+    }
+    state
+        .store
+        .with_access_guard(Some(caller.guard))
+        .history(namespace, lookup)
+        .await?
+        .map(Json)
+        .ok_or(ApiError::HistoryNotFound)
+}
+
 async fn retention_policy(
     State(state): State<BrokerApiState>,
     Extension(caller): Extension<ManagementCaller>,
@@ -798,7 +859,7 @@ issuer = "{issuer_name}"
 subject = "viewer"
 client_id = "worker"
 namespace = "demo"
-permissions = ["queue:list", "subscription:list", "retention:read"]
+permissions = ["queue:list", "subscription:list", "retention:read", "history:read"]
 [[management_oauth_bindings]]
 issuer = "{issuer_name}"
 subject = "queue-admin"
@@ -825,6 +886,72 @@ permissions = ["subscription:pause"]
             CancellationToken::new(),
         )
         .unwrap();
+        let message = NewMessage::try_new(
+            PublishTarget::Queue("jobs".parse().unwrap()),
+            "jobs.test".parse().unwrap(),
+            "text/plain".parse().unwrap(),
+            bytes::Bytes::from_static(b"private"),
+            crate::broker::message::MessageMetadata::try_new(
+                crate::broker::message::MessageHeaders::try_from_entries(Vec::new()).unwrap(),
+                None,
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        store
+            .publish("demo".parse().unwrap(), message)
+            .await
+            .unwrap();
+        for (subject, namespace, resource, status) in [
+            ("viewer", "demo", "messages/1/history", StatusCode::OK),
+            ("viewer", "demo", "deliveries/1/history", StatusCode::OK),
+            (
+                "viewer",
+                "demo",
+                "deliveries/2/history",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "viewer",
+                "demo",
+                "messages/1/history?before=0",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "viewer",
+                "other",
+                "messages/1/history",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "queue-admin",
+                "demo",
+                "deliveries/1/history",
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let bearer = sign("key-a", &claims(subject, "worker", now - 1, now + 60));
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/v1/namespaces/{namespace}/{resource}"))
+                        .header(AUTHORIZATION, format!("Bearer {bearer}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{resource}");
+            if status == StatusCode::OK {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                        .unwrap();
+                assert_eq!(body["deliveries"][0]["deliveryId"], "1");
+                assert!(body.get("payloadBase64").is_none());
+            }
+        }
         let queue = "/v1/namespaces/demo/queues/jobs/delivery-state";
         let subscription = "/v1/namespaces/demo/topics/events/subscriptions/audit/delivery-state";
         for (subject, method, path, body, expected, paused) in [

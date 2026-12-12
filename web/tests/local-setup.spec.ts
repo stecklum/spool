@@ -106,6 +106,11 @@ test('set up a fresh container profile, use its starter queue and reset the admi
     expect((await request.post(queue + '/deliveries/' + delivery.deliveryId + '/complete', {
       headers: credential, data: { leaseToken: delivery.lease.token },
     })).status()).toBe(204)
+    const history = JSON.parse(await code('message', 'history', '--namespace', 'default', '--id', delivery.message.messageId))
+    expect(history.deliveries[0].attempts).toMatchObject([{ attempt: 1, transport: 'http', application: 'starter', outcome: 'completed' }])
+    expect(JSON.parse(await code('delivery', 'history', '--namespace', 'default', '--id', delivery.deliveryId))).toEqual(history)
+    expect(JSON.stringify(history)).not.toContain(delivery.lease.token)
+    await expect(code('delivery', 'history', '--namespace', 'other', '--id', delivery.deliveryId)).rejects.toThrow()
     await page.getByRole('button', { name: 'Open queue' }).click()
     await expect(page.getByRole('link', { name: 'jobs', exact: true })).toBeVisible()
     await expect(keyField).toHaveCount(0)

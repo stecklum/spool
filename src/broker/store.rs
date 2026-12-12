@@ -26,6 +26,7 @@ mod consume;
 pub(super) mod crash_tests;
 mod dead_letters;
 pub(in crate::broker) mod delivery_pause;
+pub(in crate::broker) mod history;
 mod migrations;
 mod namespaces;
 mod publish;

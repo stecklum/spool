@@ -68,7 +68,7 @@ The active TTL index covers only available and leased deliveries with an expiry.
 
 ## Schema migrations
 
-The broker supports schema version **21**. All pending scripts, including the `PRAGMA user_version` update, run in one immediate transaction at startup. A version newer than the binary supports causes startup to fail.
+The broker supports schema version **22**. All pending scripts, including the `PRAGMA user_version` update, run in one immediate transaction at startup. A version newer than the binary supports causes startup to fail.
 
 | Migration | Schema change |
 | --- | --- |
@@ -93,10 +93,17 @@ The broker supports schema version **21**. All pending scripts, including the `P
 | 019 | Index for cross-namespace dead-letter ordering by failure time |
 | 020 | Per-target pause timeline and delivery clock offsets |
 | 021 | Per-namespace automatic retention policies, scan checkpoints and due-time index |
+| 022 | Per-delivery attempts, upgrade boundary and reverse redrive lookup |
 
 SDK publishes over AMQP write their short-lived receipt in the same SQLite transaction as the publish. Receipts retain the original result, delivery count and publishing identity without storing payloads or credentials. Subsequent AMQP publishes through the SDK remove expired rows in bounded batches.
 
 Keep verified backups for upgrades. Restore from a compatible backup when reverting to a binary that cannot open the upgraded schema. [Upgrade procedure](operations.md#upgrade)
+
+### Upgrading from schema 21
+
+Back up the volume before upgrading. Migration 022 records the highest existing delivery ID and seeds only leases still in progress. Their original start time and transport remain unknown. The broker marks all pre-upgrade deliveries as partial, including those with no known attempts. New reservations are recorded immediately. Allow time for the lease scan and indexing of existing redrive links. Use the pre-upgrade backup if reverting to an older broker.
+
+The broker commits history in the same transaction as each delivery change. Each delivery keeps up to five rows until deletion. Both manual and automatic retention cascade to the attempt rows. Allow additional storage for long-lived histories, especially deduplicated messages and dead letters. See [delivery history](admin.md#delivery-history).
 
 ### Upgrading from schema 20
 

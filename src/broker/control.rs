@@ -288,6 +288,26 @@ async fn execute(
             )
             .await
         }
+        Command::MessageHistory {
+            namespace,
+            id,
+            before,
+        } => {
+            history(
+                store,
+                namespace,
+                super::store::history::Lookup::Message { id, before },
+            )
+            .await
+        }
+        Command::DeliveryHistory { namespace, id } => {
+            history(
+                store,
+                namespace,
+                super::store::history::Lookup::Delivery(id),
+            )
+            .await
+        }
         Command::RetentionStatus { ref namespace }
         | Command::RetentionEnable { ref namespace, .. }
         | Command::RetentionDisable { ref namespace } => {
@@ -544,6 +564,22 @@ async fn create_resource(
         .await
         .map_err(store_error)?;
     Ok(Response::Done)
+}
+
+async fn history(
+    store: &MessageStoreHandle,
+    namespace: String,
+    lookup: super::store::history::Lookup,
+) -> Result<Response, &'static str> {
+    if !lookup.valid() {
+        return Err("Expected a positive history ID or cursor.");
+    }
+    let page = store
+        .history(entity(&namespace)?, lookup)
+        .await
+        .map_err(store_error)?
+        .ok_or("The message or delivery does not exist in this namespace.")?;
+    Ok(Response::History { page })
 }
 
 fn retention_error(error: StoreError) -> &'static str {

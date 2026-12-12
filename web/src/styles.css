@@ -323,3 +323,17 @@ td small { display: block; color: var(--muted); margin-top: .2rem; }
   .retention-policy { grid-template-columns: 1fr; gap: .65rem; }
   .retention-policy .delivery-breakdown { display: grid; }
 }
+
+/* Keep the expanded timeline within the visible drawer on narrow screens. */
+.delivery-pages { container-type: inline-size; }
+.delivery-pages .history-cell { padding: 0; white-space: normal; }
+.attempt-history { position: sticky; left: 0; width: 100cqi; padding: .8rem 1rem; background: #f6f9fa; overflow-wrap: anywhere; }
+.attempt-history h4 { margin: 0; font-size: .88rem; }
+.attempt-history p { margin: .18rem 0; font-size: .82rem; }
+.attempt-history time { font-variant-numeric: tabular-nums; color: var(--muted); }
+.attempt-history ol { margin: 1rem 0 .4rem .3rem; padding: 0; list-style: none; }
+.attempt-history li { position: relative; border-inline-start: 2px solid #c6d6d9; padding: 0 0 1rem 1.15rem; }
+.attempt-history li:last-child { padding-bottom: 0; border-color: transparent; }
+.attempt-history li::before { content: ''; position: absolute; left: -6px; top: .25rem; width: 10px; height: 10px; background: var(--accent); border-radius: 50%; }
+.attempt-history li[data-outcome="retry"]::before, .attempt-history li[data-outcome="released"]::before { background: #975408; }
+.attempt-history li[data-outcome="dead_lettered"]::before { background: #aa3346; }

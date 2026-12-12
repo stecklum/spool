@@ -301,6 +301,10 @@ fn pause_keeps_settlement_available_and_audit_failure_rolls_back() {
             time(5000)
         })
         .unwrap();
+    let retry: (i64,i64)=store.connection.query_row(
+        "SELECT finished_at_ms,retry_delay_ms FROM delivery_attempts WHERE delivery_id=?1 AND outcome='retry'",
+        [abandoning.id().as_u64() as i64],|row|Ok((row.get(0)?,row.get(1)?))).unwrap();
+    assert_eq!(retry, (5000, 1000));
     let before_resume = receive(&mut store, &ns, &target, 19_000);
     assert!(before_resume.deliveries.is_empty());
     let reasons: Vec<String> = store

@@ -105,7 +105,7 @@ pub(super) fn abandon_on(
         &candidate,
         clock.logical_ms(),
         clock.wall_ms,
-        StoreError::Abandon,
+        FailureSource::Abandon,
     )?;
     let mut delta = RecoveryDelta::default();
     delta.record(decision);
@@ -155,7 +155,7 @@ pub(super) fn recover_expired_on(
             &candidate,
             logical_failure,
             now_ms,
-            StoreError::Receive,
+            FailureSource::Expired,
         )?);
     }
     Ok(delta)
@@ -206,14 +206,23 @@ pub(super) fn dead_letter_exhausted_on(
     .map_err(StoreError::Receive)
 }
 
+enum FailureSource {
+    Abandon,
+    Expired,
+}
+
 fn transition_failed_on(
     tx: &Transaction<'_>,
     namespace: &EntityName,
     candidate: &FailureCandidate,
     failed_at_ms: i64,
     now_ms: i64,
-    sql_error: fn(rusqlite::Error) -> StoreError,
+    source: FailureSource,
 ) -> Result<FailureDecision, StoreError> {
+    let sql_error: fn(rusqlite::Error) -> StoreError = match source {
+        FailureSource::Abandon => StoreError::Abandon,
+        FailureSource::Expired => StoreError::Receive,
+    };
     delivery_id_from_sql(candidate.id)?;
     let attempt_count = u64::try_from(candidate.attempt_count)
         .ok()
@@ -256,5 +265,18 @@ fn transition_failed_on(
             None,
         ));
     }
+    let (finished, reason) = match source {
+        FailureSource::Abandon => (now_ms, "abandoned"),
+        FailureSource::Expired => (candidate.lease_expires_at_unix_ms, "lease_expired"),
+    };
+    super::history::fail(
+        tx,
+        candidate.id,
+        candidate.attempt_count,
+        finished,
+        reason,
+        available_at.map(|at| at - failed_at_ms),
+    )
+    .map_err(sql_error)?;
     Ok(decision)
 }
