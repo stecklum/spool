@@ -2,7 +2,9 @@
 -- repeated releases and renewals bounded by the broker's retry limit.
 CREATE TABLE delivery_attempts (
     delivery_id INTEGER NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
-    attempt INTEGER NOT NULL CHECK (attempt BETWEEN 1 AND 5),
+    -- Leases from before migration 006 can exceed the current retry limit.
+    -- Only migrated reservations have no recorded start time.
+    attempt INTEGER NOT NULL CHECK (attempt > 0 AND (attempt <= 5 OR started_at_ms IS NULL)),
     started_at_ms INTEGER,
     application TEXT,
     transport TEXT CHECK (transport IN ('http','amqp','webhook')),
@@ -32,8 +34,10 @@ FROM deliveries WHERE state='leased';
 CREATE TRIGGER finish_delivery_attempt AFTER UPDATE OF state ON deliveries
 WHEN OLD.state='leased' AND (NEW.state='completed' OR NEW.dead_letter_reason='ttl_expired')
 BEGIN
+    -- TTL recovery can run long after the lease deadline. Keep detection
+    -- time on the delivery and the end of the lease on the attempt.
     UPDATE delivery_attempts
-       SET outcome=NEW.state, finished_at_ms=coalesce(NEW.completed_at_unix_ms,NEW.dead_lettered_at_unix_ms),
+       SET outcome=NEW.state, finished_at_ms=coalesce(NEW.completed_at_unix_ms, OLD.lease_expires_at_unix_ms),
            failure=NEW.dead_letter_reason
      WHERE delivery_id=OLD.id AND attempt=OLD.attempt_count;
 END;

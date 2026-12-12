@@ -201,6 +201,7 @@ test('administer resources, inspect live deliveries and apply configuration', as
     expect(completed.status()).toBe(204)
     await expect(timeline).toContainText('Completed', { timeout: 10_000 })
     await expect(timeline).toContainText('HTTP')
+    await expect(page.getByRole('dialog').getByText('completed', { exact: true })).toBeVisible()
     await page.keyboard.press('Escape')
     await expect(pending).toContainText('0', { timeout: 12_000 })
     await expect(pendingSeries).toHaveAttribute('aria-pressed', 'false')
@@ -745,6 +746,44 @@ test('dead-letter dates and cursors order failures and the drawer honors payload
     const dialog = page.getByRole('dialog')
     await dialog.getByRole('button', { name: 'Show payload' }).click()
     await expect(dialog.getByLabel('Payload text')).toHaveText('Jörg')
+  } finally {
+    await page.goto('about:blank').catch(() => undefined)
+    await stop()
+  }
+})
+
+test('redrive history links to the selected subscription beyond the first 100 destinations', async ({ page, request }) => {
+  const { recovery, database, stop } = await startConsoleBroker(request)
+  const admin = recovery + '/admin/api/v1'
+  try {
+    await promisify(execFile)('sqlite3', [database, '.timeout 3000',
+      `PRAGMA foreign_keys=ON;
+       BEGIN IMMEDIATE;
+       INSERT INTO namespaces VALUES ('demo');
+       INSERT INTO topics VALUES ('demo','updates');
+       WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<101)
+       INSERT INTO subscriptions SELECT 'demo','updates',printf('sub%03d',i) FROM seq;
+       INSERT INTO messages(namespace,target_kind,target_name,subject,content_type,payload,headers_json,accepted_at_unix_ms)
+       VALUES ('demo','topic','updates','job.failed','text/plain',X'00','[]',1);
+       INSERT INTO deliveries(namespace,message_id,target_kind,target_name,subscription_name,available_at_unix_ms)
+       SELECT namespace,1,'topic',topic_name,name,1 FROM subscriptions ORDER BY name;
+       UPDATE deliveries SET state='dead_lettered', dead_letter_reason='ttl_expired', dead_lettered_at_unix_ms=2 WHERE id=1;
+       COMMIT;`])
+    expect((await page.request.post(admin + '/session/bootstrap', { headers: { Origin: recovery }, data: { token } })).status()).toBe(204)
+    await page.goto(recovery + '/admin/#dead-letters?namespace=demo')
+    await page.getByRole('checkbox', { name: /^Select delivery / }).check()
+    await page.getByRole('button', { name: 'Redrive selected' }).click()
+    await page.getByRole('button', { name: 'Redrive and keep' }).click()
+    await page.getByRole('button', { name: 'job.failed' }).click()
+    await page.getByRole('button', { name: 'History for delivery #1', exact: true }).click()
+    const original = page.getByRole('region', { name: 'History of delivery #1', exact: true })
+    await original.getByRole('button', { name: /Redrive copy/ }).click()
+    const copy = page.getByRole('region', { name: 'History of delivery #102' })
+    await expect(copy).toContainText('updates/sub001')
+    await copy.getByRole('button', { name: /Original message/ }).click()
+    await expect(original).toContainText('TTL expired')
+    await expect(original).toBeFocused()
+    await expect(page.getByText(/Selected delivery #1 is on another page/)).toBeVisible()
   } finally {
     await page.goto('about:blank').catch(() => undefined)
     await stop()

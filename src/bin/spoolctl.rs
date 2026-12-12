@@ -452,6 +452,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn history_validates_cursor_and_preserves_large_ids() {
+        let args = [
+            "message",
+            "history",
+            "--namespace",
+            "demo",
+            "--id",
+            "9007199254740993",
+            "--before",
+            "12",
+        ];
+        assert!(matches!(
+            parse(&args).unwrap(),
+            (
+                Command::MessageHistory {
+                    id: 9_007_199_254_740_993,
+                    before: Some(12),
+                    ..
+                },
+                None
+            )
+        ));
+        let mut invalid = args;
+        invalid[7] = "0";
+        assert!(parse(&invalid).is_err());
+        invalid = args;
+        invalid[0] = "delivery";
+        assert!(parse(&invalid).is_err());
+        assert!(matches!(
+            parse(&invalid[..6]).unwrap(),
+            (
+                Command::DeliveryHistory {
+                    id: 9_007_199_254_740_993,
+                    ..
+                },
+                None
+            )
+        ));
+    }
+
+    #[test]
     fn creates_secret_file_once_with_private_permissions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workload.key");

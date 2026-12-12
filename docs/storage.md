@@ -101,7 +101,7 @@ Keep verified backups for upgrades. Restore from a compatible backup when revert
 
 ### Upgrading from schema 21
 
-Back up the volume before upgrading. Migration 022 records the highest existing delivery ID and seeds only leases still in progress. Their original start time and transport remain unknown. The broker marks all pre-upgrade deliveries as partial, including those with no known attempts. New reservations are recorded immediately. Allow time for the lease scan and indexing of existing redrive links. Use the pre-upgrade backup if reverting to an older broker.
+Back up the volume before upgrading. Migration 022 records the highest existing delivery ID and seeds only leases still in progress. Their original start time and transport remain unknown. An existing lease retains its actual attempt number even if it predates the five-attempt limit. The broker marks all pre-upgrade deliveries as partial, including those with no known attempts. New reservations are recorded immediately. Allow time for the lease scan and indexing of existing redrive links. Use the pre-upgrade backup if reverting to an older broker.
 
 The broker commits history in the same transaction as each delivery change. Each delivery keeps up to five rows until deletion. Both manual and automatic retention cascade to the attempt rows. Allow additional storage for long-lived histories, especially deduplicated messages and dead letters. See [delivery history](admin.md#delivery-history).
 

@@ -1,9 +1,9 @@
-import { DeliveryHistory } from './delivery-history'
+import { DeliveryHistory, useDeliveryHistory } from './delivery-history'
 import { Fragment, lazy, Suspense, useEffect, useMemo, useReducer, useRef, useState, type FormEvent } from 'react'
 import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Box, ChevronRight, Clock3, Copy, Gauge, GitBranch, Layers3, ListTodo, Pause, Play, Plus, Radio, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Trash2, TriangleAlert } from 'lucide-react'
 import { activity, amqpPublishOutcomes, backlog, deliveryEligibility, deliveryProblems, httpTraffic, latency, messageActivity, operationalFailures, pollingTraffic, receiveOutcomes, settlements, throughput, waitLatency } from './series'
 import { overviewSeries, type OverviewHistory } from './overview-series'
-import { createMessageViewState, followsFirstPage, messageViewReducer, summarizeRedrive, type RedriveResult } from './message-view-state'
+import { createMessageViewState, followsFirstPage, messageViewReducer, summarizeRedrive, type MessageReference, type RedriveResult } from './message-view-state'
 import { Button, Empty, Field, LiveStatus, Metric, Modal, Notice, Pager, Refresh, Status } from './components'
 import {
   type DeliveryState as ResourceDeliveryState, type History, type Item, type Kind, type Message,
@@ -599,7 +599,7 @@ function Messages({ scope, auth, view, dead = false }: {
 
   const setFilter = (key: keyof typeof filters, value: string) => dispatch({ type: 'editFilter', key, value })
   const toggleIds = (ids: string[], checked: boolean) => dispatch({ type: 'toggleSelection', ids, checked })
-  const showMessage = (item: Pick<Item, 'messageId' | 'deliveryId'>) => dispatch({ type: 'showMessage', item })
+  const showMessage = (item: MessageReference) => dispatch({ type: 'showMessage', item })
   const confirmRedrive = (ids: string[]) => dispatch({ type: 'confirmRedrive', ids })
   const closeDialog = () => dispatch({ type: 'closeDialog' })
   const filtered = Object.values(applied).some(Boolean)
@@ -754,9 +754,9 @@ function DeliveryState({ state, status }: { state?: string; status: string }) {
     {state && state !== status && <small>Stored as {state.replaceAll('_', ' ')}</small>}</>
 }
 
-function MessageDialog({ item, auth, close, open }: { item: Pick<Item, 'messageId' | 'deliveryId'>; auth: Auth; close: () => void
-  open: (link: Pick<Item, 'messageId' | 'deliveryId'>) => void }) {
-  const [expanded, setExpanded] = useState<string>()
+function MessageDialog({ item, auth, close, open }: { item: MessageReference; auth: Auth; close: () => void
+  open: (link: MessageReference) => void }) {
+  const [expanded, setExpanded] = useState(item.focusHistory ? item.deliveryId : undefined)
   const [reveal, setReveal] = useState(false)
   const [cursors, setCursors] = useState<string[]>([])
   const [copied, setCopied] = useState(false)
@@ -768,6 +768,18 @@ function MessageDialog({ item, auth, close, open }: { item: Pick<Item, 'messageI
   const canReadPayload = !!message && canAccess(auth, 'operator', message.namespace)
   const payload = useLoad<Message>(reveal && canReadPayload ? path(route, { payload: 'true' }) : null)
   const deliveries = cursors.length ? page.data : message
+  const history = useDeliveryHistory(message?.namespace, expanded)
+  const refreshPage = cursors.length ? page.refresh : metadata.refresh
+  const selectedOutsidePage = deliveries && item.deliveryId && !cursors.length &&
+    !deliveries.deliveries.some(d => d.id === item.deliveryId)
+  const toggle = (id: string) => <button className="table-link" aria-label={`History for delivery #${id}`}
+    aria-expanded={expanded === id} onClick={() => {
+      if (expanded) refreshPage()
+      setExpanded(expanded === id ? undefined : id)
+    }}>{expanded === id ? 'Hide history' : 'History'}</button>
+  const timeline = expanded && message && <DeliveryHistory key={expanded} id={expanded} view={history}
+    acceptedAtMs={message.acceptedAtMs} focus={!!item.focusHistory && expanded === item.deliveryId}
+    open={link => open({ ...link, focusHistory: true })} />
   const body = useMemo(() => payload.data ? decodePayload(payload.data) : null, [payload.data])
   const download = () => {
     if (!body) return
@@ -814,16 +826,19 @@ function MessageDialog({ item, auth, close, open }: { item: Pick<Item, 'messageI
       </section>
       <section className="drawer-section" aria-label="Delivery history">
         <div className="payload-head"><h3>Delivery details</h3>
-          <Refresh run={cursors.length ? page.refresh : metadata.refresh}
-            busy={page.loading || page.refreshing || metadata.refreshing} /></div>
+          <Refresh run={() => { refreshPage(); if (expanded) history.refresh() }}
+            busy={page.loading || page.refreshing || metadata.refreshing || history.refreshing} /></div>
         <Notice message={page.error} />
         {page.loading && <Empty text="Loading deliveries…" />}
+        {selectedOutsidePage && item.deliveryId && <div className="delivery-pages">
+          <p>Selected delivery #{item.deliveryId} is on another page. {toggle(item.deliveryId)}</p>
+          {expanded === item.deliveryId && timeline}
+        </div>}
         {deliveries && <div className="table-wrap delivery-pages"><table><thead><tr><th>ID</th><th>Target</th><th>State</th><th>Attempt</th><th>Timing</th></tr></thead>
-          <tbody>{deliveries.deliveries.map(delivery => <Fragment key={delivery.id}><tr>
-            <td><span className="mono">#{delivery.id}</span><br />
-              <button className="table-link" aria-label={`History for delivery #${delivery.id}`}
-                aria-expanded={expanded === delivery.id} onClick={() => setExpanded(expanded === delivery.id ? undefined : delivery.id)}>
-                {expanded === delivery.id ? 'Hide history' : 'History'}</button></td><td>{delivery.target}{delivery.subscription ? '/' + delivery.subscription : ''}</td>
+          <tbody>{deliveries.deliveries.map(snapshot => {
+            const delivery = history.data?.id === snapshot.id ? history.data : snapshot
+            return <Fragment key={delivery.id}><tr>
+            <td><span className="mono">#{delivery.id}</span><br />{toggle(delivery.id)}</td><td>{delivery.target}{delivery.subscription ? '/' + delivery.subscription : ''}</td>
             <td><DeliveryState state={delivery.state} status={delivery.removedAtMs ? 'removed_after_redrive' : delivery.status} />
               {delivery.reason && <small>{delivery.reason.replaceAll('_', ' ')}</small>}</td><td>{delivery.attempt}</td>
             <td>{(delivery.status === 'scheduled' || delivery.status === 'delayed') && delivery.availableInMs != null
@@ -840,10 +855,9 @@ function MessageDialog({ item, auth, close, open }: { item: Pick<Item, 'messageI
               {delivery.leaseOwner && <small>Owner {delivery.leaseOwner}</small>}</td>
           </tr>
           {expanded === delivery.id && <tr><td colSpan={5} className="history-cell">
-            <DeliveryHistory namespace={message.namespace} delivery={delivery} open={open}
-              refreshDetails={cursors.length ? page.refresh : metadata.refresh} />
+            {timeline}
           </td></tr>}
-          </Fragment>)}</tbody></table></div>}
+          </Fragment>})}</tbody></table></div>}
         {(cursors.length > 0 || deliveries?.nextBefore) && <Pager cursors={cursors} next={deliveries?.nextBefore}
           update={next => { setExpanded(undefined); setCursors(next) }} loading={page.loading} count={deliveries?.deliveries.length} />}
       </section>

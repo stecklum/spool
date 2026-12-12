@@ -176,13 +176,14 @@ fn history_ttl_redrive_and_transaction_rollback() {
         .unwrap();
     assert!(
         store
-            .receive_with_clock(&ns, &queue, || time(1100))
+            .receive_with_clock(&ns, &queue, || time(61_000))
             .unwrap()
             .is_none()
     );
     let first = inspect(&mut store, 1);
     assert_eq!(first["attempts"][0]["failure"], "ttl_expired");
     assert_eq!(first["attempts"][0]["finishedAtMs"], 1100);
+    assert_eq!(first["deadLetteredAtMs"], 61_000);
     let second = inspect(&mut store, 2);
     assert_eq!(second["deadLetterReason"], "ttl_expired");
     assert_eq!(second["attempts"], serde_json::json!([]));

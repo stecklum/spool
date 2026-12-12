@@ -1204,16 +1204,14 @@ async fn delivery_history(
     headers: HeaderMap,
     Path((namespace, id)): Path<(String, i64)>,
 ) -> Result<Json<Value>, AdminError> {
-    use super::store::history::{self, Lookup};
     state.authorize_namespace(&headers, Role::Viewer, Some(&namespace), false, true)?;
-    let lookup = Lookup::Delivery(id);
-    if !lookup.valid() {
+    if id <= 0 {
         return Err(AdminError::Invalid("Invalid delivery ID."));
     }
     state
         .shared
         .reader
-        .read(move |db| history::read(db, &namespace, lookup))
+        .read(move |db| inspect::delivery_history(db, &namespace, id))
         .await?
         .map(Json)
         .ok_or(AdminError::Missing)
