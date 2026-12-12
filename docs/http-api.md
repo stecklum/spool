@@ -50,7 +50,7 @@ The example assumes the queue and application exist. [Provision them in the quic
 
 ## Administration endpoints
 
-In the [federated profile](auth-profiles.md#federated-setup), send a token for the management audience to the management origin. A management binding grants specific list, create and delivery-state actions on queues, topics and subscriptions in its namespace. Use the private control socket for namespace provisioning, policy and application keys. Paths are relative to `/v1`.
+In the [federated profile](auth-profiles.md#federated-setup), send a token for the management audience to the management origin. A management binding grants specific list, create and delivery-state actions on queues, topics and subscriptions in its namespace. Retention has separate read and write permissions. Use the private control socket for namespace provisioning, policy and application keys. Paths are relative to `/v1`.
 
 | Method and path | Request or query | Success |
 | --- | --- | --- |
@@ -64,6 +64,10 @@ In the [federated profile](auth-profiles.md#federated-setup), send a token for t
 | `PUT /namespaces/{namespace}/queues/{queue}/delivery-state` | `{"paused":true}` or `{"paused":false}`. Requires `queue:pause`. | 200 with delivery state. |
 | `GET /namespaces/{namespace}/topics/{topic}/subscriptions/{subscription}/delivery-state` | Requires `subscription:list`. | 200 with delivery state. |
 | `PUT /namespaces/{namespace}/topics/{topic}/subscriptions/{subscription}/delivery-state` | `{"paused":true}` or `{"paused":false}`. Requires `subscription:pause`. | 200 with delivery state. |
+| `GET /namespaces/{namespace}/retention` | Requires `retention:read`. | 200 with the policy and scan status. |
+| `PUT /namespaces/{namespace}/retention` | Requires `retention:write`. Supply `{"enabled":true,"retentionDays":30,"expectedRevision":0}`. | 200 with the saved policy and scan status. |
+
+Read the current `revision` before updating. An unconfigured namespace returns `enabled=false`, `retentionDays=30` and `revision=0`. Use the returned revision as `expectedRevision` and a whole number of days of at least seven. Setting `enabled=false` stops automatic cleanup. A stale revision returns HTTP 409. Fetch the latest policy and reconcile changes before retrying. [Scan status and eligibility](operations.md#automatic-cleanup)
 
 Delivery state contains `paused` and `pausedSinceMs` (Unix milliseconds, or null while active). Pause and resume are idempotent and available on the management listener using a token for the configured management audience.
 
@@ -80,7 +84,7 @@ Broker-generated API errors have the shape `{"code":"lease_lost","message":"The 
 | 403 | `forbidden`. Check the logical identity and its permissions. |
 | 404 | `namespace_not_found`, `target_not_found`, `topic_not_found`, `api_key_not_found`. |
 | 408 | `request_body_timeout`. The request body did not arrive within its read budget. |
-| 409 | `namespace_already_exists`, `resource_already_exists`, `lease_lost`, `deduplication_conflict`, `no_matching_subscriptions`. |
+| 409 | `namespace_already_exists`, `resource_already_exists`, `lease_lost`, `deduplication_conflict`, `retention_revision_conflict`, `no_matching_subscriptions`. |
 | 413 | `payload_too_large`. Reduce the HTTP body or decoded message size. |
 | 415 | `unsupported_media_type`. Supply a JSON request with the corresponding content type. |
 | 429 | `rate_limited`, `request_capacity_exhausted`, `authentication_capacity_exhausted`, `consumer_capacity_exhausted`. Honor `Retry-After` when present. |

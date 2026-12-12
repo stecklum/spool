@@ -130,7 +130,15 @@ impl SqliteMessageStore {
             });
         }
         audit.write(&tx)?;
-        tx.commit().map_err(StoreError::Admin)
+        let remaining = (remove && resource.kind == ResourceKind::Namespace)
+            .then(|| super::retention::automatic::enabled_count(&tx))
+            .transpose()?;
+        tx.commit().map_err(StoreError::Admin)?;
+        if let Some(count) = remaining {
+            self.retention_enabled
+                .store(count, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     pub(in crate::broker) fn set_role(

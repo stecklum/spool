@@ -288,6 +288,40 @@ async fn execute(
             )
             .await
         }
+        Command::RetentionStatus { ref namespace }
+        | Command::RetentionEnable { ref namespace, .. }
+        | Command::RetentionDisable { ref namespace } => {
+            use super::store::retention::RetentionUpdate;
+            let namespace = entity(namespace)?;
+            let current = store
+                .retention_policy(namespace.clone())
+                .await
+                .map_err(store_error)?;
+            let policy = if matches!(command, Command::RetentionStatus { .. }) {
+                current
+            } else {
+                let days = match command {
+                    Command::RetentionEnable { days, .. } => Some(days),
+                    _ => None,
+                };
+                store
+                    .configure_retention(
+                        namespace,
+                        RetentionUpdate {
+                            enabled: days.is_some(),
+                            retention_days: days.unwrap_or(current.retention_days),
+                            expected_revision: current.revision,
+                        },
+                        actor,
+                    )
+                    .await
+                    .map_err(store_error)?
+            };
+            Ok(Response::Retention {
+                policy: serde_json::to_value(policy)
+                    .map_err(|_| "Could not encode retention status.")?,
+            })
+        }
         Command::DeliveryState {
             namespace,
             name,
@@ -514,6 +548,8 @@ async fn create_resource(
 
 fn store_error(error: StoreError) -> &'static str {
     match error {
+        StoreError::AdminConflict => "Retention changed. Check the current policy and retry.",
+        StoreError::InvalidPrune => "Retention requires at least seven whole days.",
         StoreError::ResourceAlreadyExists | StoreError::NamespaceAlreadyExists => {
             "The resource already exists."
         }

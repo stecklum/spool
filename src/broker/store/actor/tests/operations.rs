@@ -42,6 +42,7 @@ fn readiness_probe() -> Request<Body> {
 async fn broker_readiness_tracks_storage_and_shutdown() {
     let (sender, mut receiver) = mpsc::channel(1);
     let store = MessageStoreHandle {
+        retention_enabled: Arc::default(),
         sender,
         availability: Arc::new(Notify::new()),
         access_guard: None,
@@ -559,4 +560,35 @@ async fn broker_records_receive_outcomes_without_tracing_the_poll_wait() {
             .any(|span| matches!(span.status, Status::Error { .. }))
     );
     provider.shutdown().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn retention_worker_skips_pressure_and_cancels_one_outstanding_tick() {
+    let (sender, mut receiver) = mpsc::channel(2);
+    let store = MessageStoreHandle {
+        sender: sender.clone(),
+        retention_enabled: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        availability: Arc::new(Notify::new()),
+        access_guard: None,
+    };
+    let permit = sender.try_reserve().unwrap();
+    store.retention_tick().await.unwrap();
+    assert!(receiver.is_empty());
+    drop(permit);
+    drop(sender);
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(crate::broker::runtime::retention_worker(
+        store,
+        stop.clone(),
+    ));
+    let MessageStoreCommand::RetentionTick { response } = receiver.recv().await.unwrap().command
+    else {
+        panic!("expected retention tick")
+    };
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(receiver.is_empty());
+    stop.cancel();
+    task.await.unwrap();
+    assert!(response.is_closed());
+    assert!(receiver.recv().await.is_none());
 }

@@ -303,3 +303,23 @@ td small { display: block; color: var(--muted); margin-top: .2rem; }
 .delivery-control { margin-bottom: .85rem; }
 .delivery-control-title { display: flex; align-items: center; gap: .55rem; }
 .delivery-control p { color: var(--muted); margin: .25rem 0 0; }
+
+.retention-policy {
+  display: grid;
+  grid-template-columns: minmax(11rem, 1fr) 3fr auto;
+  align-items: center;
+  gap: 1rem;
+  padding: 1rem;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.retention-identity { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; font-size: .85rem; }
+.retention-identity h3 { width: 100%; margin: 0; font-size: .95rem; }
+.retention-policy .delivery-breakdown { margin: 0; }
+.retention-form { display: grid; gap: 1rem; }
+.retention-confirm { display: flex; align-items: start; gap: .65rem; color: #952e38; overflow-wrap: anywhere; }
+.retention-confirm input { flex: none; margin-block-start: .25rem; }
+@media (max-width: 760px) {
+  .retention-policy { grid-template-columns: 1fr; gap: .65rem; }
+  .retention-policy .delivery-breakdown { display: grid; }
+}
