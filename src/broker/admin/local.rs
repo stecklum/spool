@@ -5,7 +5,7 @@ use std::{
 
 use argon2::{
     Argon2,
-    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 use axum::{
     Json, Router,
@@ -156,11 +156,8 @@ impl LocalAdmin {
         }
         let hash = self
             .hash_work(move || {
-                let mut bytes = [0; 16];
-                getrandom::fill(&mut bytes).map_err(|_| AdminError::Unavailable)?;
-                let salt = SaltString::encode_b64(&bytes).map_err(|_| AdminError::Unavailable)?;
                 Argon2::default()
-                    .hash_password(password.as_bytes(), &salt)
+                    .hash_password(password.as_bytes())
                     .map(|hash| hash.to_string())
                     .map_err(|_| AdminError::Unavailable)
             })
