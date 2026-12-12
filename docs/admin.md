@@ -36,6 +36,16 @@ Assign a role to an exact OIDC issuer and subject at broker or namespace scope. 
 - The dead-letter list shows the most recent failures first. Its date filters use the time the delivery was dead-lettered. Each entry links to its redrive copy when present. Redrive receipts identify each source and copy, including originals removed from the list. Search the audit log by actor, action or target.
 - **Retention** shows authorized namespaces, scan progress, last deletion, skipped oversized fan-outs and retry details. The list refreshes every 15 seconds. Operators can preview a manual page. Admins can apply the preview or configure [automatic retention](operations.md#retention). If the set of messages to delete changes, the console discards the preview and asks for a new one. Enabling cleanup or shortening a window requires confirmation. If the policy changed while you were editing, reopen it to review the latest revision.
 
+## Delivery history
+
+Open a message in a queue, topic, subscription or dead-letter list. In **Delivery details**, choose **History** under the delivery ID. Each subscription has its own timeline. The newest attempt appears first. Active histories refresh every five seconds while visible. Use **Refresh** to retry a failed read.
+
+A retry tells you whether a consumer returned the delivery or its lease expired. The displayed delay is the planned active wait. Pausing a target freezes the retry timer. A lease keeps its wall-clock deadline, and an expired lease can await recovery. A TTL can expire before the first reservation, leaving no attempts. A redrive starts a new history and links the original and copy while both exist.
+
+AMQP releases return the attempt number for reuse. The timeline shows the latest reservation's application, transport and timestamps, together with the total renewals, release count and latest release time for that attempt. A partial history means the delivery predates history recording. Missing details cannot be reconstructed.
+
+Viewers can inspect history within their namespaces. No payload, headers, lease tokens, credentials or application error text are included. The history lives with the delivery in the broker database, independently of telemetry collection.
+
 ## Pause or resume delivery
 
 Open a queue or subscription and use **Pause delivery** or **Resume delivery**. The inventory and detail view show whether each target is active. The detail view shows when a pause started, the number of deliveries ready after resume and the number stored as leased.

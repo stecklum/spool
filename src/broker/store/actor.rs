@@ -22,6 +22,7 @@ use crate::broker::resource::{EntityKey, Page, SubscriptionDefinition};
 use crate::broker::security::authorization::{ApplicationIdentity, ConsumerAccess};
 use crate::broker::security::{ApiKeyId, ApiKeyIdentity, ApiKeyInfo, IssuedApiKey, SecretDigest};
 
+use super::history::Transport;
 use super::{
     ReceiveBatchResult, SqliteMessageStore, StoreError, administration::Audit,
     consume::validate_receive_limit, delivery_pause::DeliveryState, system_time_to_unix_ms,
@@ -104,6 +105,7 @@ impl AccessGuard {
 
 #[derive(Clone)]
 struct ReceiveBatchRequest {
+    transport: Transport,
     access: ConsumerAccess,
     namespace: EntityName,
     target: DeliveryTarget,
@@ -149,7 +151,14 @@ impl ReceiveBatchRequest {
         if let Some(guard) = &self.guard {
             guard.check_store(store)?;
         }
-        store.receive_batch_with_wakeup(&self.access, &self.namespace, &self.target, self.limit)
+        store.receive_batch_checked(
+            (&self.access, self.transport),
+            &self.namespace,
+            &self.target,
+            self.limit,
+            SystemTime::now,
+            |_| Ok(()),
+        )
     }
 }
 
@@ -497,6 +506,7 @@ impl MessageStoreHandle {
         limit: usize,
     ) -> Result<Vec<LeasedDelivery>, StoreError> {
         let request = ReceiveBatchRequest {
+            transport: Transport::Http,
             access,
             namespace,
             target,
@@ -505,6 +515,29 @@ impl MessageStoreHandle {
         };
         self.wait_for_deliveries(request, Duration::ZERO, || ready(()))
             .await
+    }
+
+    pub(crate) async fn receive_webhook(
+        &self,
+        access: ConsumerAccess,
+        namespace: EntityName,
+        target: DeliveryTarget,
+        limit: usize,
+        max_wait: Duration,
+    ) -> Result<Vec<LeasedDelivery>, StoreError> {
+        self.wait_for_deliveries(
+            ReceiveBatchRequest {
+                transport: Transport::Webhook,
+                access,
+                namespace,
+                target,
+                limit,
+                guard: None,
+            },
+            max_wait,
+            || ready(()),
+        )
+        .await
     }
 
     pub(crate) async fn receive_wait(
@@ -530,6 +563,7 @@ impl MessageStoreHandle {
     ) -> Result<Vec<LeasedDelivery>, StoreError> {
         self.wait_for_deliveries(
             ReceiveBatchRequest {
+                transport: Transport::Http,
                 access,
                 namespace,
                 target,
@@ -553,6 +587,7 @@ impl MessageStoreHandle {
     ) -> Result<Vec<LeasedDelivery>, StoreError> {
         self.wait_for_deliveries(
             ReceiveBatchRequest {
+                transport: Transport::Http,
                 access,
                 namespace,
                 target,
@@ -1371,7 +1406,7 @@ fn run_command(
         } => {
             let result = check_access(store).and_then(|()| {
                 store.receive_batch_checked(
-                    &access,
+                    (&access, Transport::Amqp),
                     &namespace,
                     &target,
                     1,

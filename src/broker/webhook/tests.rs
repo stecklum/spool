@@ -335,6 +335,15 @@ async fn webhook_delivers_original_payload_and_completes_delivery() {
     }
     let state = fixture.assert_delivery(message_id, "completed", 1);
     assert_eq!(state.id, delivery_id);
+    let transport: String = fixture
+        .connection()
+        .query_row(
+            "SELECT transport FROM delivery_attempts WHERE delivery_id=?1 AND attempt=1",
+            [delivery_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(transport, "webhook");
     assert!(
         fixture
             .store

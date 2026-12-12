@@ -32,6 +32,8 @@ Commands:
   subscription {status|pause|resume} --namespace NAMESPACE --topic TOPIC NAME
   policy apply --file FILE [--expected-revision REVISION]
   policy status
+  message history --namespace NAMESPACE --id ID [--before DELIVERY_ID]
+  delivery history --namespace NAMESPACE --id ID
   retention status --namespace NAMESPACE
   retention enable --namespace NAMESPACE --days DAYS
   retention disable --namespace NAMESPACE
@@ -89,6 +91,7 @@ async fn run() -> io::Result<()> {
     match response {
         Response::Done => {}
         Response::LocalAdminCode { code } => println!("{code}"),
+        Response::History { page } => println!("{page}"),
         Response::Retention { policy } => println!("{policy}"),
         Response::PolicyRevision { revision } => println!("{revision}"),
         Response::KeyIssued { id, credential } => {
@@ -151,7 +154,44 @@ async fn request(socket: &Path, command: &Command) -> io::Result<Response> {
 
 #[cfg(unix)]
 fn parse(args: &[&str]) -> io::Result<(Command, Option<SecretOutput>)> {
+    let positive_id = |value: &str| {
+        value
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| invalid("Expected a positive ID."))
+    };
     let (command, output) = match *args {
+        ["delivery", "history", "--namespace", namespace, "--id", id] => (
+            Command::DeliveryHistory {
+                namespace: namespace.into(),
+                id: positive_id(id)?,
+            },
+            None,
+        ),
+        [
+            "message",
+            "history",
+            "--namespace",
+            namespace,
+            "--id",
+            id,
+            ref tail @ ..,
+        ] => {
+            let before = match *tail {
+                [] => None,
+                ["--before", cursor] => Some(positive_id(cursor)?),
+                _ => return Err(invalid(USAGE)),
+            };
+            (
+                Command::MessageHistory {
+                    namespace: namespace.into(),
+                    id: positive_id(id)?,
+                    before,
+                },
+                None,
+            )
+        }
         ["retention", "status", "--namespace", namespace] => (
             Command::RetentionStatus {
                 namespace: namespace.into(),

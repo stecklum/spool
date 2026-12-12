@@ -25,6 +25,7 @@ pub(in crate::broker) enum ApiError {
     BrokerUnavailable,
     ConsumerCapacityExhausted,
     DeduplicationConflict,
+    HistoryNotFound,
     RetentionConflict,
     RetentionPreviewConflict,
     Forbidden,
@@ -94,6 +95,11 @@ impl ApiError {
                 StatusCode::CONFLICT,
                 "retention_preview_conflict",
                 "The deletion set changed. Run a new preview.",
+            ),
+            Self::HistoryNotFound => (
+                StatusCode::NOT_FOUND,
+                "history_not_found",
+                "The message or delivery does not exist in this namespace.",
             ),
             Self::RetentionConflict => (
                 StatusCode::CONFLICT,

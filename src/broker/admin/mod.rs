@@ -575,6 +575,10 @@ impl Console {
             )
             .route("/messages", get(messages))
             .route("/messages/{id}", get(message))
+            .route(
+                "/namespaces/{namespace}/deliveries/{id}/history",
+                get(delivery_history),
+            )
             .route("/deliveries/{id}/redrive", post(redrive))
             .route("/dead-letters/redrive", post(redrive_dead_letters))
             .merge(keys::routes())
@@ -1195,6 +1199,26 @@ async fn message(
     }
     Ok(Json(data))
 }
+async fn delivery_history(
+    State(state): State<Console>,
+    headers: HeaderMap,
+    Path((namespace, id)): Path<(String, i64)>,
+) -> Result<Json<Value>, AdminError> {
+    use super::store::history::{self, Lookup};
+    state.authorize_namespace(&headers, Role::Viewer, Some(&namespace), false, true)?;
+    let lookup = Lookup::Delivery(id);
+    if !lookup.valid() {
+        return Err(AdminError::Invalid("Invalid delivery ID."));
+    }
+    state
+        .shared
+        .reader
+        .read(move |db| history::read(db, &namespace, lookup))
+        .await?
+        .map(Json)
+        .ok_or(AdminError::Missing)
+}
+
 async fn redrive(
     State(state): State<Console>,
     headers: HeaderMap,

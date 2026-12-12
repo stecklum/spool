@@ -33,7 +33,7 @@ fn assert_dead_letter(
     );
 }
 
-fn publish_ttl_at(
+pub(super) fn publish_ttl_at(
     store: &mut SqliteMessageStore,
     namespace: &EntityName,
     target: &PublishTarget,

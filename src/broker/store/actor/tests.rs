@@ -110,6 +110,7 @@ fn abandoned_receive_response_is_recovered_after_restart() {
                 .unwrap();
             let (response, result) = oneshot::channel();
             let command = ReceiveBatchRequest {
+                transport: Transport::Http,
                 access: ConsumerAccess::Trusted,
                 namespace: namespace.clone(),
                 target: delivery_target.clone(),

@@ -51,7 +51,7 @@ Choose HTTP or AMQPS in configuration. A topic publish returns the number of del
 
 ## See your broker in action
 
-Open the [broker console](docs/admin.md) to watch throughput and backlog, follow a topic message into its subscriptions, or inspect and redrive a dead letter. Administrators can manage resources, API keys and configuration revisions from the same container. Sign in through the identity provider configured for the federated profile.
+Open the [broker console](docs/admin.md) to watch throughput and backlog, follow a topic message into its subscriptions, or inspect and redrive a dead letter. Open [delivery history](docs/admin.md#delivery-history) to see which worker took a job, why it retried and when it completed. Administrators can manage resources, API keys and configuration revisions from the same container. Sign in through the identity provider configured for the federated profile.
 
 ## Run and operate SPOOL
 
