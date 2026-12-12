@@ -146,6 +146,24 @@ fn retention_indexes_preserve_candidate_page_and_protection() {
     }));
     assert!(!plan.iter().any(|step| step.contains("TEMP B-TREE")));
 
+    // SQLite also looks up both sets of child rows while deleting each parent.
+    let delete_plan = store
+        .connection
+        .prepare("EXPLAIN QUERY PLAN DELETE FROM messages WHERE namespace=?1 AND id=?2")
+        .unwrap()
+        .query_map(params!["demo", CURSOR], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    for index in ["deliveries_by_message", "deduplication_by_message"] {
+        assert!(
+            delete_plan
+                .iter()
+                .any(|step| step.contains(index) && step.contains("message_id=?")),
+            "{delete_plan:?}"
+        );
+    }
+
     let before = broker_data_snapshot(&store.connection);
     let dry = store
         .prune_at(&namespace, options(true, CURSOR, MAX_SCAN), clock)
@@ -355,4 +373,183 @@ fn retention_rolls_back_on_storage_failure() {
             .deleted_deliveries,
         4
     );
+}
+
+fn update(enabled: bool, days: u32, revision: i64) -> RetentionUpdate {
+    RetentionUpdate {
+        enabled,
+        retention_days: days,
+        expected_revision: revision,
+    }
+}
+
+fn status(store: &SqliteMessageStore, namespace: &EntityName) -> serde_json::Value {
+    serde_json::to_value(store.retention_policy(namespace).unwrap()).unwrap()
+}
+
+#[test]
+fn automatic_retention_resumes_a_fixed_scan_and_rechecks_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let (mut store, ns, target) = fixture(&path);
+    for _ in 0..102 {
+        add(&mut store, &ns, &target, None);
+    }
+    store
+        .connection
+        .execute_batch(
+            "UPDATE deliveries SET state='completed',attempt_count=1,completed_at_unix_ms=100000;
+        UPDATE deliveries SET completed_at_unix_ms=100001 WHERE message_id=102;",
+        )
+        .unwrap();
+    let now = NOW as i64;
+    let admin = "test".to_owned();
+    assert!(matches!(
+        store.configure_retention(&ns, update(true, 6, 0), admin.clone()),
+        Err(StoreError::InvalidPrune)
+    ));
+    store
+        .configure_retention(&ns, update(true, 7, 0), admin.clone())
+        .unwrap();
+    store.retention_tick(now).unwrap();
+    let first = status(&store, &ns);
+    assert_eq!(first["cutoffMs"], CUTOFF);
+    assert_eq!(first["deletedMessages"], 100);
+    assert_eq!(first["deletedDeliveries"], 200);
+    assert!(first["lastScanMs"].is_null());
+    drop(store);
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    assert_eq!(status(&store, &ns), first);
+    add(&mut store, &ns, &target, None);
+    store.connection.execute_batch("UPDATE deliveries SET state='completed',attempt_count=1,completed_at_unix_ms=100000 WHERE message_id=103").unwrap();
+    store.retention_tick(now + 1_000).unwrap();
+    let second = status(&store, &ns);
+    assert_eq!(second["scanned"], 102);
+    assert_eq!(second["deletedMessages"], 101);
+    assert_eq!(second["lastScanMs"], now + 1000);
+    assert!(second["cutoffMs"].is_null());
+    store.retention_tick(now + 900_999).unwrap();
+    assert_eq!(status(&store, &ns), second);
+    store.retention_tick(now + 901_000).unwrap();
+    assert_eq!(status(&store, &ns)["deletedMessages"], 103);
+
+    for _ in 0..101 {
+        add(&mut store, &ns, &target, None);
+    }
+    store
+        .connection
+        .execute_batch(
+            "UPDATE deliveries SET state='completed',attempt_count=1,completed_at_unix_ms=100000",
+        )
+        .unwrap();
+    store.retention_tick(now + 2_000_000).unwrap();
+    assert!(status(&store, &ns)["cutoffMs"].is_number());
+    assert!(matches!(
+        store.configure_retention(&ns, update(false, 7, 0), admin.clone()),
+        Err(StoreError::AdminConflict)
+    ));
+    store
+        .configure_retention(&ns, update(true, 30, 1), admin.clone())
+        .unwrap();
+    assert!(status(&store, &ns)["cutoffMs"].is_null());
+    store.retention_tick(now + 2_001_000).unwrap();
+    assert_eq!(status(&store, &ns)["deletedMessages"], 203);
+    store
+        .configure_retention(&ns, update(false, 30, 2), admin)
+        .unwrap();
+    let before = broker_data_snapshot(&store.connection);
+    store.retention_tick(now + 90 * 86_400_000).unwrap();
+    assert_eq!(broker_data_snapshot(&store.connection), before);
+    assert_eq!(
+        store
+            .connection
+            .query_row(
+                "SELECT count(*) FROM admin_audit WHERE action LIKE 'retention.%'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        3
+    );
+}
+
+#[test]
+fn automatic_retention_rolls_back_backs_off_and_counts_only_committed_work() {
+    use opentelemetry::metrics::MeterProvider;
+    use opentelemetry_sdk::metrics::{
+        InMemoryMetricExporter, SdkMeterProvider,
+        data::{AggregatedMetrics, MetricData},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, ns, target) = fixture(&dir.path().join("store.db"));
+    let exporter = InMemoryMetricExporter::default();
+    let provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(exporter.clone())
+        .build();
+    store.metrics = crate::broker::metrics::BrokerMetrics::new(&provider.meter("spool.broker"));
+    for key in [None, Some("protected"), None] {
+        add(&mut store, &ns, &target, key);
+    }
+    let other = "other".parse().unwrap();
+    store.create_namespace(&other).unwrap();
+    for namespace in [&ns, &other] {
+        store
+            .configure_retention(namespace, update(true, 7, 0), "test".into())
+            .unwrap();
+    }
+    let scoped = policies(&store.connection, "", Some(r#"["other"]"#.into())).unwrap();
+    assert_eq!(scoped["items"].as_array().unwrap().len(), 1);
+    assert_eq!(scoped["items"][0]["namespace"], "other");
+    store
+        .connection
+        .execute_batch(
+            "UPDATE deliveries SET state='completed',attempt_count=1,completed_at_unix_ms=100000;
+        CREATE TEMP TRIGGER fail_cursor BEFORE UPDATE OF cursor_id ON automatic_retention
+        WHEN NEW.namespace='demo' BEGIN SELECT RAISE(ABORT,'cursor failed'); END;",
+        )
+        .unwrap();
+    let before = broker_data_snapshot(&store.connection);
+    let now = NOW as i64;
+    store.retention_tick(now).unwrap();
+    assert_eq!(broker_data_snapshot(&store.connection), before);
+    let failed = status(&store, &ns);
+    assert_eq!(failed["deletedMessages"], 0);
+    assert_eq!(failed["lastError"], "sqlite");
+    assert_eq!(failed["nextRunMs"], now + 2000);
+    store.retention_tick(now + 1000).unwrap();
+    assert_eq!(status(&store, &other)["lastScanMs"], now + 1000);
+    store
+        .connection
+        .execute_batch("DROP TRIGGER fail_cursor")
+        .unwrap();
+    store.retention_tick(now + 2000).unwrap();
+    let recovered = status(&store, &ns);
+    assert!(recovered["lastError"].is_null());
+    assert_eq!(recovered["deletedMessages"], 2);
+    assert_eq!(recovered["deletedDeliveries"], 4);
+    provider.force_flush().unwrap();
+    let metrics = exporter.get_finished_metrics().unwrap();
+    for (suffix, expected) in [
+        ("failures", 1),
+        ("batches", 2),
+        ("messages.deleted", 2),
+        ("deliveries.deleted", 4),
+        ("messages.scanned", 3),
+    ] {
+        let name = format!("spool.broker.retention.{suffix}");
+        let metric = metrics
+            .iter()
+            .flat_map(|r| r.scope_metrics())
+            .flat_map(|s| s.metrics())
+            .find(|m| m.name() == name)
+            .unwrap();
+        let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+            panic!("expected counter")
+        };
+        assert_eq!(
+            sum.data_points().next().unwrap().value(),
+            expected,
+            "{name}"
+        );
+    }
 }

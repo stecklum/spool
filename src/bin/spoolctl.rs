@@ -32,6 +32,9 @@ Commands:
   subscription {status|pause|resume} --namespace NAMESPACE --topic TOPIC NAME
   policy apply --file FILE [--expected-revision REVISION]
   policy status
+  retention status --namespace NAMESPACE
+  retention enable --namespace NAMESPACE --days DAYS
+  retention disable --namespace NAMESPACE
   api-key issue --namespace NAMESPACE --application NAME --ttl DURATION --secret-out FILE
   api-key list --namespace NAMESPACE [--after ID]
   api-key revoke --namespace NAMESPACE --id ID
@@ -86,6 +89,7 @@ async fn run() -> io::Result<()> {
     match response {
         Response::Done => {}
         Response::LocalAdminCode { code } => println!("{code}"),
+        Response::Retention { policy } => println!("{policy}"),
         Response::PolicyRevision { revision } => println!("{revision}"),
         Response::KeyIssued { id, credential } => {
             let Command::IssueKey { namespace, .. } = command else {
@@ -148,6 +152,36 @@ async fn request(socket: &Path, command: &Command) -> io::Result<Response> {
 #[cfg(unix)]
 fn parse(args: &[&str]) -> io::Result<(Command, Option<SecretOutput>)> {
     let (command, output) = match *args {
+        ["retention", "status", "--namespace", namespace] => (
+            Command::RetentionStatus {
+                namespace: namespace.into(),
+            },
+            None,
+        ),
+        ["retention", "disable", "--namespace", namespace] => (
+            Command::RetentionDisable {
+                namespace: namespace.into(),
+            },
+            None,
+        ),
+        [
+            "retention",
+            "enable",
+            "--namespace",
+            namespace,
+            "--days",
+            days,
+        ] => (
+            Command::RetentionEnable {
+                namespace: namespace.into(),
+                days: days
+                    .parse()
+                    .ok()
+                    .filter(|n: &u32| *n >= 7)
+                    .ok_or_else(|| invalid("retention requires at least seven whole days"))?,
+            },
+            None,
+        ),
         ["setup-code"] => (Command::LocalAdminCode { reset: false }, None),
         ["admin", "reset-password"] => (Command::LocalAdminCode { reset: true }, None),
         ["namespace", "create", namespace] => (

@@ -19,8 +19,8 @@ For a native development build, run `npm --prefix web ci` and `npm --prefix web 
 | Role | Access |
 | --- | --- |
 | Viewer | Resource inventory, message metadata, fan-out and charts within the granted scope. |
-| Operator | Viewer access plus audited payload viewing and download, dead-letter redrive and retention previews. |
-| Admin | Operator access plus resource management, subscription filters, application keys where enabled, and retention execution within the granted scope. |
+| Operator | Viewer access plus audited payload viewing and download, dead-letter redrive and retention policy inspection and previews. |
+| Admin | Operator access plus resource management, subscription filters, application keys where enabled, and manual and automatic retention within the granted scope. |
 
 Assign a role to an exact OIDC issuer and subject at broker or namespace scope. Broker-wide readiness, telemetry and diagnostics require a broker-scoped role. Global configuration, console role visibility and audit history require a broker-scoped admin. Manage role assignments through the local policy. Browser sessions use HttpOnly and SameSite cookies and add the Secure flag on HTTPS origins. Mutations validate the browser origin and a session-bound CSRF token. Sessions use the configured idle and absolute timeouts and end on restart or after a policy change. Before changing keys or applying configuration, use **Sign in again for security changes** to provide fresh MFA evidence for the same account. Complete the confirmation in the new tab, then return to the original tab to continue with your draft.
 
@@ -34,7 +34,7 @@ Assign a role to an exact OIDC issuer and subject at broker or namespace scope. 
 - In **Dead letters**, select individual rows or all dead letters on a page. You can accumulate up to 100 selections across pages, then choose **Redrive selected**. Each new copy gets a fresh delivery and attempt budget at its original queue or exact subscription, with the original payload and TTL duration.
 - **Redrive and keep** leaves the originals in the delivery lists. **Redrive and remove** sends the copies and removes the originals from their queue or subscription, the dead-letter list, and current dead-letter counts in the same transaction. The audit log and message history record the removal. Repeating the operation returns the existing copy. Choosing **Redrive and remove** later can remove a previously kept original without sending another copy.
 - The dead-letter list shows the most recent failures first. Its date filters use the time the delivery was dead-lettered. Each entry links to its redrive copy when present. Redrive receipts identify each source and copy, including originals removed from the list. Search the audit log by actor, action or target.
-- **Retention** supports a dry run and explicit application. The [retention rules](operations.md#retention) protect open and deduplicated messages. The store checks eligibility again when the operator applies a preview.
+- **Retention** shows authorized namespaces, scan progress, last deletion, skipped oversized fan-outs and retry details. The list refreshes every 15 seconds. Operators can preview a manual page. Admins can apply it or configure [automatic retention](operations.md#retention). Enabling cleanup or shortening a window requires confirmation. If the policy changed while you were editing, reopen it to review the latest revision.
 
 ## Pause or resume delivery
 

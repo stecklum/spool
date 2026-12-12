@@ -14,6 +14,12 @@ const HTTP_BUCKETS: &[f64] = &[
 
 #[derive(Clone)]
 pub(super) struct BrokerMetrics {
+    pub(super) retention_messages_deleted: Counter<u64>,
+    pub(super) retention_deliveries_deleted: Counter<u64>,
+    pub(super) retention_messages_scanned: Counter<u64>,
+    pub(super) retention_batches: Counter<u64>,
+    pub(super) retention_failures: Counter<u64>,
+    pub(super) retention_batch_duration: Histogram<f64>,
     pub(super) messages_created: Counter<u64>,
     pub(super) messages_deduplicated: Counter<u64>,
     pub(super) deliveries_created: Counter<u64>,
@@ -53,6 +59,12 @@ impl BrokerMetrics {
                 .build()
         };
         Self {
+            retention_messages_deleted: counter("retention.messages.deleted"),
+            retention_deliveries_deleted: counter("retention.deliveries.deleted"),
+            retention_messages_scanned: counter("retention.messages.scanned"),
+            retention_batches: counter("retention.batches"),
+            retention_failures: counter("retention.failures"),
+            retention_batch_duration: duration("retention.batch.duration", STORAGE_BUCKETS),
             messages_created: counter("messages.created"),
             messages_deduplicated: counter("messages.deduplicated"),
             deliveries_created: counter("deliveries.created"),

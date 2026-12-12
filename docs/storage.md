@@ -68,7 +68,7 @@ The active TTL index covers only available and leased deliveries with an expiry.
 
 ## Schema migrations
 
-The broker supports schema version **20**. All pending scripts, including the `PRAGMA user_version` update, run in one immediate transaction at startup. A version newer than the binary supports causes startup to fail.
+The broker supports schema version **21**. All pending scripts, including the `PRAGMA user_version` update, run in one immediate transaction at startup. A version newer than the binary supports causes startup to fail.
 
 | Migration | Schema change |
 | --- | --- |
@@ -92,10 +92,15 @@ The broker supports schema version **20**. All pending scripts, including the `P
 | 018 | Scheduled delivery timestamps and consistency triggers |
 | 019 | Index for cross-namespace dead-letter ordering by failure time |
 | 020 | Per-target pause timeline and delivery clock offsets |
+| 021 | Per-namespace automatic retention policies, scan checkpoints and due-time index |
 
 SDK publishes over AMQP write their short-lived receipt in the same SQLite transaction as the publish. Receipts retain the original result, delivery count and publishing identity without storing payloads or credentials. Subsequent AMQP publishes through the SDK remove expired rows in bounded batches.
 
 Keep verified backups for upgrades. Restore from a compatible backup when reverting to a binary that cannot open the upgraded schema. [Upgrade procedure](operations.md#upgrade)
+
+### Upgrading from schema 20
+
+Back up the volume before starting the new broker. Migration 021 creates an empty policy table and rebuilds two message-ID indexes to cover the full delivery and deduplication foreign keys. This keeps deletion checks scoped to one message. Allow extra startup time and free space for the index rebuild on large volumes. Existing namespaces keep all history and automatic cleanup stays off until explicitly enabled. Deleting a namespace also drops its policy. The [retention worker](operations.md#automatic-cleanup) stores each scan checkpoint in the same transaction as the deletions. A downgrade requires a compatible pre-upgrade backup.
 
 ### Upgrading from schema 19
 

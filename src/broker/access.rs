@@ -179,6 +179,10 @@ pub(crate) enum ManagementPermission {
     SubscriptionCreate,
     #[serde(rename = "subscription:pause")]
     SubscriptionPause,
+    #[serde(rename = "retention:read")]
+    RetentionRead,
+    #[serde(rename = "retention:write")]
+    RetentionWrite,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]

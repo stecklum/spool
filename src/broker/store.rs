@@ -466,6 +466,7 @@ fn delivery_target_params(target: &DeliveryTarget) -> (&'static str, &str, Optio
 pub(crate) struct SqliteMessageStore {
     connection: Connection,
     metrics: super::metrics::BrokerMetrics,
+    retention_enabled: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 pub(super) struct ReceiveBatchResult {
@@ -540,7 +541,11 @@ impl SqliteMessageStore {
                 .dead_lettered
                 .add(0, &[opentelemetry::KeyValue::new("reason", reason)]);
         }
+        let retention_enabled =
+            std::sync::atomic::AtomicU64::new(retention::automatic::enabled_count(&connection)?)
+                .into();
         Ok(Self {
+            retention_enabled,
             connection,
             metrics,
         })

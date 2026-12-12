@@ -8,9 +8,10 @@ use crate::broker::{
         oauth2::{AccessTokenVerifier, OAuth2Error, VerifiedAccessToken},
     },
     store::{
-        AccessGuard,
+        AccessGuard, StoreError,
         administration::{Audit, Resource, ResourceKind},
         delivery_pause::{DeliveryState, DeliveryStateInput},
+        retention::{RetentionPolicy, RetentionUpdate},
     },
 };
 
@@ -220,6 +221,10 @@ pub(in crate::broker) fn management(
         .route(
             "/namespaces/{namespace}/topics/{topic}/subscriptions",
             get(management_list_subscriptions).post(management_create_subscription),
+        )
+        .route(
+            "/namespaces/{namespace}/retention",
+            get(retention_policy).put(configure_retention),
         )
         .route(
             "/namespaces/{namespace}/queues/{queue}/delivery-state",
@@ -546,6 +551,43 @@ async fn management_create_subscription(
     Ok((StatusCode::CREATED, Json(response)))
 }
 
+async fn retention_policy(
+    State(state): State<BrokerApiState>,
+    Extension(caller): Extension<ManagementCaller>,
+    ApiPath(name): ApiPath<String>,
+) -> Result<Json<RetentionPolicy>, ApiError> {
+    let namespace = parse_namespace(&name)?;
+    caller.require(&namespace, ManagementPermission::RetentionRead)?;
+    Ok(Json(
+        state
+            .store
+            .with_access_guard(Some(caller.guard))
+            .retention_policy(namespace)
+            .await?,
+    ))
+}
+
+async fn configure_retention(
+    State(state): State<BrokerApiState>,
+    Extension(caller): Extension<ManagementCaller>,
+    ApiPath(name): ApiPath<String>,
+    ApiJson(input): ApiJson<RetentionUpdate>,
+) -> Result<Json<RetentionPolicy>, ApiError> {
+    let namespace = parse_namespace(&name)?;
+    caller.require(&namespace, ManagementPermission::RetentionWrite)?;
+    let actor = caller.actor();
+    state
+        .store
+        .with_access_guard(Some(caller.guard))
+        .configure_retention(namespace, input, actor)
+        .await
+        .map(Json)
+        .map_err(|error| match error {
+            StoreError::AdminConflict => ApiError::RetentionConflict,
+            error => error.into(),
+        })
+}
+
 async fn queue_delivery_state(
     State(state): State<BrokerApiState>,
     Extension(caller): Extension<ManagementCaller>,
@@ -666,7 +708,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn management_delivery_state_requires_namespace_and_target_specific_grants() {
+    async fn management_requires_namespace_and_action_specific_grants() {
         use crate::broker::security::oauth2::tests::{JWKS, claims, sign, unix_now};
         use crate::test_support::TestServer;
         use axum::{body::to_bytes, http::Method};
@@ -756,13 +798,13 @@ issuer = "{issuer_name}"
 subject = "viewer"
 client_id = "worker"
 namespace = "demo"
-permissions = ["queue:list", "subscription:list"]
+permissions = ["queue:list", "subscription:list", "retention:read"]
 [[management_oauth_bindings]]
 issuer = "{issuer_name}"
 subject = "queue-admin"
 client_id = "worker"
 namespace = "demo"
-permissions = ["queue:pause"]
+permissions = ["queue:pause", "retention:write"]
 [[management_oauth_bindings]]
 issuer = "{issuer_name}"
 subject = "subscription-admin"
@@ -864,6 +906,67 @@ permissions = ["subscription:pause"]
                 let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(body["paused"], paused);
                 assert_eq!(body["pausedSinceMs"].is_number(), paused);
+            }
+        }
+        let update = r#"{"enabled":true,"retentionDays":7,"expectedRevision":0}"#;
+        for (subject, method, namespace, body, expected) in [
+            ("viewer", Method::GET, "demo", "", StatusCode::OK),
+            ("viewer", Method::PUT, "demo", update, StatusCode::FORBIDDEN),
+            (
+                "queue-admin",
+                Method::GET,
+                "demo",
+                "",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "queue-admin",
+                Method::PUT,
+                "other",
+                update,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "queue-admin",
+                Method::PUT,
+                "demo",
+                r#"{"enabled":true,"retentionDays":6,"expectedRevision":0}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            ("queue-admin", Method::PUT, "demo", update, StatusCode::OK),
+            (
+                "queue-admin",
+                Method::PUT,
+                "demo",
+                update,
+                StatusCode::CONFLICT,
+            ),
+        ] {
+            let bearer = sign("key-a", &claims(subject, "worker", now - 1, now + 60));
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/v1/namespaces/{namespace}/retention"))
+                        .method(method.clone())
+                        .header(AUTHORIZATION, format!("Bearer {bearer}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                expected,
+                "{subject} {method} {namespace}"
+            );
+            if expected == StatusCode::OK {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap())
+                        .unwrap();
+                assert_eq!(body["enabled"], method == Method::PUT);
+                assert_eq!(body["revision"], if method == Method::PUT { 1 } else { 0 });
             }
         }
         drop(router);

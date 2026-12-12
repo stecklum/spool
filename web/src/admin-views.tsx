@@ -1,3 +1,4 @@
+import { AutomaticRetention } from './automatic-retention'
 import { useState, type FormEvent } from 'react'
 import { Check, Download, Plus, RotateCcw, Shield, Trash2 } from 'lucide-react'
 import { Button, Empty, Field, Modal, Next, Notice, Pager, Refresh, ReauthenticateLink, Status } from './components'
@@ -344,6 +345,7 @@ export function RetentionView({ auth }: { auth: Auth }) {
   const canApply = currentResult && result?.dryRun && result.eligibleMessages > 0 && canAccess(auth, 'admin', parameters.namespace)
   return <>
     <div className="page-heading"><div><h1>Retention</h1><p>Preview and prune fully completed messages outside the retention window.</p></div></div>
+    <AutomaticRetention auth={auth} />
     <section className="panel settings-panel">
       <h2>Prune a namespace</h2><p>The cutoff must be at least seven days old. Open, dead-lettered and deduplicated messages are protected.</p>
       <form className="filter-grid" onSubmit={event => { event.preventDefault(); void run(parameters, true) }}>

@@ -160,6 +160,9 @@ enum MessageStoreCommand {
         options: super::retention::PruneOptions,
         response: oneshot::Sender<Result<super::retention::PruneResult, StoreError>>,
     },
+    RetentionTick {
+        response: oneshot::Sender<Result<(), StoreError>>,
+    },
     HealthCheck {
         response: oneshot::Sender<Result<(), StoreError>>,
     },
@@ -310,6 +313,7 @@ impl MessageStoreCommand {
         match self {
             Self::Admin(_) => "admin",
             Self::Prune { .. } => "prune",
+            Self::RetentionTick { .. } => "retention_tick",
             Self::HealthCheck { .. } => "health_check",
             #[cfg(test)]
             Self::Insert { .. } => "insert",
@@ -368,6 +372,7 @@ impl QueuedCommand {
 
 #[derive(Clone)]
 pub(crate) struct MessageStoreHandle {
+    pub(in crate::broker) retention_enabled: Arc<std::sync::atomic::AtomicU64>,
     sender: mpsc::Sender<QueuedCommand>,
     availability: Arc<Notify>,
     access_guard: Option<AccessGuard>,
@@ -465,6 +470,7 @@ impl MessageStoreHandle {
         drop(receiver);
         Self {
             sender,
+            retention_enabled: Arc::default(),
             availability: Arc::new(Notify::new()),
             access_guard: None,
         }
@@ -1039,6 +1045,46 @@ impl MessageStoreHandle {
         .await
     }
 
+    pub(in crate::broker) async fn retention_policy(
+        &self,
+        namespace: EntityName,
+    ) -> Result<super::retention::RetentionPolicy, StoreError> {
+        self.administer(move |store| store.retention_policy(&namespace).map(|p| (p, false)))
+            .await
+    }
+
+    pub(in crate::broker) async fn configure_retention(
+        &self,
+        namespace: EntityName,
+        input: super::retention::RetentionUpdate,
+        actor: String,
+    ) -> Result<super::retention::RetentionPolicy, StoreError> {
+        self.administer(move |store| {
+            store
+                .configure_retention(&namespace, input, actor)
+                .map(|p| (p, false))
+        })
+        .await
+    }
+
+    pub(in crate::broker) async fn retention_tick(&self) -> Result<(), StoreError> {
+        if self
+            .retention_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+            || self.sender.capacity() <= self.sender.max_capacity() / 2
+        {
+            return Ok(());
+        }
+        let Ok(permit) = self.sender.try_reserve() else {
+            return Ok(());
+        };
+        Self::request_on(permit, None, |response| {
+            MessageStoreCommand::RetentionTick { response }
+        })
+        .await
+    }
+
     pub(crate) async fn check_health(&self) -> Option<Result<(), StoreError>> {
         let permit = match self.sender.try_reserve() {
             Ok(permit) => permit,
@@ -1144,7 +1190,7 @@ async fn start_message_store_with(
                     return;
                 }
             };
-            if ready_tx.send(Ok(())).is_err() {
+            if ready_tx.send(Ok(store.retention_enabled.clone())).is_err() {
                 return;
             }
 
@@ -1158,8 +1204,9 @@ async fn start_message_store_with(
         .map_err(|_| StoreError::WorkerStopped)
         .and_then(|result| result);
     match startup {
-        Ok(()) => Ok((
+        Ok(retention_enabled) => Ok((
             MessageStoreHandle {
+                retention_enabled,
                 sender,
                 availability,
                 access_guard: None,
@@ -1240,6 +1287,15 @@ fn run_command(
             response,
         } => {
             reply!(response, store.prune(&namespace, options));
+        }
+        MessageStoreCommand::RetentionTick { response } => {
+            if !response.is_closed() {
+                reply!(
+                    response,
+                    system_time_to_unix_ms(SystemTime::now())
+                        .and_then(|now| store.retention_tick(now))
+                );
+            }
         }
         MessageStoreCommand::HealthCheck { response } => {
             let result = store

@@ -59,6 +59,13 @@ test('set up a fresh container profile, use its starter queue and reset the admi
     const target = { kind: 'queue', name: 'jobs' }
     const message = { target, subject: 'jobs.test', contentType: 'text/plain', payloadBase64: 'aGVsbG8=' }
     expect((await request.post(queue + '/publish', { data: message })).status()).toBe(401)
+    const retention = async (action: string, ...args: string[]) =>
+      JSON.parse(await code('retention', action, '--namespace', 'default', ...args))
+    expect(await retention('status')).toMatchObject({ enabled: false, retentionDays: 30, revision: 0 })
+    await expect(retention('enable', '--days', '6')).rejects.toThrow()
+    expect(await retention('enable', '--days', '14')).toMatchObject({ enabled: true, retentionDays: 14, revision: 1 })
+    await expect.poll(async () => (await retention('status')).lastScanMs).not.toBeNull()
+    expect(await retention('disable')).toMatchObject({ enabled: false, retentionDays: 14, revision: 2 })
     const setup = await code('setup-code')
     expect((await request.post(admin + '/session/local/setup', {
       headers: { Origin: 'http://untrusted.test' }, data: { code: setup, password: firstPassword },
