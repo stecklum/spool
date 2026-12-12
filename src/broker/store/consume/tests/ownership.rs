@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::broker::{
-    retry::MAX_ATTEMPTS,
+    retry::RetryPolicy,
     security::{ApiKey, ApiKeyIdentity, Principal, authorization::AuthorizationPolicy},
 };
 
@@ -69,7 +69,7 @@ fn delivery_ownership_is_preserved_and_cleared_across_transitions() {
         .execute(
             "UPDATE deliveries SET attempt_count = ?1 WHERE id = ?2",
             params![
-                MAX_ATTEMPTS as i64 - 1,
+                i64::from(RetryPolicy::default().max_attempts()) - 1,
                 delivery_id_to_sql(jobs[4].0).unwrap()
             ],
         )

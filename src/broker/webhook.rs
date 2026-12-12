@@ -219,7 +219,7 @@ impl WebhookAdapter {
     async fn process_once(&self) -> Result<usize, StoreError> {
         let deliveries = self
             .store
-            .receive_wait(
+            .receive_webhook(
                 self.access.clone(),
                 self.binding.namespace().clone(),
                 self.binding.target().clone(),

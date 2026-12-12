@@ -1,3 +1,4 @@
+import { AutomaticRetention } from './automatic-retention'
 import { useState, type FormEvent } from 'react'
 import { Check, Download, Plus, RotateCcw, Shield, Trash2 } from 'lucide-react'
 import { Button, Empty, Field, Modal, Next, Notice, Pager, Refresh, ReauthenticateLink, Status } from './components'
@@ -314,7 +315,7 @@ export function AccessView({ auth, managedPolicy, canIssueKeys, keyTtlSeconds, l
 }
 
 type Prune = { namespace: string; completedBeforeUnixMs: number; afterMessageId: string; scanLimit: number }
-type Pruned = { dryRun: boolean; scannedMessages: number; eligibleMessages: number; eligibleDeliveries: number;
+type Pruned = { dryRun: boolean; previewToken?: string; scannedMessages: number; eligibleMessages: number; eligibleDeliveries: number;
   deletedMessages: number; deletedDeliveries: number; skippedOversizedFanouts: number; nextAfterMessageId?: string }
 export function RetentionView({ auth }: { auth: Auth }) {
   const [namespace, setNamespace] = useState('')
@@ -334,16 +335,20 @@ export function RetentionView({ auth }: { auth: Auth }) {
     setBusy(true); setError('')
     if (dryRun) { setResultInput(undefined); setResult(undefined) }
     try {
-      const row = await request<Pruned>('/retention', 'POST', { ...input, dryRun }, auth.csrf)
+      const row = await request<Pruned>('/retention', 'POST', { ...input, dryRun, previewToken: dryRun ? undefined : result?.previewToken }, auth.csrf)
       setResult(row); setResultInput(input); setConfirm(false)
-    } catch (failure) { setError((failure as Error).message) }
+    } catch (failure) {
+      if (!dryRun) { setConfirm(false); setResult(undefined); setResultInput(undefined) }
+      setError((failure as Error).message)
+    }
     finally { setBusy(false) }
   }
   const parameters = { namespace: namespace.trim(), completedBeforeUnixMs: new Date(date).valueOf(), afterMessageId: after, scanLimit: limit }
   const currentResult = !!resultInput && JSON.stringify(resultInput) === JSON.stringify(parameters)
-  const canApply = currentResult && result?.dryRun && result.eligibleMessages > 0 && canAccess(auth, 'admin', parameters.namespace)
+  const canApply = currentResult && result?.dryRun && result.previewToken && result.eligibleMessages > 0 && canAccess(auth, 'admin', parameters.namespace)
   return <>
     <div className="page-heading"><div><h1>Retention</h1><p>Preview and prune fully completed messages outside the retention window.</p></div></div>
+    <AutomaticRetention auth={auth} />
     <section className="panel settings-panel">
       <h2>Prune a namespace</h2><p>The cutoff must be at least seven days old. Open, dead-lettered and deduplicated messages are protected.</p>
       <form className="filter-grid" onSubmit={event => { event.preventDefault(); void run(parameters, true) }}>

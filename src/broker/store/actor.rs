@@ -22,9 +22,10 @@ use crate::broker::resource::{EntityKey, Page, SubscriptionDefinition};
 use crate::broker::security::authorization::{ApplicationIdentity, ConsumerAccess};
 use crate::broker::security::{ApiKeyId, ApiKeyIdentity, ApiKeyInfo, IssuedApiKey, SecretDigest};
 
+use super::history::Transport;
 use super::{
     ReceiveBatchResult, SqliteMessageStore, StoreError, administration::Audit,
-    consume::validate_receive_limit, system_time_to_unix_ms,
+    consume::validate_receive_limit, delivery_pause::DeliveryState, system_time_to_unix_ms,
 };
 
 #[cfg(test)]
@@ -104,6 +105,7 @@ impl AccessGuard {
 
 #[derive(Clone)]
 struct ReceiveBatchRequest {
+    transport: Transport,
     access: ConsumerAccess,
     namespace: EntityName,
     target: DeliveryTarget,
@@ -149,7 +151,14 @@ impl ReceiveBatchRequest {
         if let Some(guard) = &self.guard {
             guard.check_store(store)?;
         }
-        store.receive_batch_with_wakeup(&self.access, &self.namespace, &self.target, self.limit)
+        store.receive_batch_checked(
+            (&self.access, self.transport),
+            &self.namespace,
+            &self.target,
+            self.limit,
+            SystemTime::now,
+            |_| Ok(()),
+        )
     }
 }
 
@@ -159,6 +168,9 @@ enum MessageStoreCommand {
         namespace: EntityName,
         options: super::retention::PruneOptions,
         response: oneshot::Sender<Result<super::retention::PruneResult, StoreError>>,
+    },
+    RetentionTick {
+        response: oneshot::Sender<Result<(), StoreError>>,
     },
     HealthCheck {
         response: oneshot::Sender<Result<(), StoreError>>,
@@ -310,6 +322,7 @@ impl MessageStoreCommand {
         match self {
             Self::Admin(_) => "admin",
             Self::Prune { .. } => "prune",
+            Self::RetentionTick { .. } => "retention_tick",
             Self::HealthCheck { .. } => "health_check",
             #[cfg(test)]
             Self::Insert { .. } => "insert",
@@ -368,6 +381,7 @@ impl QueuedCommand {
 
 #[derive(Clone)]
 pub(crate) struct MessageStoreHandle {
+    pub(in crate::broker) retention_enabled: Arc<std::sync::atomic::AtomicU64>,
     sender: mpsc::Sender<QueuedCommand>,
     availability: Arc<Notify>,
     access_guard: Option<AccessGuard>,
@@ -391,6 +405,48 @@ impl MessageStoreHandle {
                 .map(|()| ((), false))
         })
         .await
+    }
+
+    pub(in crate::broker) async fn delivery_state(
+        &self,
+        namespace: EntityName,
+        target: DeliveryTarget,
+    ) -> Result<DeliveryState, StoreError> {
+        self.administer(move |store| {
+            store
+                .delivery_state(&namespace, &target)
+                .map(|state| (state, false))
+        })
+        .await
+    }
+
+    pub(in crate::broker) async fn set_delivery_state(
+        &self,
+        namespace: EntityName,
+        target: DeliveryTarget,
+        paused: bool,
+        actor: String,
+    ) -> Result<DeliveryState, StoreError> {
+        let resource = match &target {
+            DeliveryTarget::Queue(name) => format!("queue:{}", name.as_str()),
+            DeliveryTarget::Subscription {
+                topic,
+                subscription,
+            } => {
+                format!("subscription:{}/{}", topic.as_str(), subscription.as_str())
+            }
+        };
+        let audit = Audit {
+            actor,
+            action: if paused {
+                "delivery.pause"
+            } else {
+                "delivery.resume"
+            },
+            target: format!("{}/{}", namespace.as_str(), resource),
+        };
+        self.administer(move |store| store.set_delivery_state(&namespace, &target, paused, &audit))
+            .await
     }
 
     pub(in crate::broker) async fn administer<T: Send + 'static>(
@@ -423,6 +479,7 @@ impl MessageStoreHandle {
         drop(receiver);
         Self {
             sender,
+            retention_enabled: Arc::default(),
             availability: Arc::new(Notify::new()),
             access_guard: None,
         }
@@ -449,6 +506,7 @@ impl MessageStoreHandle {
         limit: usize,
     ) -> Result<Vec<LeasedDelivery>, StoreError> {
         let request = ReceiveBatchRequest {
+            transport: Transport::Http,
             access,
             namespace,
             target,
@@ -457,6 +515,29 @@ impl MessageStoreHandle {
         };
         self.wait_for_deliveries(request, Duration::ZERO, || ready(()))
             .await
+    }
+
+    pub(crate) async fn receive_webhook(
+        &self,
+        access: ConsumerAccess,
+        namespace: EntityName,
+        target: DeliveryTarget,
+        limit: usize,
+        max_wait: Duration,
+    ) -> Result<Vec<LeasedDelivery>, StoreError> {
+        self.wait_for_deliveries(
+            ReceiveBatchRequest {
+                transport: Transport::Webhook,
+                access,
+                namespace,
+                target,
+                limit,
+                guard: None,
+            },
+            max_wait,
+            || ready(()),
+        )
+        .await
     }
 
     pub(crate) async fn receive_wait(
@@ -482,6 +563,7 @@ impl MessageStoreHandle {
     ) -> Result<Vec<LeasedDelivery>, StoreError> {
         self.wait_for_deliveries(
             ReceiveBatchRequest {
+                transport: Transport::Http,
                 access,
                 namespace,
                 target,
@@ -505,6 +587,7 @@ impl MessageStoreHandle {
     ) -> Result<Vec<LeasedDelivery>, StoreError> {
         self.wait_for_deliveries(
             ReceiveBatchRequest {
+                transport: Transport::Http,
                 access,
                 namespace,
                 target,
@@ -997,6 +1080,52 @@ impl MessageStoreHandle {
         .await
     }
 
+    pub(in crate::broker) async fn retention_policy(
+        &self,
+        namespace: EntityName,
+    ) -> Result<super::retention::RetentionPolicy, StoreError> {
+        self.administer(move |store| store.retention_policy(&namespace).map(|p| (p, false)))
+            .await
+    }
+
+    pub(in crate::broker) async fn configure_retention(
+        &self,
+        namespace: EntityName,
+        input: super::retention::RetentionUpdate,
+        actor: String,
+    ) -> Result<super::retention::RetentionPolicy, StoreError> {
+        self.administer(move |store| {
+            store
+                .configure_retention(&namespace, input, actor)
+                .map(|p| (p, false))
+        })
+        .await
+    }
+
+    pub(in crate::broker) async fn retention_tick(&self) -> Option<Result<(), StoreError>> {
+        if self
+            .retention_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+            || self.sender.capacity() <= self.sender.max_capacity() / 2
+        {
+            return None;
+        }
+        let permit = match self.sender.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(_)) => return None,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Some(Err(Self::worker_stopped("retention_tick")));
+            }
+        };
+        Some(
+            Self::request_on(permit, None, |response| {
+                MessageStoreCommand::RetentionTick { response }
+            })
+            .await,
+        )
+    }
+
     pub(crate) async fn check_health(&self) -> Option<Result<(), StoreError>> {
         let permit = match self.sender.try_reserve() {
             Ok(permit) => permit,
@@ -1102,7 +1231,7 @@ async fn start_message_store_with(
                     return;
                 }
             };
-            if ready_tx.send(Ok(())).is_err() {
+            if ready_tx.send(Ok(store.retention_enabled.clone())).is_err() {
                 return;
             }
 
@@ -1116,8 +1245,9 @@ async fn start_message_store_with(
         .map_err(|_| StoreError::WorkerStopped)
         .and_then(|result| result);
     match startup {
-        Ok(()) => Ok((
+        Ok(retention_enabled) => Ok((
             MessageStoreHandle {
+                retention_enabled,
                 sender,
                 availability,
                 access_guard: None,
@@ -1199,6 +1329,15 @@ fn run_command(
         } => {
             reply!(response, store.prune(&namespace, options));
         }
+        MessageStoreCommand::RetentionTick { response } => {
+            if !response.is_closed() {
+                reply!(
+                    response,
+                    system_time_to_unix_ms(SystemTime::now())
+                        .and_then(|now| store.retention_tick(now))
+                );
+            }
+        }
         MessageStoreCommand::HealthCheck { response } => {
             let result = store
                 .connection
@@ -1267,7 +1406,7 @@ fn run_command(
         } => {
             let result = check_access(store).and_then(|()| {
                 store.receive_batch_checked(
-                    &access,
+                    (&access, Transport::Amqp),
                     &namespace,
                     &target,
                     1,

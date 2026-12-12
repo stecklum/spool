@@ -25,12 +25,15 @@ mod consume;
 #[cfg(test)]
 pub(super) mod crash_tests;
 mod dead_letters;
+pub(in crate::broker) mod delivery_pause;
+pub(in crate::broker) mod history;
 mod migrations;
 mod namespaces;
 mod publish;
 mod recovery;
 mod resources;
 pub(super) mod retention;
+pub(super) mod retry_policy;
 pub(super) mod statistics;
 #[cfg(test)]
 mod tests;
@@ -465,6 +468,7 @@ fn delivery_target_params(target: &DeliveryTarget) -> (&'static str, &str, Optio
 pub(crate) struct SqliteMessageStore {
     connection: Connection,
     metrics: super::metrics::BrokerMetrics,
+    retention_enabled: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 pub(super) struct ReceiveBatchResult {
@@ -539,7 +543,11 @@ impl SqliteMessageStore {
                 .dead_lettered
                 .add(0, &[opentelemetry::KeyValue::new("reason", reason)]);
         }
+        let retention_enabled =
+            std::sync::atomic::AtomicU64::new(retention::automatic::enabled_count(&connection)?)
+                .into();
         Ok(Self {
+            retention_enabled,
             connection,
             metrics,
         })
@@ -600,7 +608,16 @@ fn insert_message_on(
     namespace: &EntityName,
     message: &NewMessage,
 ) -> Result<InsertedMessage, StoreError> {
-    let accepted_at_unix_ms = system_time_to_unix_ms(SystemTime::now())?;
+    insert_message_at(connection, namespace, message, SystemTime::now())
+}
+
+fn insert_message_at(
+    connection: &Connection,
+    namespace: &EntityName,
+    message: &NewMessage,
+    now: SystemTime,
+) -> Result<InsertedMessage, StoreError> {
+    let accepted_at_unix_ms = system_time_to_unix_ms(now)?;
     let accepted_at = unix_ms_to_system_time(accepted_at_unix_ms)?;
     let ttl_ms = message
         .ttl()

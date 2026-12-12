@@ -146,25 +146,66 @@ test('administer resources, inspect live deliveries and apply configuration', as
     await page.getByRole('button', { name: 'Apply filters' }).click()
     await expect(page.getByRole('list', { name: 'Applied filters' })).toContainText('Delivery ID 1')
     await page.getByRole('button', { name: 'jobs.render' }).click()
+    const toggleHistory = page.getByRole('button', { name: 'History for delivery #1' })
+    await toggleHistory.focus()
+    await page.keyboard.press('Enter')
+    const timeline = page.getByRole('region', { name: 'History of delivery #1' })
+    await expect(timeline).toContainText('No delivery attempts yet.')
+    await expect(timeline).toContainText('Policy at creation · 5 attempts')
+    await toggleHistory.click()
+    await expect(timeline).toHaveCount(0)
     await page.getByRole('button', { name: 'Show payload' }).click()
     await expect(page.getByText(/"job": "render"/)).toBeVisible()
     await page.keyboard.press('Escape')
     await expect(page.getByRole('dialog')).toHaveCount(0)
 
     const authorization = { Authorization: 'Bearer ' + token }
+    const control = page.getByRole('region', { name: 'Delivery control' })
+    const stateUrl = recovery + '/admin/api/v1/resources/delivery-state?kind=queue&namespace=demo&name=jobs'
+    const missingCsrf = await page.request.put(stateUrl, {
+      headers: { Origin: recovery }, data: { paused: true },
+    })
+    expect(missingCsrf.status()).toBe(403)
+
+    await control.getByRole('button', { name: 'Pause delivery' }).click()
+    await page.getByRole('dialog', { name: 'Pause delivery' }).getByRole('button', { name: 'Pause delivery' }).click()
+    await expect(control.getByText('Paused', { exact: true })).toBeVisible()
+    await expect(page.getByRole('group', { name: 'Ready now' })).toContainText('0')
+    await expect(page.getByLabel('Delivery lifecycle totals').getByText('Ready after resume', { exact: true }).locator('..')).toContainText('1')
+    const pausedRead = await request.post(broker + '/v1/namespaces/demo/receive', {
+      headers: authorization, data: { target: { kind: 'queue', name: 'jobs' }, limit: 1, waitMs: 0 },
+    })
+    expect(await pausedRead.json()).toEqual({ deliveries: [] })
+    expect((await request.get(broker + '/readyz')).status()).toBe(200)
+    await page.getByRole('link', { name: 'Queues', exact: true }).last().click()
+    await expect(page.getByRole('row').filter({ hasText: 'jobs' }).getByText('Paused', { exact: true })).toBeVisible()
+    await page.getByRole('link', { name: 'Inspect' }).click()
+
+    await control.getByRole('button', { name: 'Resume delivery' }).click()
+    await page.getByRole('dialog', { name: 'Resume delivery' }).getByRole('button', { name: 'Resume delivery' }).click()
+    await expect(control.getByText('Active', { exact: true })).toBeVisible()
+    await pendingSeries.focus()
+    await page.keyboard.press('Space')
+    await expect(pendingSeries).toHaveAttribute('aria-pressed', 'false')
     const received = await request.post(broker + '/v1/namespaces/demo/receive', {
       headers: authorization, data: { target: { kind: 'queue', name: 'jobs' }, limit: 1, waitMs: 0 },
     })
     expect(received.status()).toBe(200)
     const [delivery] = (await received.json()).deliveries
     expect(delivery.attemptCount).toBe(1)
+    await page.getByRole('button', { name: 'jobs.render' }).click()
+    await toggleHistory.click()
+    await expect(timeline).toContainText('Lease granted')
     const completed = await request.post(broker + '/v1/namespaces/demo/deliveries/' + delivery.deliveryId + '/complete', {
       headers: authorization, data: { leaseToken: delivery.lease.token },
     })
     expect(completed.status()).toBe(204)
+    await expect(timeline).toContainText('Completed', { timeout: 10_000 })
+    await expect(timeline).toContainText('HTTP')
+    await expect(page.getByRole('dialog').getByText('completed', { exact: true })).toBeVisible()
+    await page.keyboard.press('Escape')
     await expect(pending).toContainText('0', { timeout: 12_000 })
     await expect(pendingSeries).toHaveAttribute('aria-pressed', 'false')
-
     await page.getByRole('link', { name: 'Configuration' }).click()
     const historyTargets = page.getByLabel('Telemetry history targets')
     const apply = page.getByRole('button', { name: 'Apply changes' })
@@ -189,6 +230,8 @@ test('administer resources, inspect live deliveries and apply configuration', as
     await expect(page.getByText('Revision 2 is active.')).toBeVisible()
     await page.getByRole('link', { name: 'Audit log' }).click()
     await expect(page.getByText('configuration.apply', { exact: true })).toBeVisible()
+    await expect(page.getByText('delivery.pause', { exact: true })).toHaveCount(1)
+    await expect(page.getByText('delivery.resume', { exact: true })).toHaveCount(1)
     await expect(page.getByText('message.payload', { exact: true })).toBeVisible()
     await page.getByLabel('Action', { exact: true }).fill('message.payload')
     await page.getByRole('button', { name: 'Apply filters' }).click()
@@ -196,12 +239,45 @@ test('administer resources, inspect live deliveries and apply configuration', as
     await expect(page.getByRole('cell', { name: 'configuration.apply', exact: true })).toHaveCount(0)
 
     await page.getByRole('link', { name: 'Retention' }).click()
+    const retention = page.getByRole('article', { name: 'demo' })
+    await expect(retention.getByText('Off', { exact: true })).toBeVisible()
+    await retention.getByRole('button', { name: 'Configure' }).click()
+    const editor = page.getByRole('dialog')
+    await editor.getByRole('combobox').selectOption('enabled')
+    const days = editor.getByRole('spinbutton')
+    const saveRetention = editor.getByRole('button', { name: 'Save retention' })
+    await days.fill('6')
+    await expect(saveRetention).toBeDisabled()
+    await days.fill('30')
+    await expect(saveRetention).toBeDisabled()
+    await editor.getByRole('checkbox').check()
+    await saveRetention.click()
+    await expect(retention.getByText('30 days')).toBeVisible()
+    await retention.getByRole('button', { name: 'Configure' }).click()
+    await days.fill('7')
+    await expect(saveRetention).toBeDisabled()
+    await editor.getByRole('combobox').selectOption('off')
+    await saveRetention.click()
+    await expect(retention.getByText('Off', { exact: true })).toBeVisible()
     await page.getByLabel('Namespace', { exact: true }).fill('demo')
     await page.getByLabel('Completed before (local time)').fill('2020-01-01T10:00')
     await page.getByRole('button', { name: 'Preview', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Preview results' })).toBeVisible()
     await page.getByLabel('After message ID').fill('1')
     await expect(page.getByText('Inputs changed. Run a new preview to use these settings.')).toBeVisible()
+
+    // Simulate a replaced preview. Let the real broker reject its stale token.
+    await page.route('**/admin/api/v1/retention', async route => {
+      const response = await route.fetch()
+      await route.fulfill({ response, json: { ...await response.json(), previewToken: 'stale', eligibleMessages: 1 } })
+    }, { times: 1 })
+    await page.getByRole('button', { name: 'Preview', exact: true }).click()
+    await page.getByRole('button', { name: 'Apply prune' }).click()
+    const conflict = page.waitForResponse(response => response.url().endsWith('/admin/api/v1/retention'))
+    await page.getByRole('button', { name: 'Delete eligible messages' }).click()
+    expect((await conflict).status()).toBe(409)
+    await expect(page.getByText('The deletion set changed. Run a new preview.')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Apply prune' })).toHaveCount(0)
 
     const expires: number[] = []
     for (const suffix of ['first', 'second']) {
@@ -315,8 +391,9 @@ test('discover scheduled deliveries and distinguish retry, readiness and missing
     await expect(rows.getByRole('button', { name: /^job\./ })).toHaveText(['job.first', 'job.second', 'job.late'])
     await page.getByRole('button', { name: 'job.first' }).click()
     const detail = page.getByRole('dialog')
-    await expect(detail.locator('dt').filter({ hasText: /^Scheduled for$/ })).toBeVisible()
-    await expect(detail.locator('time[datetime="' + new Date(future + 120_000).toISOString() + '"]')).toBeVisible()
+    await expect(detail.locator('dt').filter({ hasText: /^Original schedule$/ })).toBeVisible()
+    const expiry = 'time[datetime="' + new Date(future + 120_000).toISOString() + '"]'
+    await expect(detail.getByRole('region', { name: 'Delivery history' }).locator(expiry)).toBeVisible()
     await page.keyboard.press('Escape')
 
     const paging = admin + '/messages?namespace=demo&kind=queue&name=jobs&state=scheduled&limit=1'
@@ -335,7 +412,23 @@ test('discover scheduled deliveries and distinguish retry, readiness and missing
     await expect(topic.getByText('Published', { exact: false })).toBeVisible()
     await expect(topic.locator('time')).toHaveAttribute('datetime', new Date(future).toISOString())
     await page.goto(recovery + '/admin/#subscriptions?namespace=demo&topic=events&name=audit')
-    await expect(page.getByRole('row').filter({ hasText: 'job.topic' }).getByText('Scheduled', { exact: false }).first()).toBeVisible()
+    const subscriptionRow = page.getByRole('row').filter({ hasText: 'job.topic' })
+    await expect(subscriptionRow.getByText('Scheduled', { exact: false }).first()).toBeVisible()
+    await page.getByRole('button', { name: 'Edit retry policy' }).click()
+    const editor = page.getByRole('dialog')
+    await editor.getByLabel('Initial delay', { exact: true }).fill('1.001')
+    await editor.getByLabel('Multiplier').fill('1.5')
+    await editor.getByLabel('Attempts including first').fill('10')
+    await expect(editor.getByRole('listitem').nth(1)).toContainText(/1\D?502 ms/)
+    await editor.getByText('Save retry policy').click()
+    await expect(page.getByRole('region', { name: 'Retry policy' })).toContainText('Custom · 10 attempts')
+    await page.reload()
+    await expect(page.getByRole('region', { name: 'Retry policy' })).toContainText('Custom · 10 attempts')
+    await expect(subscriptionRow.getByText('0 / 5', { exact: true })).toBeVisible()
+    await subscriptionRow.getByRole('button', { name: 'job.topic' }).click()
+    await page.getByRole('button', { name: /History for delivery/ }).click()
+    await expect(page.getByRole('region', { name: /History of delivery/ })).toContainText('Policy at creation · 5 attempts')
+    await page.keyboard.press('Escape')
 
     await page.setViewportSize({ width: 390, height: 844 })
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
@@ -676,6 +769,44 @@ test('dead-letter dates and cursors order failures and the drawer honors payload
   }
 })
 
+test('redrive history links to the selected subscription beyond the first 100 destinations', async ({ page, request }) => {
+  const { recovery, database, stop } = await startConsoleBroker(request)
+  const admin = recovery + '/admin/api/v1'
+  try {
+    await promisify(execFile)('sqlite3', [database, '.timeout 3000',
+      `PRAGMA foreign_keys=ON;
+       BEGIN IMMEDIATE;
+       INSERT INTO namespaces VALUES ('demo');
+       INSERT INTO topics VALUES ('demo','updates');
+       WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<101)
+       INSERT INTO subscriptions SELECT 'demo','updates',printf('sub%03d',i) FROM seq;
+       INSERT INTO messages(namespace,target_kind,target_name,subject,content_type,payload,headers_json,accepted_at_unix_ms)
+       VALUES ('demo','topic','updates','job.failed','text/plain',X'00','[]',1);
+       INSERT INTO deliveries(namespace,message_id,target_kind,target_name,subscription_name,available_at_unix_ms)
+       SELECT namespace,1,'topic',topic_name,name,1 FROM subscriptions ORDER BY name;
+       UPDATE deliveries SET state='dead_lettered', dead_letter_reason='ttl_expired', dead_lettered_at_unix_ms=2 WHERE id=1;
+       COMMIT;`])
+    expect((await page.request.post(admin + '/session/bootstrap', { headers: { Origin: recovery }, data: { token } })).status()).toBe(204)
+    await page.goto(recovery + '/admin/#dead-letters?namespace=demo')
+    await page.getByRole('checkbox', { name: /^Select delivery / }).check()
+    await page.getByRole('button', { name: 'Redrive selected' }).click()
+    await page.getByRole('button', { name: 'Redrive and keep' }).click()
+    await page.getByRole('button', { name: 'job.failed' }).click()
+    await page.getByRole('button', { name: 'History for delivery #1', exact: true }).click()
+    const original = page.getByRole('region', { name: 'History of delivery #1', exact: true })
+    await original.getByRole('button', { name: /Redrive copy/ }).click()
+    const copy = page.getByRole('region', { name: 'History of delivery #102' })
+    await expect(copy).toContainText('updates/sub001')
+    await copy.getByRole('button', { name: /Original message/ }).click()
+    await expect(original).toContainText('TTL expired')
+    await expect(original).toBeFocused()
+    await expect(page.getByText(/Selected delivery #1 is on another page/)).toBeVisible()
+  } finally {
+    await page.goto('about:blank').catch(() => undefined)
+    await stop()
+  }
+})
+
 test('returning to Overview waits for a new sample and open charts reload peak history', async ({ page }) => {
   const console = 'https://spool-ops.example.net'
   const started = Date.now()
@@ -735,4 +866,47 @@ test('returning to Overview waits for a new sample and open charts reload peak h
   await expect.poll(() => peakRequests).toBe(1)
   await page.clock.fastForward(61_000)
   await expect.poll(() => peakRequests).toBeGreaterThan(1)
+})
+
+test('retry editor previews waits, fences stale edits and restores defaults', async ({ page, request }) => {
+  const { broker, recovery, stop } = await startConsoleBroker(request)
+  const headers = { Authorization: 'Bearer ' + token }
+  const url = recovery + '/admin/#queues?namespace=demo&name=jobs'
+  try {
+    expect((await request.post(broker + '/v1/namespaces', { headers, data: { name: 'demo' } })).status()).toBe(201)
+    expect((await request.post(broker + '/v1/namespaces/demo/queues', { headers, data: { name: 'jobs' } })).status()).toBe(201)
+    expect((await page.request.post(recovery + '/admin/api/v1/session/bootstrap',
+      { headers: { Origin: recovery }, data: { token } })).status()).toBe(204)
+    await page.goto(url)
+    const configuration = await page.request.get(recovery + '/admin/api/v1/configuration')
+    expect((await configuration.json()).limits.maxAttempts).toBe(10)
+    const panel = page.getByRole('region', { name: 'Retry policy' })
+    const edit = panel.getByRole('button', { name: 'Edit retry policy' })
+    const form = page.getByRole('dialog')
+    await edit.click()
+    await form.getByLabel('Initial delay', { exact: true }).fill('30')
+    await expect(form.getByRole('alert')).toContainText('Maximum delay')
+    await form.getByLabel('Maximum delay unit').selectOption('min')
+    await form.getByLabel('Maximum delay', { exact: true }).fill('15')
+    await form.getByLabel('Multiplier').fill('3')
+    await form.getByLabel('Attempts including first').fill('6')
+    await expect(form).toContainText('35 min total')
+    const second = await page.context().newPage()
+    await second.goto(url)
+    await second.getByRole('button', { name: 'Edit retry policy' }).click()
+    await form.getByText('Save retry policy').click()
+    await expect(panel).toContainText('Custom · 6 attempts')
+    await second.getByLabel('Attempts including first').fill('1')
+    await expect(second.getByRole('dialog')).toContainText('first failed attempt goes to dead letters')
+    await second.getByText('Save retry policy').click()
+    await expect(second.getByRole('dialog').getByRole('alert')).toContainText('policy changed')
+    await second.close()
+    await edit.click()
+    await form.getByText('Restore defaults').click()
+    await form.getByText('Confirm reset').click()
+    await expect(panel).toContainText('Default · 5 attempts')
+  } finally {
+    await page.goto('about:blank')
+    await stop()
+  }
 })

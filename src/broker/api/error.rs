@@ -25,6 +25,10 @@ pub(in crate::broker) enum ApiError {
     BrokerUnavailable,
     ConsumerCapacityExhausted,
     DeduplicationConflict,
+    HistoryNotFound,
+    RetryConflict,
+    RetentionConflict,
+    RetentionPreviewConflict,
     Forbidden,
     IdentityProviderUnavailable,
     Internal,
@@ -87,6 +91,26 @@ impl ApiError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "consumer_capacity_exhausted",
                 "All consumer request slots are in use.",
+            ),
+            Self::RetentionPreviewConflict => (
+                StatusCode::CONFLICT,
+                "retention_preview_conflict",
+                "The deletion set changed. Run a new preview.",
+            ),
+            Self::HistoryNotFound => (
+                StatusCode::NOT_FOUND,
+                "history_not_found",
+                "The message or delivery does not exist in this namespace.",
+            ),
+            Self::RetryConflict => (
+                StatusCode::CONFLICT,
+                "retry_revision_conflict",
+                "The retry policy changed. Read the current revision and retry.",
+            ),
+            Self::RetentionConflict => (
+                StatusCode::CONFLICT,
+                "retention_revision_conflict",
+                "The retention policy changed. Read the current revision and retry.",
             ),
             Self::DeduplicationConflict => (
                 StatusCode::CONFLICT,

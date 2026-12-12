@@ -14,6 +14,12 @@ const HTTP_BUCKETS: &[f64] = &[
 
 #[derive(Clone)]
 pub(super) struct BrokerMetrics {
+    pub(super) retention_messages_deleted: Counter<u64>,
+    pub(super) retention_deliveries_deleted: Counter<u64>,
+    pub(super) retention_messages_scanned: Counter<u64>,
+    pub(super) retention_batches: Counter<u64>,
+    pub(super) retention_failures: Counter<u64>,
+    pub(super) retention_batch_duration: Histogram<f64>,
     pub(super) messages_created: Counter<u64>,
     pub(super) messages_deduplicated: Counter<u64>,
     pub(super) deliveries_created: Counter<u64>,
@@ -21,6 +27,7 @@ pub(super) struct BrokerMetrics {
     pub(super) completed: Counter<u64>,
     pub(super) renewed: Counter<u64>,
     pub(super) abandoned: Counter<u64>,
+    pub(super) retry_delay: Histogram<f64>,
     pub(super) retries_scheduled: Counter<u64>,
     pub(super) dead_lettered: Counter<u64>,
     pub(super) lease_lost: Counter<u64>,
@@ -53,6 +60,12 @@ impl BrokerMetrics {
                 .build()
         };
         Self {
+            retention_messages_deleted: counter("retention.messages.deleted"),
+            retention_deliveries_deleted: counter("retention.deliveries.deleted"),
+            retention_messages_scanned: counter("retention.messages.scanned"),
+            retention_batches: counter("retention.batches"),
+            retention_failures: counter("retention.failures"),
+            retention_batch_duration: duration("retention.batch.duration", STORAGE_BUCKETS),
             messages_created: counter("messages.created"),
             messages_deduplicated: counter("messages.deduplicated"),
             deliveries_created: counter("deliveries.created"),
@@ -60,6 +73,12 @@ impl BrokerMetrics {
             completed: counter("deliveries.completed"),
             renewed: counter("deliveries.renewed"),
             abandoned: counter("deliveries.abandoned"),
+            retry_delay: duration(
+                "deliveries.retry_delay",
+                &[
+                    1., 2., 4., 8., 15., 30., 60., 120., 300., 900., 3600., 14400., 43200., 86400.,
+                ],
+            ),
             retries_scheduled: counter("deliveries.retries_scheduled"),
             dead_lettered: counter("deliveries.dead_lettered"),
             lease_lost: counter("deliveries.lease_lost"),

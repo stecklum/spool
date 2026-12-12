@@ -269,23 +269,30 @@ pub(super) fn insert_deliveries(
 ) -> Result<(), StoreError> {
     let id = message_id_to_sql(inserted.id)?;
     let mut statement = connection
-        .prepare(INSERT_DELIVERY)
+        .prepare_cached(INSERT_DELIVERY)
         .map_err(StoreError::Publish)?;
     #[cfg(test)]
     let mut first = true;
     for target in targets {
         let (kind, name, subscription) = super::delivery_target_params(target);
-        statement
+        let accepted_at_ms = super::system_time_to_unix_ms(inserted.accepted_at)?;
+        let offset =
+            super::delivery_pause::offset_at(connection, namespace, target, accepted_at_ms)?;
+        let inserted_count = statement
             .execute(params![
                 namespace.as_str(),
                 id,
                 kind,
                 name,
                 subscription,
-                inserted.available_at_unix_ms,
-                inserted.expires_at_unix_ms,
+                inserted.available_at_unix_ms - offset,
+                inserted.expires_at_unix_ms.map(|expiry| expiry - offset),
+                offset,
             ])
             .map_err(StoreError::Publish)?;
+        if inserted_count != 1 {
+            return Err(StoreError::invalid_stored_data("retry_policies", None));
+        }
         #[cfg(test)]
         if std::mem::take(&mut first) {
             checkpoint(CrashPoint::AfterFirstDeliveryInsert);

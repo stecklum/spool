@@ -50,6 +50,7 @@ export const operationalFailures = [
   { key: 'webhook.failures/s', label: 'Webhook failures' },
 ]
 export const deliveryEligibility = [
+  { key: 'readyAfterResume', label: 'Ready after resume' },
   { key: 'ready', label: 'Ready' },
   { key: 'scheduled', label: 'Scheduled' },
   { key: 'retryDelayed', label: 'Delayed retry' },

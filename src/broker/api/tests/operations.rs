@@ -45,6 +45,33 @@ fn job(key: &str) -> Value {
 }
 
 #[tokio::test]
+async fn manual_retention_requires_the_preview_for_the_requested_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let broker = HttpBroker::start(&dir.path().join("store.db")).await;
+    broker.namespace("demo").await;
+    let path = "/v1/namespaces/demo/maintenance/prune";
+    let mut page =
+        json!({"completedBeforeUnixMs":0,"afterMessageId":"0","scanLimit":100,"dryRun":true});
+    let preview = ok_json(broker.post(path, page.clone()).await, StatusCode::OK).await;
+    page["dryRun"] = json!(false);
+    assert_eq!(
+        broker.post(path, page.clone()).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    page["previewToken"] = preview["previewToken"].clone();
+    page["afterMessageId"] = json!("1");
+    assert_eq!(
+        broker.post(path, page.clone()).await.status(),
+        StatusCode::CONFLICT
+    );
+    page["afterMessageId"] = json!("0");
+    let applied = ok_json(broker.post(path, page).await, StatusCode::OK).await;
+    assert_eq!(applied["deletedMessages"], 0);
+    assert!(applied.get("previewToken").is_none());
+    broker.stop().await;
+}
+
+#[tokio::test]
 #[ignore = "requires the sqlite3 command-line client"]
 async fn broker_backup_can_be_restored_consistently() {
     let dir = tempfile::tempdir().unwrap();

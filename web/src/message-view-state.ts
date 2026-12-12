@@ -3,7 +3,7 @@ import type { Item } from './api'
 const emptyFilters = { subject: '', id: '', state: '', from: '', to: '' }
 const redriveLimit = 100
 type Filters = typeof emptyFilters
-type MessageReference = Pick<Item, 'messageId' | 'deliveryId'>
+export type MessageReference = Pick<Item, 'messageId' | 'deliveryId'> & { focusHistory?: boolean }
 
 export type RedriveResult = {
   sourceDeliveryId: string

@@ -288,6 +288,118 @@ async fn execute(
             )
             .await
         }
+        Command::MessageHistory {
+            namespace,
+            id,
+            before,
+        } => {
+            history(
+                store,
+                namespace,
+                super::store::history::Lookup::Message { id, before },
+            )
+            .await
+        }
+        Command::DeliveryHistory { namespace, id } => {
+            history(
+                store,
+                namespace,
+                super::store::history::Lookup::Delivery(id),
+            )
+            .await
+        }
+        Command::RetentionStatus { ref namespace }
+        | Command::RetentionEnable { ref namespace, .. }
+        | Command::RetentionDisable { ref namespace } => {
+            use super::store::retention::RetentionUpdate;
+            let namespace = entity(namespace)?;
+            let current = store
+                .retention_policy(namespace.clone())
+                .await
+                .map_err(store_error)?;
+            let policy = if matches!(command, Command::RetentionStatus { .. }) {
+                current
+            } else {
+                let days = match command {
+                    Command::RetentionEnable { days, .. } => Some(days),
+                    _ => None,
+                };
+                store
+                    .configure_retention(
+                        namespace,
+                        RetentionUpdate {
+                            enabled: days.is_some(),
+                            retention_days: days.unwrap_or(current.retention_days),
+                            expected_revision: current.revision,
+                        },
+                        actor,
+                    )
+                    .await
+                    .map_err(retention_error)?
+            };
+            Ok(Response::Retention {
+                policy: serde_json::to_value(policy)
+                    .map_err(|_| "Could not encode retention status.")?,
+            })
+        }
+        Command::RetryPolicy {
+            namespace,
+            name,
+            topic,
+            action,
+        } => {
+            use protocol::RetryAction;
+            let namespace = entity(&namespace)?;
+            let target = control_target(&name, topic)?;
+            let change = match action {
+                RetryAction::Show => None,
+                RetryAction::Reset { expected_revision } => Some((None, expected_revision)),
+                RetryAction::Set(input) => Some((Some(input.policy()?), input.expected_revision)),
+            };
+            let view = match change {
+                None => store.retry_policy(namespace, target).await,
+                Some((_, revision)) if revision <= 0 => {
+                    return Err("Expected a positive revision.");
+                }
+                Some((policy, revision)) => {
+                    store
+                        .configure_retry(namespace, target, policy, revision, actor)
+                        .await
+                }
+            }
+            .map_err(|err| match err {
+                StoreError::AdminConflict => {
+                    "The retry policy changed. Review the current revision and retry."
+                }
+                other => store_error(other),
+            })?;
+            Ok(Response::RetryPolicy {
+                policy: serde_json::to_value(view)
+                    .map_err(|_| "Could not encode the retry policy.")?,
+            })
+        }
+        Command::DeliveryState {
+            namespace,
+            name,
+            topic,
+            paused,
+        } => {
+            let namespace = entity(&namespace)?;
+            let target = control_target(&name, topic)?;
+            let state = match paused {
+                Some(paused) => {
+                    store
+                        .set_delivery_state(namespace, target, paused, actor)
+                        .await
+                }
+                None => store.delivery_state(namespace, target).await,
+            }
+            .map_err(store_error)?;
+            Ok(Response::DeliveryState {
+                paused: state.paused,
+                paused_since_ms: state.paused_since_ms,
+            })
+        }
         Command::ApplyPolicy {
             document,
             expected_revision,
@@ -482,12 +594,53 @@ async fn create_resource(
     Ok(Response::Done)
 }
 
+async fn history(
+    store: &MessageStoreHandle,
+    namespace: String,
+    lookup: super::store::history::Lookup,
+) -> Result<Response, &'static str> {
+    if !lookup.valid() {
+        return Err("Expected a positive history ID or cursor.");
+    }
+    let page = store
+        .history(entity(&namespace)?, lookup)
+        .await
+        .map_err(store_error)?
+        .ok_or("The message or delivery does not exist in this namespace.")?;
+    Ok(Response::History { page })
+}
+
+fn retention_error(error: StoreError) -> &'static str {
+    match error {
+        StoreError::AdminConflict => "Retention changed. Check the current policy and retry.",
+        StoreError::InvalidPrune => "Retention requires at least seven whole days.",
+        error => store_error(error),
+    }
+}
+
+fn control_target(
+    name: &str,
+    topic: Option<String>,
+) -> Result<super::delivery::DeliveryTarget, &'static str> {
+    use super::delivery::DeliveryTarget;
+    let name = entity(name)?;
+    Ok(match topic {
+        Some(topic) => DeliveryTarget::Subscription {
+            topic: entity(&topic)?,
+            subscription: name,
+        },
+        None => DeliveryTarget::Queue(name),
+    })
+}
+
 fn store_error(error: StoreError) -> &'static str {
     match error {
+        StoreError::AdminConflict => "The resource is in use or its state changed.",
         StoreError::ResourceAlreadyExists | StoreError::NamespaceAlreadyExists => {
             "The resource already exists."
         }
         StoreError::NamespaceNotFound => "The namespace does not exist.",
+        StoreError::TargetNotFound => "The queue or subscription does not exist in this namespace.",
         StoreError::TopicNotFound => "The topic does not exist in this namespace.",
         StoreError::Resource(_) => "Invalid subscription filter.",
         StoreError::ApiKeyNotFound => "The key does not exist in this namespace.",
@@ -503,6 +656,12 @@ mod tests {
     use std::sync::Arc;
 
     use crate::broker::{access::AccessConfig, store::actor::start_message_store};
+
+    #[test]
+    fn only_retention_conflicts_suggest_reviewing_retention() {
+        assert!(!store_error(StoreError::AdminConflict).contains("Retention"));
+        assert!(retention_error(StoreError::AdminConflict).contains("Retention"));
+    }
 
     fn private_tempdir() -> tempfile::TempDir {
         tempfile::Builder::new()

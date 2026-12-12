@@ -35,13 +35,18 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     access::{Access, ConsoleRole},
+    delivery::DeliveryTarget,
     health::Health,
+    message::EntityName,
     operations::Statistics,
+    retry::{ATTEMPT_LIMIT, PolicyUpdate, RetryPolicy},
     store::{
         AccessGuard, StoreError,
         actor::MessageStoreHandle,
         administration::{Audit, RedriveOutcome, Redriven, Resource, ResourceKind},
-        retention::PruneOptions,
+        delivery_pause::{DeliveryState, DeliveryStateInput},
+        retention::{PruneOptions, RetentionPolicy, RetentionUpdate, policies},
+        retry_policy::PolicyView,
     },
 };
 use crate::config::ApiToken;
@@ -566,12 +571,29 @@ impl Console {
                     .put(update_resource)
                     .delete(remove_resource),
             )
+            .route(
+                "/resources/delivery-state",
+                get(delivery_state).put(set_delivery_state),
+            )
+            .route(
+                "/resources/retry-policy",
+                get(get_retry).put(set_retry).delete(reset_retry),
+            )
             .route("/messages", get(messages))
             .route("/messages/{id}", get(message))
+            .route(
+                "/namespaces/{namespace}/deliveries/{id}/history",
+                get(delivery_history),
+            )
             .route("/deliveries/{id}/redrive", post(redrive))
             .route("/dead-letters/redrive", post(redrive_dead_letters))
             .merge(keys::routes())
             .route("/retention", post(prune))
+            .route("/retention/automatic", get(list_retention))
+            .route(
+                "/retention/automatic/{namespace}",
+                axum::routing::put(configure_retention),
+            )
             .route("/configuration", get(config_get).put(config_apply))
             .route("/statistics", get(statistics))
             .route("/configuration/validate", post(config_validate))
@@ -1050,6 +1072,149 @@ async fn remove_resource(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeliveryStateQuery {
+    kind: ResourceKind,
+    namespace: String,
+    name: String,
+    topic: Option<String>,
+}
+
+impl DeliveryStateQuery {
+    fn parse(self) -> Result<(EntityName, DeliveryTarget), AdminError> {
+        let (resource, _, _) = parse_resource(ResourceInput {
+            kind: self.kind,
+            namespace: self.namespace,
+            name: self.name,
+            topic: self.topic,
+            filters: Vec::new(),
+        })?;
+        let target = match (resource.kind, resource.topic) {
+            (ResourceKind::Queue, None) => DeliveryTarget::Queue(resource.name),
+            (ResourceKind::Subscription, Some(topic)) => DeliveryTarget::Subscription {
+                topic,
+                subscription: resource.name,
+            },
+            _ => return Err(AdminError::Invalid("Choose a queue or subscription.")),
+        };
+        Ok((resource.namespace, target))
+    }
+}
+
+async fn get_retry(
+    State(state): State<Console>,
+    headers: HeaderMap,
+    Query(query): Query<DeliveryStateQuery>,
+) -> Result<Json<PolicyView>, AdminError> {
+    let (ns, target) = query.parse()?;
+    let (_, guard) =
+        state.authorize_namespace(&headers, Role::Viewer, Some(ns.as_str()), false, true)?;
+    Ok(Json(
+        state
+            .shared
+            .store
+            .with_access_guard(guard)
+            .retry_policy(ns, target)
+            .await?,
+    ))
+}
+
+async fn set_retry(
+    State(state): State<Console>,
+    headers: HeaderMap,
+    Query(query): Query<DeliveryStateQuery>,
+    Json(input): Json<PolicyUpdate>,
+) -> Result<Json<PolicyView>, AdminError> {
+    let policy = input.policy().map_err(AdminError::Invalid)?;
+    change_retry(state, headers, query, Some(policy), input.expected_revision).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ResetRetry {
+    expected_revision: i64,
+}
+
+async fn reset_retry(
+    State(state): State<Console>,
+    headers: HeaderMap,
+    Query(query): Query<DeliveryStateQuery>,
+    Json(input): Json<ResetRetry>,
+) -> Result<Json<PolicyView>, AdminError> {
+    change_retry(state, headers, query, None, input.expected_revision).await
+}
+
+async fn change_retry(
+    state: Console,
+    headers: HeaderMap,
+    query: DeliveryStateQuery,
+    policy: Option<RetryPolicy>,
+    expected: i64,
+) -> Result<Json<PolicyView>, AdminError> {
+    let (ns, target) = query.parse()?;
+    let (identity, guard) =
+        state.authorize_namespace(&headers, Role::Admin, Some(ns.as_str()), true, true)?;
+    if expected <= 0 {
+        return Err(AdminError::Invalid("Invalid retry policy revision."));
+    }
+    state
+        .shared
+        .store
+        .with_access_guard(guard)
+        .configure_retry(ns, target, policy, expected, identity.label())
+        .await
+        .map(Json)
+        .map_err(|error| match error {
+            StoreError::AdminConflict => AdminError::Conflict(
+                "This retry policy changed. Close the dialog and review the current settings.",
+            ),
+            other => other.into(),
+        })
+}
+
+async fn delivery_state(
+    State(state): State<Console>,
+    headers: HeaderMap,
+    Query(query): Query<DeliveryStateQuery>,
+) -> Result<Json<DeliveryState>, AdminError> {
+    let (namespace, target) = query.parse()?;
+    let (_, guard) = state.authorize_namespace(
+        &headers,
+        Role::Viewer,
+        Some(namespace.as_str()),
+        false,
+        true,
+    )?;
+    Ok(Json(
+        state
+            .shared
+            .store
+            .with_access_guard(guard)
+            .delivery_state(namespace, target)
+            .await?,
+    ))
+}
+
+async fn set_delivery_state(
+    State(state): State<Console>,
+    headers: HeaderMap,
+    Query(query): Query<DeliveryStateQuery>,
+    Json(input): Json<DeliveryStateInput>,
+) -> Result<Json<DeliveryState>, AdminError> {
+    let (namespace, target) = query.parse()?;
+    let (identity, guard) =
+        state.authorize_namespace(&headers, Role::Admin, Some(namespace.as_str()), true, true)?;
+    let delivery_state = state
+        .shared
+        .store
+        .with_access_guard(guard)
+        .set_delivery_state(namespace, target, input.paused, identity.label())
+        .await?;
+    state.shared.telemetry.invalidate_targets();
+    Ok(Json(delivery_state))
+}
+
 async fn messages(
     State(state): State<Console>,
     headers: HeaderMap,
@@ -1111,6 +1276,24 @@ async fn message(
     }
     Ok(Json(data))
 }
+async fn delivery_history(
+    State(state): State<Console>,
+    headers: HeaderMap,
+    Path((namespace, id)): Path<(String, i64)>,
+) -> Result<Json<Value>, AdminError> {
+    state.authorize_namespace(&headers, Role::Viewer, Some(&namespace), false, true)?;
+    if id <= 0 {
+        return Err(AdminError::Invalid("Invalid delivery ID."));
+    }
+    state
+        .shared
+        .reader
+        .read(move |db| inspect::delivery_history(db, &namespace, id))
+        .await?
+        .map(Json)
+        .ok_or(AdminError::Missing)
+}
+
 async fn redrive(
     State(state): State<Console>,
     headers: HeaderMap,
@@ -1204,6 +1387,58 @@ async fn redrive_dead_letters(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetentionQuery {
+    #[serde(default)]
+    after: String,
+}
+
+async fn list_retention(
+    State(state): State<Console>,
+    headers: HeaderMap,
+    Query(query): Query<RetentionQuery>,
+) -> Result<Json<Value>, AdminError> {
+    let (_, _, grants) = state.identify(&headers, false, false)?;
+    let allowed = grants.allowed_namespaces(Role::Operator)?;
+    Ok(Json(
+        state
+            .shared
+            .reader
+            .read(move |db| policies(db, &query.after, allowed))
+            .await?,
+    ))
+}
+
+async fn configure_retention(
+    State(state): State<Console>,
+    headers: HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(input): Json<RetentionUpdate>,
+) -> Result<Json<RetentionPolicy>, AdminError> {
+    let (identity, guard) =
+        state.authorize_namespace(&headers, Role::Admin, Some(&name), true, true)?;
+    let namespace = name
+        .parse()
+        .map_err(|_| AdminError::Invalid("Invalid namespace."))?;
+    state
+        .shared
+        .store
+        .with_access_guard(guard)
+        .configure_retention(namespace, input, identity.label())
+        .await
+        .map(Json)
+        .map_err(|error| match error {
+            StoreError::AdminConflict => AdminError::Conflict(
+                "This policy changed. Close and reopen it to review the latest settings.",
+            ),
+            StoreError::InvalidPrune => {
+                AdminError::Invalid("Choose at least seven days and a valid policy revision.")
+            }
+            error => error.into(),
+        })
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Prune {
     namespace: String,
@@ -1211,6 +1446,7 @@ struct Prune {
     after_message_id: String,
     scan_limit: usize,
     dry_run: bool,
+    preview_token: Option<String>,
 }
 async fn prune(
     State(state): State<Console>,
@@ -1228,6 +1464,7 @@ async fn prune(
         .namespace
         .parse()
         .map_err(|_| AdminError::Invalid("Invalid namespace."))?;
+    let missing_preview = !input.dry_run && input.preview_token.is_none();
     let options = PruneOptions {
         completed_before_unix_ms: input.completed_before_unix_ms,
         after_message_id: input
@@ -1236,6 +1473,7 @@ async fn prune(
             .map_err(|_| AdminError::Invalid("Invalid message ID."))?,
         scan_limit: input.scan_limit,
         dry_run: input.dry_run,
+        preview_token: input.preview_token,
     };
     let audit = make_audit(
         &actor,
@@ -1255,7 +1493,16 @@ async fn prune(
                 .prune_audited(&namespace, options, Some(&audit))
                 .map(|pruned| (pruned, false))
         })
-        .await?;
+        .await
+        .map_err(|error| match error {
+            StoreError::AdminConflict => {
+                AdminError::Conflict("The deletion set changed. Run a new preview.")
+            }
+            StoreError::InvalidPrune if missing_preview => {
+                AdminError::Invalid("Run a preview before applying retention.")
+            }
+            error => error.into(),
+        })?;
     serde_json::to_value(result)
         .map(Json)
         .map_err(|_| AdminError::Unavailable)
@@ -1270,7 +1517,7 @@ async fn config_get(
     Ok(Json(
         json!({"configuration":config,"deployment":state.shared.deployment,
         "monitoringFile":state.shared.config.monitoring_file(),
-        "limits":{"leaseSeconds":30,"maxAttempts":5,"brokerRequestsPerSecond":100,
+        "limits":{"leaseSeconds":30,"maxAttempts":ATTEMPT_LIMIT,"brokerRequestsPerSecond":100,
             "applicationRequestsPerSecond":20,"httpBatchSize":16,"payloadBytes":262144}}),
     ))
 }

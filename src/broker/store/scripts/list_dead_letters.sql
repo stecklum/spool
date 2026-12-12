@@ -1,4 +1,4 @@
-SELECT id, message_id, attempt_count, dead_letter_reason, dead_lettered_at_unix_ms
+SELECT id, message_id, attempt_count, dead_letter_reason, dead_lettered_at_unix_ms, retry_max_attempts
 FROM deliveries
 WHERE namespace = ?1
   AND target_kind = ?2
