@@ -580,26 +580,11 @@ pub(super) fn message(
         return Ok(None);
     };
     {
-        let mut statement = tx.prepare(&format!(
-            "SELECT d.id,d.target_kind,d.target_name,d.subscription_name,d.state,d.attempt_count,
-            {AVAILABLE_AT},d.lease_expires_at_unix_ms,d.completed_at_unix_ms,d.dead_letter_reason,
-            d.dead_lettered_at_unix_ms,d.lease_owner_application,r.removed_at_ms,({EFFECTIVE}),
-            ({PAUSED}), {WAIT_MS}, {EFFECTIVE_EXPIRY}, {TTL_REMAINING_MS}
-            FROM deliveries d JOIN messages m ON m.id=d.message_id
-            LEFT JOIN admin_redrives r ON r.source_delivery=d.id {PAUSE_JOIN}
-            WHERE d.message_id=?2 AND d.id<?3 ORDER BY d.id DESC LIMIT 101",
-        ))?;
-        let mut items = statement.query_map(params![now_ms(),id,before], |row| {
-            Ok(json!({"id":row.get::<_,i64>(0)?.to_string(),"kind":row.get::<_,String>(1)?,
-                "target":row.get::<_,String>(2)?,"subscription":row.get::<_,Option<String>>(3)?,
-                "state":row.get::<_,String>(4)?,"attempt":row.get::<_,i64>(5)?,
-                "availableAtMs":row.get::<_,Option<i64>>(6)?,"leaseExpiresAtMs":row.get::<_,Option<i64>>(7)?,
-                "completedAtMs":row.get::<_,Option<i64>>(8)?,"reason":row.get::<_,Option<String>>(9)?,
-                "deadLetteredAtMs":row.get::<_,Option<i64>>(10)?,"leaseOwner":row.get::<_,Option<String>>(11)?,
-                "removedAtMs":row.get::<_,Option<i64>>(12)?,"status":row.get::<_,String>(13)?,
-                "deliveryPaused":row.get::<_,bool>(14)?,"availableInMs":row.get::<_,Option<i64>>(15)?,
-                "expiresAtMs":row.get::<_,Option<i64>>(16)?,"ttlRemainingMs":row.get::<_,Option<i64>>(17)?}))
-        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut items = delivery_rows(
+            &tx,
+            "d.message_id=?2 AND d.id<?3 ORDER BY d.id DESC LIMIT 101",
+            params![now_ms(), id, before],
+        )?;
         let next = if items.len() == 101 {
             items.pop();
             items.last().map(|row| row["id"].clone())
@@ -611,6 +596,54 @@ pub(super) fn message(
     }
     tx.commit()?;
     Ok(Some(detail))
+}
+
+// Use the same broker clock and pause-aware state projection for a history
+// refresh and the initial message page. Read both parts in one snapshot.
+pub(super) fn delivery_history(
+    db: &mut Connection,
+    namespace: &str,
+    id: i64,
+) -> rusqlite::Result<Option<Value>> {
+    let tx = db.transaction()?;
+    let Some(mut item) = delivery_rows(
+        &tx,
+        "d.namespace=?2 AND d.id=?3",
+        params![now_ms(), namespace, id],
+    )?
+    .pop() else {
+        return Ok(None);
+    };
+    item["history"] = crate::broker::store::history::delivery(&tx, namespace, id)?;
+    tx.commit()?;
+    Ok(Some(item))
+}
+
+fn delivery_rows(
+    tx: &Connection,
+    filter: &'static str,
+    bindings: impl rusqlite::Params,
+) -> rusqlite::Result<Vec<Value>> {
+    let mut statement = tx.prepare(&format!(
+        "SELECT d.id,d.target_kind,d.target_name,d.subscription_name,d.state,d.attempt_count,
+            {AVAILABLE_AT},d.lease_expires_at_unix_ms,d.completed_at_unix_ms,d.dead_letter_reason,
+            d.dead_lettered_at_unix_ms,d.lease_owner_application,r.removed_at_ms,({EFFECTIVE}),
+            ({PAUSED}), {WAIT_MS}, {EFFECTIVE_EXPIRY}, {TTL_REMAINING_MS}
+            FROM deliveries d JOIN messages m ON m.id=d.message_id
+            LEFT JOIN admin_redrives r ON r.source_delivery=d.id {PAUSE_JOIN}
+            WHERE {filter}",
+    ))?;
+    statement.query_map(bindings, |row| {
+            Ok(json!({"id":row.get::<_,i64>(0)?.to_string(),"kind":row.get::<_,String>(1)?,
+                "target":row.get::<_,String>(2)?,"subscription":row.get::<_,Option<String>>(3)?,
+                "state":row.get::<_,String>(4)?,"attempt":row.get::<_,i64>(5)?,
+                "availableAtMs":row.get::<_,Option<i64>>(6)?,"leaseExpiresAtMs":row.get::<_,Option<i64>>(7)?,
+                "completedAtMs":row.get::<_,Option<i64>>(8)?,"reason":row.get::<_,Option<String>>(9)?,
+                "deadLetteredAtMs":row.get::<_,Option<i64>>(10)?,"leaseOwner":row.get::<_,Option<String>>(11)?,
+                "removedAtMs":row.get::<_,Option<i64>>(12)?,"status":row.get::<_,String>(13)?,
+                "deliveryPaused":row.get::<_,bool>(14)?,"availableInMs":row.get::<_,Option<i64>>(15)?,
+                "expiresAtMs":row.get::<_,Option<i64>>(16)?,"ttlRemainingMs":row.get::<_,Option<i64>>(17)?}))
+        })?.collect()
 }
 
 pub(super) fn counts(db: &Connection, scope: &Scope) -> rusqlite::Result<Value> {

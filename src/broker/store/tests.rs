@@ -1407,13 +1407,13 @@ fn migration_022_preserves_active_leases_without_inventing_attempts() {
     use crate::broker::{delivery::LeaseToken, security::authorization::ConsumerAccess};
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("store.db");
-    let db = database_at_version(&path, 21);
-    db.execute_batch("INSERT INTO namespaces(name) VALUES ('demo');
-        INSERT INTO queues(namespace,name) VALUES ('demo','jobs');
+    let db = database_at_version(&path, 5);
+    db.execute_batch("INSERT INTO queues(namespace,name) VALUES ('demo','jobs');
         INSERT INTO messages(namespace,target_kind,target_name,subject,content_type,payload,headers_json,accepted_at_unix_ms)
-        VALUES ('demo','queue','jobs','jobs.test','text/plain',X'00','[]',1);
+        VALUES ('demo','queue','jobs','jobs.test','text/plain',X'00','[]',1), ('demo','queue','jobs','jobs.test','text/plain',X'00','[]',1);
         INSERT INTO deliveries(namespace,message_id,target_kind,target_name,state,attempt_count,available_at_unix_ms,lease_token,lease_expires_at_unix_ms)
-        VALUES ('demo',1,'queue','jobs','leased',2,1,X'00112233445546778899AABBCCDDEEFF',31000);").unwrap();
+        VALUES ('demo',1,'queue','jobs','leased',2,1,X'00112233445546778899AABBCCDDEEFF',31000),
+            ('demo',2,'queue','jobs','leased',6,1,X'FF112233445566778899AABBCCDDEE00',31000);").unwrap();
     drop(db);
     let mut store = SqliteMessageStore::open(&path).unwrap();
     let token = LeaseToken::try_from_wire("00112233-4455-4677-8899-aabbccddeeff").unwrap();
@@ -1438,4 +1438,22 @@ fn migration_022_preserves_active_leases_without_inventing_attempts() {
     assert!(a["startedAtMs"].is_null() && a["transport"].is_null());
     assert_eq!(a["outcome"], "completed");
     assert_eq!(a["finishedAtMs"], 2000);
+
+    // Prior to schema 006 the sixth reservation was still valid.
+    let queue = crate::broker::delivery::DeliveryTarget::Queue("jobs".parse().unwrap());
+    assert!(
+        store
+            .receive(&"demo".parse().unwrap(), &queue)
+            .unwrap()
+            .is_none()
+    );
+    let page = history::read(&mut store.connection, "demo", history::Lookup::Delivery(2))
+        .unwrap()
+        .unwrap();
+    let d = &page["deliveries"][0];
+    assert_eq!(d["partial"], true);
+    assert_eq!(d["deadLetterReason"], "max_attempts");
+    assert_eq!(d["attempts"].as_array().unwrap().len(), 1);
+    assert_eq!(d["attempts"][0]["attempt"], 6);
+    assert_eq!(d["attempts"][0]["failure"], "lease_expired");
 }

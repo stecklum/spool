@@ -74,6 +74,30 @@ fn scheduled_topic_filter_and_ttl_follow_subscription_clock() {
 }
 
 #[test]
+fn history_refresh_projects_the_current_status_without_reserving() {
+    let (_dir, mut db) = database();
+    db.execute_batch(
+        "INSERT INTO messages
+         (namespace,target_kind,target_name,subject,content_type,payload,headers_json,accepted_at_unix_ms)
+         VALUES ('demo','queue','jobs','job','text/plain',X'00','[]',1);
+         INSERT INTO deliveries (namespace,message_id,target_kind,target_name,attempt_count,available_at_unix_ms)
+         VALUES ('demo',1,'queue','jobs',1,1);",
+    ).unwrap();
+    assert!(delivery_history(&mut db, "other", 1).unwrap().is_none());
+    for (available, status) in [(now_ms() + 60_000, "delayed"), (1, "ready")] {
+        db.execute(
+            "UPDATE deliveries SET available_at_unix_ms=?1 WHERE id=1",
+            [available],
+        )
+        .unwrap();
+        let row = delivery_history(&mut db, "demo", 1).unwrap().unwrap();
+        assert_eq!(row["status"], status);
+        assert_eq!(row["history"]["state"], "available");
+        assert_eq!(row["history"]["attemptCount"], 1);
+    }
+}
+
+#[test]
 fn ready_since_starts_at_resume_and_preserves_later_availability() {
     let (_dir, mut db) = database();
     db.execute_batch(
