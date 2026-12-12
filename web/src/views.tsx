@@ -688,7 +688,7 @@ function Messages({ scope, auth, view, dead = false }: {
         <td>{item.attempt ?? item.deliveryCount ?? '—'}</td>
         <td>{timestamp(dead ? item.deadLetteredAtMs : item.acceptedAtMs)}
           {topic && item.scheduledAtMs != null &&
-            <small>Scheduled for <MessageTime value={item.scheduledAtMs} /></small>}</td>
+            <small>Original schedule <MessageTime value={item.scheduledAtMs} /></small>}</td>
         {dead && <><td>{item.reason?.replaceAll('_', ' ')}</td>
           <td>{item.redriveMessageId ? <button className="table-link" onClick={() => showMessage({ messageId: item.redriveMessageId!,
             deliveryId: item.redriveDeliveryId })}>Delivery #{item.redriveDeliveryId}</button> : '—'}</td></>}
@@ -822,7 +822,8 @@ function MessageDialog({ item, auth, close }: { item: Pick<Item, 'messageId' | '
               {delivery.reason && <small>{delivery.reason.replaceAll('_', ' ')}</small>}</td><td>{delivery.attempt}</td>
             <td>{(delivery.status === 'scheduled' || delivery.status === 'delayed') && delivery.availableInMs != null
               && <div><FrozenWait ms={delivery.availableInMs} /></div>}
-              {delivery.availableAtMs != null && <div>{delivery.status === 'scheduled' ? 'Scheduled for'
+              {delivery.availableAtMs != null && ['scheduled', 'delayed', 'ready'].includes(delivery.status) &&
+                <div>{delivery.status === 'scheduled' ? 'Scheduled for'
                 : delivery.status === 'delayed' ? 'Retry at' : 'Available since'} <MessageTime value={delivery.availableAtMs} /></div>}
               {delivery.deliveryPaused && delivery.ttlRemainingMs != null && <div>TTL remaining {duration(delivery.ttlRemainingMs)} (frozen)</div>}
               {delivery.expiresAtMs != null && <div>TTL ends <MessageTime value={delivery.expiresAtMs} /></div>}

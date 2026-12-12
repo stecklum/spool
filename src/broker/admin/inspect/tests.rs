@@ -1,0 +1,132 @@
+use super::*;
+use crate::broker::store::SqliteMessageStore;
+
+fn database() -> (tempfile::TempDir, Connection) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broker.db");
+    SqliteMessageStore::open(&path).unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "INSERT INTO namespaces VALUES ('demo');
+         INSERT INTO queues VALUES ('demo','jobs');
+         INSERT INTO topics VALUES ('demo','events');
+         INSERT INTO subscriptions VALUES ('demo','events','audit');",
+    )
+    .unwrap();
+    (dir, db)
+}
+
+fn list(db: &mut Connection, fields: Value) -> Value {
+    let query: MessageQuery = serde_json::from_value(fields).unwrap();
+    let page = query.validate().unwrap();
+    messages(db, query, page, None).unwrap()
+}
+
+#[test]
+fn scheduled_topic_filter_and_ttl_follow_subscription_clock() {
+    let (_dir, mut db) = database();
+    let now = now_ms();
+    // The original schedule has passed, but the subscription still has a minute to wait.
+    db.execute(
+        "INSERT INTO messages
+        (namespace,target_kind,target_name,subject,content_type,payload,headers_json,
+         accepted_at_unix_ms,scheduled_at_unix_ms,ttl_ms,acceptance_expires_at_unix_ms)
+        VALUES ('demo','topic','events','job','text/plain',X'00','[]',?1-180000,?1-60000,2000,?1-178000)",
+        [now]).unwrap();
+    db.execute(
+        "INSERT INTO deliveries
+        (namespace,message_id,target_kind,target_name,subscription_name,available_at_unix_ms,message_expires_at_unix_ms)
+        VALUES ('demo',1,'topic','events','audit',?1-60000,?1-58000)",
+        [now],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO delivery_pause_periods
+        (namespace,target_kind,target_name,subscription_name,started_at_ms,prior_paused_ms)
+        VALUES ('demo','topic','events','audit',?1-120000,0)",
+        [now],
+    )
+    .unwrap();
+
+    let topic = json!({"namespace":"demo","kind":"topic","name":"events","state":"scheduled"});
+    let sub = json!({
+        "namespace":"demo", "kind":"subscription", "name":"events",
+        "subscription":"audit", "state":"scheduled"
+    });
+    assert_eq!(list(&mut db, topic.clone())["items"][0]["messageId"], "1");
+    let paused = &list(&mut db, sub.clone())["items"][0];
+    assert_eq!(paused["availableInMs"], 60_000);
+    assert_eq!(paused["ttlRemainingMs"], 2_000);
+    let detail = message(&mut db, 1, false, i64::MAX, None).unwrap().unwrap();
+    assert_eq!(detail["deliveries"][0]["ttlRemainingMs"], 2_000);
+
+    db.execute("UPDATE delivery_pause_periods SET resumed_at_ms=?1", [now])
+        .unwrap();
+    assert_eq!(list(&mut db, topic.clone())["items"][0]["messageId"], "1");
+    let resumed = &list(&mut db, sub)["items"][0];
+    assert_eq!(resumed["availableAtMs"], now + 60_000);
+    assert_eq!(resumed["expiresAtMs"], now + 62_000);
+    db.execute(
+        "UPDATE delivery_pause_periods SET resumed_at_ms=?1",
+        [now - 70_000],
+    )
+    .unwrap();
+    assert_eq!(list(&mut db, topic)["items"], json!([]));
+}
+
+#[test]
+fn ready_since_starts_at_resume_and_preserves_later_availability() {
+    let (_dir, mut db) = database();
+    db.execute_batch(
+        "INSERT INTO delivery_pause_periods
+        (namespace,target_kind,target_name,started_at_ms,resumed_at_ms,prior_paused_ms)
+        VALUES ('demo','queue','jobs',2000,10000,0);
+        INSERT INTO messages
+        (namespace,target_kind,target_name,subject,content_type,payload,headers_json,accepted_at_unix_ms)
+        VALUES ('demo','queue','jobs','job','text/plain',X'00','[]',1000);
+        INSERT INTO deliveries (namespace,message_id,target_kind,target_name,available_at_unix_ms)
+        VALUES ('demo',1,'queue','jobs',1000);").unwrap();
+    let ready = json!({"namespace":"demo","kind":"queue","name":"jobs","state":"ready"});
+    let item = &list(&mut db, ready.clone())["items"][0];
+    assert_eq!(item["availableAtMs"], 10_000);
+    assert!(item["ttlRemainingMs"].is_null());
+    let detail = message(&mut db, 1, false, i64::MAX, None).unwrap().unwrap();
+    assert_eq!(detail["deliveries"][0]["availableAtMs"], 10_000);
+    db.execute(
+        "UPDATE deliveries SET available_at_unix_ms=3000,attempt_count=1",
+        [],
+    )
+    .unwrap();
+    assert_eq!(list(&mut db, ready)["items"][0]["availableAtMs"], 11_000);
+}
+
+#[test]
+fn scheduled_listing_skips_completed_history() {
+    let (_dir, mut db) = database();
+    db.execute_batch(
+        "WITH RECURSIVE seq(id) AS (
+          SELECT 1 UNION ALL SELECT id+1 FROM seq WHERE id<2000
+        ) INSERT INTO messages
+        (id,namespace,target_kind,target_name,subject,content_type,payload,headers_json,accepted_at_unix_ms)
+        SELECT id,'demo','queue','jobs','job','text/plain',X'00','[]',1000 FROM seq;
+        INSERT INTO deliveries (namespace,message_id,target_kind,target_name,available_at_unix_ms,
+                                state,attempt_count,completed_at_unix_ms)
+        SELECT 'demo',id,'queue','jobs',1000,'completed',1,1100 FROM messages;").unwrap();
+    db.execute(
+        "INSERT INTO messages
+        (namespace,target_kind,target_name,subject,content_type,payload,headers_json,accepted_at_unix_ms,scheduled_at_unix_ms)
+        VALUES ('demo','queue','jobs','later','text/plain',X'00','[]',?1,?1+60000)",
+        [now_ms()],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO deliveries (namespace,message_id,target_kind,target_name,available_at_unix_ms)
+        SELECT namespace,id,target_kind,target_name,scheduled_at_unix_ms FROM messages WHERE subject='later'",
+        [],
+    ).unwrap();
+    // Allow ample headroom for the indexed lookup, but interrupt a scan of the history.
+    db.progress_handler(10_000, Some(|| true)).unwrap();
+    let result = list(
+        &mut db,
+        json!({"namespace":"demo","kind":"queue","name":"jobs","state":"scheduled"}),
+    );
+    assert_eq!(result["items"][0]["subject"], "later");
+}
