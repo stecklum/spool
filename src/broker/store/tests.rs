@@ -1177,7 +1177,11 @@ pub(super) fn assert_retention_indexes(connection: &Connection) {
         ),
         (
             "SELECT name FROM pragma_index_info('deduplication_by_message') ORDER BY seqno",
-            &["message_id"][..],
+            &["message_id", "namespace", "target_kind", "target_name"][..],
+        ),
+        (
+            "SELECT name FROM pragma_index_info('deliveries_by_message') ORDER BY seqno",
+            &["message_id", "namespace", "target_kind", "target_name"][..],
         ),
         (
             "SELECT name FROM pragma_index_info('messages_publish_identity') ORDER BY seqno",
@@ -1375,4 +1379,27 @@ fn migration_020_starts_existing_targets_active_and_preserves_delivery_deadlines
         &store.connection,
         LATEST_SCHEMA_VERSION,
     );
+}
+
+#[test]
+fn migration_021_preserves_history_and_leaves_existing_namespaces_disabled() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("broker.db");
+    let db = database_at_version(&path, 20);
+    db.execute_batch("INSERT INTO namespaces(name) VALUES ('demo');
+        INSERT INTO queues(namespace,name) VALUES ('demo','jobs');
+        INSERT INTO messages(namespace,target_kind,target_name,subject,content_type,payload,headers_json,accepted_at_unix_ms)
+        VALUES ('demo','queue','jobs','jobs.test','text/plain',X'00','[]',1);
+        INSERT INTO deliveries(namespace,message_id,target_kind,target_name,state,attempt_count,available_at_unix_ms,completed_at_unix_ms)
+        VALUES ('demo',1,'queue','jobs','completed',1,1,2);").unwrap();
+    let before = broker_data_snapshot(&db);
+    drop(db);
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    let policy = store.retention_policy(&"demo".parse().unwrap()).unwrap();
+    assert_eq!(
+        (policy.enabled, policy.retention_days, policy.revision),
+        (false, 30, 0)
+    );
+    store.retention_tick(1_800_000_000_000).unwrap();
+    assert_eq!(broker_data_snapshot(&store.connection), before);
 }

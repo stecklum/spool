@@ -41,6 +41,16 @@ pub(super) enum Command {
         subscription: String,
         filters: Vec<String>,
     },
+    RetentionStatus {
+        namespace: String,
+    },
+    RetentionEnable {
+        namespace: String,
+        days: u32,
+    },
+    RetentionDisable {
+        namespace: String,
+    },
     DeliveryState {
         namespace: String,
         name: String,
@@ -81,6 +91,9 @@ pub(super) enum Response {
         paused: bool,
         #[serde(rename = "pausedSinceMs")]
         paused_since_ms: Option<i64>,
+    },
+    Retention {
+        policy: serde_json::Value,
     },
     PolicyRevision {
         revision: i64,

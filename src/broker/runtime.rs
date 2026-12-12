@@ -262,7 +262,7 @@ async fn serve_target(
             amqp.serve(access, store, stop).await.map_err(Into::into)
         });
     }
-    tasks.start_health_monitor(store.clone(), health);
+    tasks.start_background_monitors(store.clone(), health);
     tasks.start_managed_services(
         statistics,
         network.database_path,
@@ -511,7 +511,7 @@ async fn serve_broker(
                 .map_err(Into::into)
         });
     }
-    tasks.start_health_monitor(store, health);
+    tasks.start_background_monitors(store, health);
     tasks.serve_http("HTTP server", listener, router);
     if let Some(adapter) = adapter {
         tasks.spawn("webhook adapter", async move {
@@ -519,6 +519,38 @@ async fn serve_broker(
         });
     }
     tasks.run().await
+}
+
+pub(super) async fn retention_worker(store: MessageStoreHandle, shutdown: CancellationToken) {
+    use std::{sync::atomic::Ordering, time::Duration};
+    let enabled = store.retention_enabled.clone();
+    let _gauge = super::metrics::meter()
+        .u64_observable_gauge("spool.broker.retention.enabled_namespaces")
+        .with_callback(move |observer| observer.observe(enabled.load(Ordering::Relaxed), &[]))
+        .build();
+    let mut seconds = 1;
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_secs(seconds)) => {}
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            result = store.retention_tick() => {
+                // Namespace failures have their own durable retry deadline. Only
+                // back off globally when even scheduling or recording one fails.
+                if result.is_err() {
+                    tracing::warn!("broker retention scheduler failed");
+                    seconds = (seconds * 2).min(300);
+                } else {
+                    if seconds > 1 { tracing::info!("broker retention scheduler recovered"); }
+                    seconds = 1;
+                }
+            }
+        }
+    }
 }
 
 struct RuntimeTasks {
@@ -558,7 +590,13 @@ impl RuntimeTasks {
         self.components.spawn(async move { (name, task.await) });
     }
 
-    fn start_health_monitor(&mut self, store: MessageStoreHandle, health: Health) {
+    fn start_background_monitors(&mut self, store: MessageStoreHandle, health: Health) {
+        let retention = store.clone();
+        let stop = self.shutdown.clone();
+        self.spawn("automatic retention", async move {
+            retention_worker(retention, stop).await;
+            Ok(())
+        });
         let stop = self.shutdown.clone();
         self.spawn("health monitor", async move {
             health.monitor(store, stop).await;

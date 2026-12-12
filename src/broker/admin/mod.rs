@@ -44,7 +44,7 @@ use super::{
         actor::MessageStoreHandle,
         administration::{Audit, RedriveOutcome, Redriven, Resource, ResourceKind},
         delivery_pause::{DeliveryState, DeliveryStateInput},
-        retention::PruneOptions,
+        retention::{PruneOptions, RetentionPolicy, RetentionUpdate, policies},
     },
 };
 use crate::config::ApiToken;
@@ -579,6 +579,11 @@ impl Console {
             .route("/dead-letters/redrive", post(redrive_dead_letters))
             .merge(keys::routes())
             .route("/retention", post(prune))
+            .route("/retention/automatic", get(list_retention))
+            .route(
+                "/retention/automatic/{namespace}",
+                axum::routing::put(configure_retention),
+            )
             .route("/configuration", get(config_get).put(config_apply))
             .route("/statistics", get(statistics))
             .route("/configuration/validate", post(config_validate))
@@ -1280,6 +1285,58 @@ async fn redrive_dead_letters(
         RedriveOutcome::NotDeadLettered(id) => json!({"sourceDeliveryId": id.to_string(), "status": "not_dead_lettered", "removed": false}),
     }).collect::<Vec<_>>();
     Ok(Json(json!({"results": results})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetentionQuery {
+    #[serde(default)]
+    after: String,
+}
+
+async fn list_retention(
+    State(state): State<Console>,
+    headers: HeaderMap,
+    Query(query): Query<RetentionQuery>,
+) -> Result<Json<Value>, AdminError> {
+    let (_, _, grants) = state.identify(&headers, false, false)?;
+    let allowed = grants.allowed_namespaces(Role::Operator)?;
+    Ok(Json(
+        state
+            .shared
+            .reader
+            .read(move |db| policies(db, &query.after, allowed))
+            .await?,
+    ))
+}
+
+async fn configure_retention(
+    State(state): State<Console>,
+    headers: HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(input): Json<RetentionUpdate>,
+) -> Result<Json<RetentionPolicy>, AdminError> {
+    let (identity, guard) =
+        state.authorize_namespace(&headers, Role::Admin, Some(&name), true, true)?;
+    let namespace = name
+        .parse()
+        .map_err(|_| AdminError::Invalid("Invalid namespace."))?;
+    state
+        .shared
+        .store
+        .with_access_guard(guard)
+        .configure_retention(namespace, input, identity.label())
+        .await
+        .map(Json)
+        .map_err(|error| match error {
+            StoreError::AdminConflict => AdminError::Conflict(
+                "This policy changed. Close and reopen it to review the latest settings.",
+            ),
+            StoreError::InvalidPrune => {
+                AdminError::Invalid("Choose at least seven days and a valid policy revision.")
+            }
+            error => error.into(),
+        })
 }
 
 #[derive(Deserialize)]
