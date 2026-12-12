@@ -1396,10 +1396,8 @@ fn migration_021_preserves_history_and_leaves_existing_namespaces_disabled() {
     drop(db);
     let mut store = SqliteMessageStore::open(&path).unwrap();
     let policy = store.retention_policy(&"demo".parse().unwrap()).unwrap();
-    assert_eq!(
-        (policy.enabled, policy.retention_days, policy.revision),
-        (false, 30, 0)
-    );
+    assert_eq!((policy.enabled, policy.retention_days), (false, 30));
+    assert!(policy.revision > 0);
     store.retention_tick(1_800_000_000_000).unwrap();
     assert_eq!(broker_data_snapshot(&store.connection), before);
 }

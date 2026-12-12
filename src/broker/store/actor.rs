@@ -1067,22 +1067,28 @@ impl MessageStoreHandle {
         .await
     }
 
-    pub(in crate::broker) async fn retention_tick(&self) -> Result<(), StoreError> {
+    pub(in crate::broker) async fn retention_tick(&self) -> Option<Result<(), StoreError>> {
         if self
             .retention_enabled
             .load(std::sync::atomic::Ordering::Relaxed)
             == 0
             || self.sender.capacity() <= self.sender.max_capacity() / 2
         {
-            return Ok(());
+            return None;
         }
-        let Ok(permit) = self.sender.try_reserve() else {
-            return Ok(());
+        let permit = match self.sender.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(_)) => return None,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Some(Err(Self::worker_stopped("retention_tick")));
+            }
         };
-        Self::request_on(permit, None, |response| {
-            MessageStoreCommand::RetentionTick { response }
-        })
-        .await
+        Some(
+            Self::request_on(permit, None, |response| {
+                MessageStoreCommand::RetentionTick { response }
+            })
+            .await,
+        )
     }
 
     pub(crate) async fn check_health(&self) -> Option<Result<(), StoreError>> {

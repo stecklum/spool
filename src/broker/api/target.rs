@@ -908,7 +908,15 @@ permissions = ["subscription:pause"]
                 assert_eq!(body["pausedSinceMs"].is_number(), paused);
             }
         }
-        let update = r#"{"enabled":true,"retentionDays":7,"expectedRevision":0}"#;
+        let revision = store
+            .retention_policy("demo".parse().unwrap())
+            .await
+            .unwrap()
+            .revision;
+        let update =
+            serde_json::json!({"enabled":true,"retentionDays":7,"expectedRevision":revision})
+                .to_string();
+        let update = update.as_str();
         for (subject, method, namespace, body, expected) in [
             ("viewer", Method::GET, "demo", "", StatusCode::OK),
             ("viewer", Method::PUT, "demo", update, StatusCode::FORBIDDEN),
@@ -951,7 +959,7 @@ permissions = ["subscription:pause"]
                         .method(method.clone())
                         .header(AUTHORIZATION, format!("Bearer {bearer}"))
                         .header("content-type", "application/json")
-                        .body(Body::from(body))
+                        .body(Body::from(body.to_owned()))
                         .unwrap(),
                 )
                 .await
@@ -966,7 +974,7 @@ permissions = ["subscription:pause"]
                     serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap())
                         .unwrap();
                 assert_eq!(body["enabled"], method == Method::PUT);
-                assert_eq!(body["revision"], if method == Method::PUT { 1 } else { 0 });
+                assert_eq!(body["revision"] != revision, method == Method::PUT);
             }
         }
         drop(router);

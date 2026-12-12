@@ -252,7 +252,11 @@ async fn prune(
     let result = state
         .store
         .prune(parse_namespace(&namespace)?, request.try_into()?)
-        .await?;
+        .await
+        .map_err(|error| match error {
+            super::store::StoreError::AdminConflict => ApiError::RetentionPreviewConflict,
+            error => error.into(),
+        })?;
     if !dry_run {
         tracing::info!("broker retention batch committed");
     }

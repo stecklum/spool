@@ -5,6 +5,7 @@ pub(in crate::broker) use automatic::{RetentionPolicy, RetentionUpdate, policies
 
 use rusqlite::{TransactionBehavior, params};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use super::{
     EntityName, SqliteMessageStore, StoreError, namespaces::require_namespace,
@@ -21,12 +22,15 @@ pub(in crate::broker) struct PruneOptions {
     pub(in crate::broker) after_message_id: i64,
     pub(in crate::broker) scan_limit: usize,
     pub(in crate::broker) dry_run: bool,
+    pub(in crate::broker) preview_token: Option<String>,
 }
 
 #[derive(Default, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::broker) struct PruneResult {
     dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview_token: Option<String>,
     scanned_messages: usize,
     eligible_messages: usize,
     eligible_deliveries: usize,
@@ -79,7 +83,7 @@ impl SqliteMessageStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(StoreError::Prune)?;
             let now = system_time_to_unix_ms(now())?;
-            let result = prune_page(&tx, namespace, options, now, i64::MAX)?;
+            let result = prune_page(&tx, namespace, options, now, None)?;
             if let Some(audit) = audit {
                 audit.write(&tx)?;
             }
@@ -126,14 +130,16 @@ fn prune_page(
     namespace: &EntityName,
     options: PruneOptions,
     now: i64,
-    high_id: i64,
+    automatic_high_id: Option<i64>,
 ) -> Result<PruneResult, StoreError> {
     let PruneOptions {
         completed_before_unix_ms: cutoff,
         after_message_id,
         scan_limit,
         dry_run,
+        preview_token,
     } = options;
+    let high_id = automatic_high_id.unwrap_or(i64::MAX);
     if cutoff < 0 || after_message_id < 0 || !(1..=MAX_SCAN).contains(&scan_limit) {
         return Err(StoreError::InvalidPrune);
     }
@@ -157,6 +163,7 @@ fn prune_page(
         dry_run,
         ..Default::default()
     };
+    let mut eligible = Vec::new();
     let mut cursor = after_message_id;
     let mut budget_exhausted = false;
     for (id, protected) in candidates {
@@ -181,26 +188,7 @@ fn prune_page(
                 }
                 result.eligible_messages += 1;
                 result.eligible_deliveries += count;
-                if !dry_run {
-                    let deleted = tx
-                        .prepare_cached("DELETE FROM deliveries WHERE message_id = ?1")
-                        .map_err(StoreError::Prune)?
-                        .execute([id])
-                        .map_err(StoreError::Prune)?;
-                    let messages = tx
-                        .prepare_cached("DELETE FROM messages WHERE namespace = ?1 AND id = ?2")
-                        .map_err(StoreError::Prune)?
-                        .execute(params![namespace.as_str(), id])
-                        .map_err(StoreError::Prune)?;
-                    if deleted != count || messages != 1 {
-                        return Err(StoreError::invalid_stored_data(
-                            "retention deletion count",
-                            None,
-                        ));
-                    }
-                    result.deleted_deliveries += deleted;
-                    result.deleted_messages += messages;
-                }
+                eligible.push((id, count));
             }
         }
         result.scanned_messages += 1;
@@ -208,6 +196,48 @@ fn prune_page(
     }
     if budget_exhausted || (result.scanned_messages == scan_limit && cursor < high_id) {
         result.next_after_message_id = Some(cursor.to_string());
+    }
+    // A concurrent pass can shift the page even when all input fields and
+    // totals match. Check the exact deletion set under the same write lock.
+    if automatic_high_id.is_none() {
+        let mut digest = Sha256::new();
+        digest.update(namespace.as_str().as_bytes());
+        digest.update([0]);
+        digest.update(cutoff.to_be_bytes());
+        digest.update(after_message_id.to_be_bytes());
+        digest.update((scan_limit as u64).to_be_bytes());
+        for &(id, count) in &eligible {
+            digest.update(id.to_be_bytes());
+            digest.update((count as u64).to_be_bytes());
+        }
+        let token = format!("{:x}", digest.finalize());
+        if dry_run {
+            result.preview_token = Some(token);
+            return Ok(result);
+        }
+        if preview_token.ok_or(StoreError::InvalidPrune)? != token {
+            return Err(StoreError::AdminConflict);
+        }
+    }
+    for (id, count) in eligible {
+        let deleted = tx
+            .prepare_cached("DELETE FROM deliveries WHERE message_id = ?1")
+            .map_err(StoreError::Prune)?
+            .execute([id])
+            .map_err(StoreError::Prune)?;
+        let messages = tx
+            .prepare_cached("DELETE FROM messages WHERE namespace = ?1 AND id = ?2")
+            .map_err(StoreError::Prune)?
+            .execute(params![namespace.as_str(), id])
+            .map_err(StoreError::Prune)?;
+        if deleted != count || messages != 1 {
+            return Err(StoreError::invalid_stored_data(
+                "retention deletion count",
+                None,
+            ));
+        }
+        result.deleted_deliveries += deleted;
+        result.deleted_messages += messages;
     }
     Ok(result)
 }

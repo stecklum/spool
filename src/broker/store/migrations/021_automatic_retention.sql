@@ -1,9 +1,10 @@
--- No row means disabled, including every namespace upgraded from an earlier release.
+-- Revisions must never be reused, even if a namespace is dropped and recreated.
+-- Allocate one on creation and a new one on each configuration change.
 CREATE TABLE automatic_retention (
-    namespace TEXT PRIMARY KEY NOT NULL REFERENCES namespaces(name) ON DELETE CASCADE,
-    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
-    retention_days INTEGER NOT NULL CHECK (retention_days BETWEEN 7 AND 4294967295),
-    revision INTEGER NOT NULL CHECK (revision > 0),
+    revision INTEGER PRIMARY KEY AUTOINCREMENT,
+    namespace TEXT UNIQUE NOT NULL REFERENCES namespaces(name) ON DELETE CASCADE,
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    retention_days INTEGER NOT NULL DEFAULT 30 CHECK (retention_days BETWEEN 7 AND 4294967295),
     next_run_ms INTEGER NOT NULL DEFAULT 0,
     cutoff_ms INTEGER,
     high_id INTEGER,
@@ -19,7 +20,13 @@ CREATE TABLE automatic_retention (
     CHECK ((cutoff_ms IS NULL) = (high_id IS NULL))
 );
 
-CREATE INDEX retention_due ON automatic_retention(next_run_ms, namespace) WHERE enabled = 1;
+INSERT INTO automatic_retention(namespace) SELECT name FROM namespaces;
+CREATE TRIGGER initialize_retention AFTER INSERT ON namespaces
+BEGIN
+    INSERT INTO automatic_retention(namespace) VALUES (NEW.name);
+END;
+
+CREATE INDEX retention_due ON automatic_retention(next_run_ms, revision) WHERE enabled = 1;
 
 -- A message delete checks both composite child keys. With only message_id
 -- indexed, SQLite can choose a target prefix and walk the whole queue per ID.

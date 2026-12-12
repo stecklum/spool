@@ -315,7 +315,7 @@ async fn execute(
                         actor,
                     )
                     .await
-                    .map_err(store_error)?
+                    .map_err(retention_error)?
             };
             Ok(Response::Retention {
                 policy: serde_json::to_value(policy)
@@ -546,10 +546,17 @@ async fn create_resource(
     Ok(Response::Done)
 }
 
-fn store_error(error: StoreError) -> &'static str {
+fn retention_error(error: StoreError) -> &'static str {
     match error {
         StoreError::AdminConflict => "Retention changed. Check the current policy and retry.",
         StoreError::InvalidPrune => "Retention requires at least seven whole days.",
+        error => store_error(error),
+    }
+}
+
+fn store_error(error: StoreError) -> &'static str {
+    match error {
+        StoreError::AdminConflict => "The resource is in use or its state changed.",
         StoreError::ResourceAlreadyExists | StoreError::NamespaceAlreadyExists => {
             "The resource already exists."
         }
@@ -570,6 +577,12 @@ mod tests {
     use std::sync::Arc;
 
     use crate::broker::{access::AccessConfig, store::actor::start_message_store};
+
+    #[test]
+    fn only_retention_conflicts_suggest_reviewing_retention() {
+        assert!(!store_error(StoreError::AdminConflict).contains("Retention"));
+        assert!(retention_error(StoreError::AdminConflict).contains("Retention"));
+    }
 
     fn private_tempdir() -> tempfile::TempDir {
         tempfile::Builder::new()

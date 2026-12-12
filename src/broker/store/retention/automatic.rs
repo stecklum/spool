@@ -35,12 +35,9 @@ pub(in crate::broker) struct RetentionUpdate {
     pub expected_revision: i64,
 }
 
-// A left join includes namespaces that have never had a policy.
-const SELECT: &str = "SELECT n.name, coalesce(r.enabled,0), coalesce(r.retention_days,30),
-    coalesce(r.revision,0), nullif(r.next_run_ms,0), r.cutoff_ms, coalesce(r.scanned,0),
-    coalesce(r.deleted_messages,0), coalesce(r.deleted_deliveries,0), coalesce(r.oversized,0),
-    r.last_scan_ms, r.last_deletion_ms, r.last_error
-    FROM namespaces n LEFT JOIN automatic_retention r ON r.namespace=n.name";
+const SELECT: &str = "SELECT namespace, enabled, retention_days, revision,
+    nullif(next_run_ms,0), cutoff_ms, scanned, deleted_messages, deleted_deliveries,
+    oversized, last_scan_ms, last_deletion_ms, last_error FROM automatic_retention";
 
 fn policy(row: &Row<'_>) -> rusqlite::Result<RetentionPolicy> {
     Ok(RetentionPolicy {
@@ -66,8 +63,8 @@ pub(in crate::broker) fn policies(
     allowed: Option<String>,
 ) -> rusqlite::Result<serde_json::Value> {
     let mut statement = db.prepare(&format!(
-        "{SELECT} WHERE n.name > ?1 AND
-        (?2 IS NULL OR n.name IN (SELECT value FROM json_each(?2))) ORDER BY n.name LIMIT 101"
+        "{SELECT} WHERE namespace > ?1 AND
+        (?2 IS NULL OR namespace IN (SELECT value FROM json_each(?2))) ORDER BY namespace LIMIT 101"
     ))?;
     let mut items = statement
         .query_map(params![after, allowed], policy)?
@@ -83,7 +80,7 @@ pub(in crate::broker) fn policies(
 
 fn read(db: &Connection, namespace: &EntityName) -> Result<RetentionPolicy, StoreError> {
     db.query_row(
-        &format!("{SELECT} WHERE n.name=?1"),
+        &format!("{SELECT} WHERE namespace=?1"),
         [namespace.as_str()],
         policy,
     )
@@ -115,6 +112,16 @@ impl SqliteMessageStore {
         input: RetentionUpdate,
         actor: String,
     ) -> Result<RetentionPolicy, StoreError> {
+        self.configure_retention_at(namespace, input, actor, SystemTime::now)
+    }
+
+    pub(super) fn configure_retention_at(
+        &mut self,
+        namespace: &EntityName,
+        input: RetentionUpdate,
+        actor: String,
+        now: impl FnOnce() -> SystemTime,
+    ) -> Result<RetentionPolicy, StoreError> {
         if input.retention_days < 7 || input.expected_revision < 0 {
             return Err(StoreError::InvalidPrune);
         }
@@ -129,13 +136,20 @@ impl SqliteMessageStore {
         if current.enabled == input.enabled && current.retention_days == input.retention_days {
             return Ok(current);
         }
+        // Join the end of the due queue, including on repeated policy edits.
+        // On conflict SQLite allocates excluded.revision via AUTOINCREMENT.
+        let due = if input.enabled {
+            system_time_to_unix_ms(now())?
+        } else {
+            0
+        };
         tx.execute(
-            "INSERT INTO automatic_retention(namespace,enabled,retention_days,revision)
-            VALUES (?1,?2,?3,1) ON CONFLICT(namespace) DO UPDATE SET
-            enabled=excluded.enabled, retention_days=excluded.retention_days, revision=revision+1,
-            next_run_ms=0, cutoff_ms=NULL, high_id=NULL, cursor_id=0, scanned=0, oversized=0,
+            "INSERT INTO automatic_retention(namespace,enabled,retention_days,next_run_ms)
+            VALUES (?1,?2,?3,?4) ON CONFLICT(namespace) DO UPDATE SET
+            enabled=excluded.enabled, retention_days=excluded.retention_days, revision=excluded.revision,
+            next_run_ms=excluded.next_run_ms, cutoff_ms=NULL, high_id=NULL, cursor_id=0, scanned=0, oversized=0,
             failures=0, last_error=NULL",
-            params![namespace.as_str(), input.enabled, input.retention_days],
+            params![namespace.as_str(), input.enabled, input.retention_days, due],
         )
         .map_err(StoreError::Prune)?;
         let updated = read(&tx, namespace)?;
@@ -167,7 +181,7 @@ impl SqliteMessageStore {
             .connection
             .query_row(
                 "SELECT namespace, revision, failures FROM automatic_retention
-             WHERE enabled=1 AND next_run_ms<=?1 ORDER BY next_run_ms,namespace LIMIT 1",
+             WHERE enabled=1 AND next_run_ms<=?1 ORDER BY next_run_ms,revision LIMIT 1",
                 [now],
                 |r| {
                     Ok((
@@ -262,9 +276,10 @@ impl SqliteMessageStore {
                     after_message_id: cursor,
                     scan_limit: MAX_SCAN,
                     dry_run: false,
+                    preview_token: None,
                 },
                 now,
-                high_id,
+                Some(high_id),
             )?
         };
         let next = page

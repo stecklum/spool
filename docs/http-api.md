@@ -65,9 +65,9 @@ In the [federated profile](auth-profiles.md#federated-setup), send a token for t
 | `GET /namespaces/{namespace}/topics/{topic}/subscriptions/{subscription}/delivery-state` | Requires `subscription:list`. | 200 with delivery state. |
 | `PUT /namespaces/{namespace}/topics/{topic}/subscriptions/{subscription}/delivery-state` | `{"paused":true}` or `{"paused":false}`. Requires `subscription:pause`. | 200 with delivery state. |
 | `GET /namespaces/{namespace}/retention` | Requires `retention:read`. | 200 with the policy and scan status. |
-| `PUT /namespaces/{namespace}/retention` | Requires `retention:write`. Supply `{"enabled":true,"retentionDays":30,"expectedRevision":0}`. | 200 with the saved policy and scan status. |
+| `PUT /namespaces/{namespace}/retention` | Requires `retention:write`. Supply `{"enabled":true,"retentionDays":30,"expectedRevision":42}`. | 200 with the saved policy and scan status. |
 
-Read the current `revision` before updating. An unconfigured namespace returns `enabled=false`, `retentionDays=30` and `revision=0`. Use the returned revision as `expectedRevision` and a whole number of days of at least seven. Setting `enabled=false` stops automatic cleanup. A stale revision returns HTTP 409. Fetch the latest policy and reconcile changes before retrying. [Scan status and eligibility](operations.md#automatic-cleanup)
+Read the current `revision` before updating. New namespaces start with `enabled=false` and `retentionDays=30`. Revisions are opaque and can skip numbers. Replace `42` with the returned revision. Set `retentionDays` to a whole number of at least seven. Setting `enabled=false` stops automatic cleanup. A stale revision returns HTTP 409, including after deletion and recreation of the namespace. Fetch the latest policy and reconcile changes before retrying. [Scan status and eligibility](operations.md#automatic-cleanup)
 
 Delivery state contains `paused` and `pausedSinceMs` (Unix milliseconds, or null while active). Pause and resume are idempotent and available on the management listener using a token for the configured management audience.
 

@@ -572,10 +572,9 @@ async fn retention_worker_skips_pressure_and_cancels_one_outstanding_tick() {
         access_guard: None,
     };
     let permit = sender.try_reserve().unwrap();
-    store.retention_tick().await.unwrap();
+    assert!(store.retention_tick().await.is_none());
     assert!(receiver.is_empty());
     drop(permit);
-    drop(sender);
     let stop = CancellationToken::new();
     let task = tokio::spawn(crate::broker::runtime::retention_worker(
         store,
@@ -584,6 +583,24 @@ async fn retention_worker_skips_pressure_and_cancels_one_outstanding_tick() {
     let MessageStoreCommand::RetentionTick { response } = receiver.recv().await.unwrap().command
     else {
         panic!("expected retention tick")
+    };
+    let permit = sender.try_reserve().unwrap();
+    response.send(Err(StoreError::AdminConflict)).unwrap();
+    tokio::task::yield_now().await;
+    // The failed tick starts a two-second delay. A skipped retry must keep it.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    assert!(receiver.is_empty());
+    drop(permit);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(receiver.is_empty());
+    drop(sender);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    let MessageStoreCommand::RetentionTick { response } = receiver.try_recv().unwrap().command
+    else {
+        panic!("expected retry")
     };
     tokio::time::advance(Duration::from_secs(60)).await;
     assert!(receiver.is_empty());

@@ -18,6 +18,32 @@ fn options(dry_run: bool, after_message_id: i64, scan_limit: usize) -> PruneOpti
         after_message_id,
         scan_limit,
         dry_run,
+        preview_token: None,
+    }
+}
+
+impl SqliteMessageStore {
+    fn preview_and_apply(
+        &mut self,
+        ns: &EntityName,
+        after: i64,
+        limit: usize,
+    ) -> Result<PruneResult, StoreError> {
+        let preview = self.prune_at(ns, options(true, after, limit), clock)?;
+        self.prune_at(
+            ns,
+            PruneOptions {
+                preview_token: preview.preview_token,
+                ..options(false, after, limit)
+            },
+            clock,
+        )
+    }
+
+    fn set_window(&mut self, ns: &EntityName, enabled: bool, days: u32) -> RetentionPolicy {
+        let revision = self.retention_policy(ns).unwrap().revision;
+        self.configure_retention_at(ns, update(enabled, days, revision), "test".into(), clock)
+            .unwrap()
     }
 }
 
@@ -175,7 +201,14 @@ fn retention_indexes_preserve_candidate_page_and_protection() {
     assert_eq!(broker_data_snapshot(&store.connection), before);
 
     let pruned = store
-        .prune_at(&namespace, options(false, CURSOR, MAX_SCAN), clock)
+        .prune_at(
+            &namespace,
+            PruneOptions {
+                preview_token: dry.preview_token,
+                ..options(false, CURSOR, MAX_SCAN)
+            },
+            clock,
+        )
         .unwrap();
     assert_eq!(pruned.scanned_messages, MAX_SCAN);
     assert_eq!(
@@ -237,20 +270,25 @@ fn retention_preserves_active_and_deduplicated_messages() {
     assert_eq!(dry.next_after_message_id.as_deref(), Some("2"));
     assert_eq!(broker_data_snapshot(&store.connection), before);
 
-    let mut too_recent = options(false, 0, 2);
+    let mut too_recent = options(true, 0, 2);
     too_recent.completed_before_unix_ms += 1;
     assert!(matches!(
         store.prune_at(&namespace, too_recent, clock),
         Err(StoreError::InvalidPrune)
     ));
     let pruned = store
-        .prune_at(&namespace, options(false, 0, 2), clock)
+        .prune_at(
+            &namespace,
+            PruneOptions {
+                preview_token: dry.preview_token,
+                ..options(false, 0, 2)
+            },
+            clock,
+        )
         .unwrap();
     assert_eq!((pruned.deleted_messages, pruned.deleted_deliveries), (1, 2));
     assert_eq!(pruned.next_after_message_id.as_deref(), Some("2"));
-    let tail = store
-        .prune_at(&namespace, options(false, 2, 100), clock)
-        .unwrap();
+    let tail = store.preview_and_apply(&namespace, 2, 100).unwrap();
     assert_eq!((tail.scanned_messages, tail.deleted_messages), (5, 0));
     assert!(tail.next_after_message_id.is_none());
     let ids: Vec<i64> = store
@@ -278,9 +316,7 @@ fn retention_preserves_active_and_deduplicated_messages() {
     store.connection.execute_batch(
         "UPDATE deliveries SET state='completed', attempt_count=1, completed_at_unix_ms=100000 WHERE message_id>=9;"
     ).unwrap();
-    let pruned = store
-        .prune_at(&namespace, options(false, 8, 100), clock)
-        .unwrap();
+    let pruned = store.preview_and_apply(&namespace, 8, 100).unwrap();
     assert_eq!(
         (
             pruned.skipped_oversized_fanouts,
@@ -310,9 +346,7 @@ fn retention_resumes_at_the_first_fanout_above_the_delivery_budget() {
         )
         .unwrap();
 
-    let first = store
-        .prune_at(&namespace, options(false, 0, MAX_SCAN), clock)
-        .unwrap();
+    let first = store.preview_and_apply(&namespace, 0, MAX_SCAN).unwrap();
     assert_eq!(first.scanned_messages, 2);
     assert_eq!(
         (first.deleted_messages, first.deleted_deliveries),
@@ -327,11 +361,7 @@ fn retention_resumes_at_the_first_fanout_above_the_delivery_budget() {
     assert_eq!(remaining, 500);
 
     let tail = store
-        .prune_at(
-            &namespace,
-            options(false, cursor.parse().unwrap(), MAX_SCAN),
-            clock,
-        )
+        .preview_and_apply(&namespace, cursor.parse().unwrap(), MAX_SCAN)
         .unwrap();
     assert_eq!(
         (
@@ -358,7 +388,7 @@ fn retention_rolls_back_on_storage_failure() {
     ).unwrap();
     let before = broker_data_snapshot(&store.connection);
     assert!(matches!(
-        store.prune_at(&namespace, options(false, 0, 100), clock),
+        store.preview_and_apply(&namespace, 0, 100),
         Err(StoreError::Prune(_))
     ));
     assert_eq!(broker_data_snapshot(&store.connection), before);
@@ -368,7 +398,7 @@ fn retention_rolls_back_on_storage_failure() {
         .unwrap();
     assert_eq!(
         store
-            .prune_at(&namespace, options(false, 0, 100), clock)
+            .preview_and_apply(&namespace, 0, 100)
             .unwrap()
             .deleted_deliveries,
         4
@@ -408,9 +438,8 @@ fn automatic_retention_resumes_a_fixed_scan_and_rechecks_policy() {
         store.configure_retention(&ns, update(true, 6, 0), admin.clone()),
         Err(StoreError::InvalidPrune)
     ));
-    store
-        .configure_retention(&ns, update(true, 7, 0), admin.clone())
-        .unwrap();
+    let initial = store.retention_policy(&ns).unwrap();
+    store.set_window(&ns, true, 7);
     store.retention_tick(now).unwrap();
     let first = status(&store, &ns);
     assert_eq!(first["cutoffMs"], CUTOFF);
@@ -445,18 +474,14 @@ fn automatic_retention_resumes_a_fixed_scan_and_rechecks_policy() {
     store.retention_tick(now + 2_000_000).unwrap();
     assert!(status(&store, &ns)["cutoffMs"].is_number());
     assert!(matches!(
-        store.configure_retention(&ns, update(false, 7, 0), admin.clone()),
+        store.configure_retention(&ns, update(false, 7, initial.revision), admin),
         Err(StoreError::AdminConflict)
     ));
-    store
-        .configure_retention(&ns, update(true, 30, 1), admin.clone())
-        .unwrap();
+    store.set_window(&ns, true, 30);
     assert!(status(&store, &ns)["cutoffMs"].is_null());
     store.retention_tick(now + 2_001_000).unwrap();
     assert_eq!(status(&store, &ns)["deletedMessages"], 203);
-    store
-        .configure_retention(&ns, update(false, 30, 2), admin)
-        .unwrap();
+    store.set_window(&ns, false, 30);
     let before = broker_data_snapshot(&store.connection);
     store.retention_tick(now + 90 * 86_400_000).unwrap();
     assert_eq!(broker_data_snapshot(&store.connection), before);
@@ -493,9 +518,7 @@ fn automatic_retention_rolls_back_backs_off_and_counts_only_committed_work() {
     let other = "other".parse().unwrap();
     store.create_namespace(&other).unwrap();
     for namespace in [&ns, &other] {
-        store
-            .configure_retention(namespace, update(true, 7, 0), "test".into())
-            .unwrap();
+        store.set_window(namespace, true, 7);
     }
     let scoped = policies(&store.connection, "", Some(r#"["other"]"#.into())).unwrap();
     assert_eq!(scoped["items"].as_array().unwrap().len(), 1);
@@ -552,4 +575,103 @@ fn automatic_retention_rolls_back_backs_off_and_counts_only_committed_work() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn retention_rejects_replaced_page_even_when_totals_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, ns, target) = fixture(&dir.path().join("store.db"));
+    for _ in 0..2 {
+        add(&mut store, &ns, &target, None);
+    }
+    store
+        .connection
+        .execute_batch(
+            "UPDATE deliveries SET state='completed',attempt_count=1,
+        completed_at_unix_ms=CASE WHEN message_id=1 THEN 1 ELSE 100000 END",
+        )
+        .unwrap();
+    let preview = store.prune_at(&ns, options(true, 0, 1), clock).unwrap();
+    assert_eq!(
+        (preview.eligible_messages, preview.eligible_deliveries),
+        (1, 2)
+    );
+    assert!(matches!(
+        store.prune_at(&ns, options(false, 0, 1), clock),
+        Err(StoreError::InvalidPrune)
+    ));
+    store.set_window(&ns, true, 30);
+    let automatic_time = clock() + Duration::from_millis(23 * 86_400_000 - 1);
+    store
+        .retention_tick(system_time_to_unix_ms(automatic_time).unwrap())
+        .unwrap();
+    assert_eq!(status(&store, &ns)["deletedMessages"], 1);
+    let before = broker_data_snapshot(&store.connection);
+    let apply = PruneOptions {
+        preview_token: preview.preview_token,
+        ..options(false, 0, 1)
+    };
+    assert!(matches!(
+        store.prune_at(&ns, apply, || automatic_time),
+        Err(StoreError::AdminConflict)
+    ));
+    assert_eq!(broker_data_snapshot(&store.connection), before);
+    let fresh = store
+        .prune_at(&ns, options(true, 0, 1), || automatic_time)
+        .unwrap();
+    assert_eq!((fresh.eligible_messages, fresh.eligible_deliveries), (1, 2));
+    let apply = PruneOptions {
+        preview_token: fresh.preview_token,
+        ..options(false, 0, 1)
+    };
+    assert_eq!(
+        store
+            .prune_at(&ns, apply, || automatic_time)
+            .unwrap()
+            .deleted_messages,
+        1
+    );
+}
+
+#[test]
+fn retention_revisions_survive_namespace_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&dir.path().join("store.db")).unwrap();
+    let ns = "demo".parse().unwrap();
+    store.create_namespace(&ns).unwrap();
+    let initial = store.retention_policy(&ns).unwrap();
+    let old = store.set_window(&ns, true, 7);
+    store
+        .connection
+        .execute("DELETE FROM namespaces WHERE name='demo'", [])
+        .unwrap();
+    store.create_namespace(&ns).unwrap();
+    assert!(matches!(
+        store.configure_retention(&ns, update(true, 8, initial.revision), "test".into()),
+        Err(StoreError::AdminConflict)
+    ));
+    store.set_window(&ns, true, 365);
+    assert!(matches!(
+        store.configure_retention(&ns, update(true, 8, old.revision), "test".into()),
+        Err(StoreError::AdminConflict)
+    ));
+    assert_eq!(store.retention_policy(&ns).unwrap().retention_days, 365);
+}
+
+#[test]
+fn retention_policy_edits_do_not_starve_waiting_namespaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&dir.path().join("store.db")).unwrap();
+    let alpha = "alpha".parse().unwrap();
+    let beta = "beta".parse().unwrap();
+    for ns in [&alpha, &beta] {
+        store.create_namespace(ns).unwrap();
+        store.set_window(ns, true, 7);
+    }
+    store.retention_tick(NOW as i64).unwrap();
+    assert!(status(&store, &alpha)["lastScanMs"].is_number());
+    // Even edits during the same millisecond must queue behind waiting work.
+    store.set_window(&alpha, true, 8);
+    store.retention_tick(NOW as i64 + 1000).unwrap();
+    assert_eq!(status(&store, &beta)["lastScanMs"], NOW + 1000);
 }

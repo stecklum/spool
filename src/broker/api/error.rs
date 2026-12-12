@@ -26,6 +26,7 @@ pub(in crate::broker) enum ApiError {
     ConsumerCapacityExhausted,
     DeduplicationConflict,
     RetentionConflict,
+    RetentionPreviewConflict,
     Forbidden,
     IdentityProviderUnavailable,
     Internal,
@@ -88,6 +89,11 @@ impl ApiError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "consumer_capacity_exhausted",
                 "All consumer request slots are in use.",
+            ),
+            Self::RetentionPreviewConflict => (
+                StatusCode::CONFLICT,
+                "retention_preview_conflict",
+                "The deletion set changed. Run a new preview.",
             ),
             Self::RetentionConflict => (
                 StatusCode::CONFLICT,
