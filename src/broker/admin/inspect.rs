@@ -14,6 +14,8 @@ use super::{AdminError, now_ms, valid_name};
 
 pub(super) mod catalog;
 pub(super) mod keys;
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone)]
 pub(super) struct Reader {
@@ -326,13 +328,15 @@ macro_rules! pause_offset {
     };
 }
 const PAUSED: &str = "p.id IS NOT NULL AND p.resumed_at_ms IS NULL";
+// Project future deadlines normally. Work already ready before a pause has
+// only been continuously available since the most recent resume.
 const AVAILABLE_AT: &str = concat!(
     "CASE WHEN d.state='available' AND (p.id IS NULL OR p.resumed_at_ms IS NOT NULL)",
-    " THEN MIN(d.available_at_unix_ms,9223372036854775807-",
+    " THEN MAX(COALESCE(p.resumed_at_ms,0), MIN(d.available_at_unix_ms,9223372036854775807-",
     pause_offset!(),
     ")+",
     pause_offset!(),
-    " END"
+    ") END"
 );
 const WAIT_MS: &str = concat!(
     "CASE WHEN d.state='available' AND p.id IS NOT NULL AND p.resumed_at_ms IS NULL",
@@ -342,9 +346,9 @@ const WAIT_MS: &str = concat!(
 );
 const TTL_REMAINING_MS: &str = concat!(
     "CASE WHEN d.state IN ('available','leased')",
-    " THEN MAX(d.message_expires_at_unix_ms-(?1-",
+    " THEN MIN(m.ttl_ms, MAX(d.message_expires_at_unix_ms-(?1-",
     pause_offset!(),
-    "),0) END"
+    "),0)) END"
 );
 const EFFECTIVE_EXPIRY: &str = concat!(
     "CASE WHEN d.state IN ('available','leased') AND (p.id IS NULL OR p.resumed_at_ms IS NOT NULL)",
@@ -426,7 +430,8 @@ pub(super) fn messages(
         }
         MessagePage::Scheduled { after } => {
             if topics {
-                sql.push_str(" AND m.scheduled_at_unix_ms>?1");
+                // A subscription may still be waiting past the original schedule.
+                sql.push_str(" AND m.scheduled_at_unix_ms IS NOT NULL");
             }
             if let Some((time, id)) = after {
                 let time = push(&mut values, time);
@@ -466,6 +471,10 @@ pub(super) fn messages(
         let matches_state = match state.as_str() {
             "available" | "leased" | "completed" | "dead_lettered" => {
                 format!("d.state=?{}", push(&mut values, state))
+            }
+            // Expose the partial receive index predicate outside the CASE.
+            "scheduled" => {
+                format!("d.state='available' AND d.attempt_count=0 AND ({EFFECTIVE})='scheduled'")
             }
             "delayed" => format!("({EFFECTIVE}) IN ('scheduled','delayed')"),
             "retry_delayed" => format!("({EFFECTIVE})='delayed'"),

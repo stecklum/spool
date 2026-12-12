@@ -38,7 +38,11 @@ Assign a role to an exact OIDC issuer and subject at broker or namespace scope. 
 
 ## Pause or resume delivery
 
-Open a queue or subscription and use **Pause delivery** or **Resume delivery**. The inventory and detail view show whether each target is active. The detail view shows when a pause started, the number of deliveries ready after resume and the number stored as leased. Scheduled and retry waits display the time remaining after resume. Open a delivery to see its remaining TTL while paused.
+Open a queue or subscription and use **Pause delivery** or **Resume delivery**. The inventory and detail view show whether each target is active. The detail view shows when a pause started, the number of deliveries ready after resume and the number stored as leased.
+
+Scheduled and retry waits show how long the delivery will wait after resume. The **Scheduled** filter on a topic keeps a message visible while any subscription is still waiting for its initial schedule, even after the original time has passed. Open the message to see each delivery's remaining TTL. The initial schedule wait does not count toward TTL.
+
+**Available since** marks the start of the current uninterrupted period of availability. For work already ready when paused, this is the resume time. **Oldest ready** counts active waiting time across pauses.
 
 Anyone with Viewer access to the namespace can read delivery state. Changes require an Admin grant for the namespace or broker. The audit log records `delivery.pause` and `delivery.resume` with the actor and target. Repeating an already applied change leaves the audit log and pause start unchanged.
 
