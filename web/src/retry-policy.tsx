@@ -12,7 +12,7 @@ type Unit = keyof typeof units
 const unitNames = Object.keys(units) as Unit[]
 const unitFor = (ms: number) => unitNames.find(key => ms % units[key] === 0) ?? 'ms'
 
-function duration(ms: number) {
+export function duration(ms: number) {
   const unit = unitFor(ms)
   return (ms / units[unit]).toLocaleString() + ' ' + unit
 }
@@ -24,7 +24,9 @@ export function describePolicy(p: RetrySettings) {
 }
 
 export function Attempts({ count, limit }: { count: number; limit?: number }) {
-  return limit ? <span title="Attempts used / limit">{count} / {limit}</span> : <>{count}</>
+  if (!limit) return <>{count}</>
+  if (count > limit) return <span title="Recorded before the current limit applied">{count} (historical)</span>
+  return <span title="Attempts used / limit">{count} / {limit}</span>
 }
 
 function delayField(ms: number) {
@@ -32,10 +34,14 @@ function delayField(ms: number) {
   return { value: String(ms / units[unit]), unit }
 }
 type Delay = ReturnType<typeof delayField>
+function milliseconds({ value, unit }: Delay) {
+  const ms = Math.round(Number(value) * units[unit])
+  return ms / units[unit] === Number(value) ? ms : NaN
+}
 function DelayInput({ label, delay, change }: { label: string; delay: Delay; change: (delay: Delay) => void }) {
   const scale = units[delay.unit]
   return <div className="retry-duration">
-    <label>{label}<input type="number" min={Math.ceil(1000 / scale)} step={1} max={86400000 / scale}
+    <label>{label}<input type="number" min={1000 / scale} step="any" max={86400000 / scale}
       required value={delay.value} onChange={e => change({ ...delay, value: e.target.value })} /></label>
     <select aria-label={label + ' unit'} value={delay.unit}
       onChange={e => change({ ...delay, unit: e.target.value as Unit })}>
@@ -86,8 +92,8 @@ function Editor({ policy, resource, save, close }: {
   const [busy, setBusy] = useState(false)
   const single = Number(attempts) === 1
   const draft = reset ? defaults : {
-    initialDelayMs: single ? policy.initialDelayMs : Number(initial.value) * units[initial.unit],
-    maxDelayMs: single ? policy.maxDelayMs : Number(maximum.value) * units[maximum.unit],
+    initialDelayMs: single ? policy.initialDelayMs : milliseconds(initial),
+    maxDelayMs: single ? policy.maxDelayMs : milliseconds(maximum),
     multiplier: single ? policy.multiplier : Number(multiplier), maxAttempts: Number(attempts),
   }
   const problem = !Number.isInteger(draft.maxAttempts) || draft.maxAttempts < 1 || draft.maxAttempts > 10
@@ -95,7 +101,7 @@ function Editor({ policy, resource, save, close }: {
     : !Number.isInteger(draft.multiplier * 10) || draft.multiplier < 1 || draft.multiplier > 10
       ? 'Use a multiplier from 1 to 10 with at most one decimal place.'
       : ![draft.initialDelayMs, draft.maxDelayMs].every(ms => Number.isInteger(ms) && ms >= 1000 && ms <= 86400000)
-        ? 'Each wait must be between 1 second and 24 hours.'
+        ? 'Use whole milliseconds between 1 second and 24 hours.'
         : draft.maxDelayMs < draft.initialDelayMs ? 'Maximum delay must cover the initial delay.' : ''
 
   async function submit(event: FormEvent) {
@@ -142,16 +148,20 @@ export function RetryControl({ resource, auth }: { resource: Resource; auth: Aut
   const route = path('/resources/retry-policy', {
     kind: resource.kind, namespace: resource.namespace, name: resource.name, topic: resource.topic,
   })
-  const { data, error, loading, refreshing, refresh } = useLoad<Policy>(route)
+  const { data, error, loading, refreshing, refresh, replace } = useLoad<Policy>(route)
   const [editing, setEditing] = useState<Policy>()
   const [notice, setNotice] = useState('')
   async function save(settings?: RetrySettings) {
     if (!editing) return
     try {
-      await request(route, settings ? 'PUT' : 'DELETE', { ...settings, expectedRevision: editing.revision }, auth.csrf)
+      const saved = await request<Policy>(route, settings ? 'PUT' : 'DELETE', { ...settings, expectedRevision: editing.revision }, auth.csrf)
+      replace(saved)
       setEditing(undefined)
       setNotice('Retry policy saved for new deliveries.')
-    } finally { refresh() }
+    } catch (e) {
+      refresh()
+      throw e
+    }
   }
   return <>
     <section className="scope-banner delivery-control retry-summary" aria-label="Retry policy">
@@ -163,7 +173,7 @@ export function RetryControl({ resource, auth }: { resource: Resource; auth: Aut
         {error && <p>{error}</p>}
       </div>
       <div className="heading-actions">
-        <Refresh run={refresh} busy={loading || refreshing} />
+        <Refresh run={() => { setNotice(''); refresh() }} busy={loading || refreshing} />
         {data && !error && canAccess(auth, 'admin', resource.namespace) && <Button disabled={refreshing}
           onClick={() => { setNotice(''); setEditing(data) }}>Edit retry policy</Button>}
       </div>

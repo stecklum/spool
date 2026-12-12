@@ -40,23 +40,26 @@ fn read(
     require_delivery_target(db, namespace, target)?;
     let (kind, name, subscription) = delivery_target_params(target);
     db.query_row(
-        "SELECT revision,custom,updated_at_ms,initial_delay_ms,multiplier_tenths,max_delay_ms,max_attempts
-         FROM retry_policies WHERE namespace=?1 AND target_kind=?2 AND target_name=?3
-          AND coalesce(subscription_name,'')=coalesce(?4,'')",
-        params![namespace.as_str(),kind,name,subscription],|row| {
-            let policy = from_row(row,3)?;
+        "SELECT revision, custom, updated_at_ms, initial_delay_ms, multiplier_tenths, max_delay_ms, max_attempts
+         FROM retry_policies
+         WHERE namespace = ?1 AND target_kind = ?2 AND target_name = ?3
+           AND coalesce(subscription_name, '') = coalesce(?4, '')",
+        params![namespace.as_str(), kind, name, subscription],
+        |row| {
+            let policy = from_row(row, 3)?;
             let schedule = policy.schedule();
             Ok(PolicyView {
-                revision:row.get(0)?,
-                source:if row.get::<_,bool>(1)? {"custom"} else {"default"},
-                updated_at_ms:row.get(2)?,
-                settings:policy.snapshot(),
-                total_retry_delay_ms:schedule.iter().sum(),
-                retry_schedule_ms:schedule,
-                applies_to:"new_deliveries",
+                revision: row.get(0)?,
+                source: if row.get::<_, bool>(1)? { "custom" } else { "default" },
+                updated_at_ms: row.get(2)?,
+                settings: policy.snapshot(),
+                total_retry_delay_ms: schedule.iter().sum(),
+                retry_schedule_ms: schedule,
+                applies_to: "new_deliveries",
             })
-        }
-    ).map_err(StoreError::Read)
+        },
+    )
+    .map_err(StoreError::Read)
 }
 
 impl SqliteMessageStore {
@@ -115,7 +118,13 @@ impl SqliteMessageStore {
         audit.write(&tx)?;
         let saved = read(&tx, namespace, target)?;
         tx.commit().map_err(StoreError::Admin)?;
-        tracing::info!(action=audit.action,target_resource=%audit.target,revision=saved.revision,attempts,"Delivery retry policy changed");
+        tracing::info!(
+            action = audit.action,
+            target_resource = %audit.target,
+            revision = saved.revision,
+            attempts,
+            "Delivery retry policy changed"
+        );
         Ok(saved)
     }
 }

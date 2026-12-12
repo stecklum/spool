@@ -68,6 +68,10 @@ impl RetryPolicy {
         })
     }
 
+    pub fn max_attempts(self) -> u8 {
+        self.attempts
+    }
+
     pub fn values(self) -> (i64, u8, i64, u8) {
         (self.initial_ms, self.tenths, self.maximum_ms, self.attempts)
     }
@@ -157,7 +161,7 @@ impl RetryPolicy {
         if failed_at_unix_ms < 0 {
             return Err(RetryError::NegativeFailureTime);
         }
-        if attempt_count.get() >= u64::from(self.attempts) {
+        if attempt_count.get() >= u64::from(self.max_attempts()) {
             return Ok(FailureDecision::DeadLetter {
                 reason: DeadLetterReason::MaxAttemptsExceeded,
             });

@@ -39,7 +39,7 @@ use super::{
     health::Health,
     message::EntityName,
     operations::Statistics,
-    retry::{PolicyUpdate, RetryPolicy},
+    retry::{ATTEMPT_LIMIT, PolicyUpdate, RetryPolicy},
     store::{
         AccessGuard, StoreError,
         actor::MessageStoreHandle,
@@ -1517,7 +1517,7 @@ async fn config_get(
     Ok(Json(
         json!({"configuration":config,"deployment":state.shared.deployment,
         "monitoringFile":state.shared.config.monitoring_file(),
-        "limits":{"leaseSeconds":30,"maxAttempts":5,"brokerRequestsPerSecond":100,
+        "limits":{"leaseSeconds":30,"maxAttempts":ATTEMPT_LIMIT,"brokerRequestsPerSecond":100,
             "applicationRequestsPerSecond":20,"httpBatchSize":16,"payloadBytes":262144}}),
     ))
 }

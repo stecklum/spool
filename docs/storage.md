@@ -100,6 +100,10 @@ SDK publishes over AMQP write their short-lived receipt in the same SQLite trans
 
 Keep verified backups for upgrades. Restore from a compatible backup when reverting to a binary that cannot open the upgraded schema. [Upgrade procedure](operations.md#upgrade)
 
+### Upgrading from schema 22
+
+Migration 023 seeds the default policy for existing queues and subscriptions. Existing deliveries keep their original five-attempt limit. The migration rebuilds the attempts table and the exhausted-deliveries index in the startup transaction. Allow temporary disk space and startup time for that work. A rollback to a broker supporting only schema 22 requires a pre-upgrade backup.
+
 ### Upgrading from schema 21
 
 Back up the volume before upgrading. Migration 022 records the highest existing delivery ID and seeds only leases still in progress. Their original start time and transport remain unknown. An existing lease retains its actual attempt number even if it predates the five-attempt limit. The broker marks all pre-upgrade deliveries as partial, including those with no known attempts. New reservations are recorded immediately. Allow time for the lease scan and indexing of existing redrive links. Use the pre-upgrade backup if reverting to an older broker.
@@ -115,8 +119,6 @@ Back up the volume before starting the new broker. Migration 021 creates a disab
 Take a consistent [backup](operations.md#backup-and-restore), then start the new broker on the same volume with the same authentication configuration. Migration 020 starts existing queues and subscriptions active with zero accumulated pause time. Existing deadlines, leases, receipts and audit rows keep their values. If you need to return to a binary that supports only schema 19, restore the pre-upgrade backup into a separate volume. That backup represents the state at the time it was created.
 
 The broker records each pause or resume and its audit event in one immediate transaction. It indexes periods by target and start time, so that a late lease recovery can determine how much active time had passed when the lease expired. The indexed delivery columns `available_at_unix_ms` and `message_expires_at_unix_ms` store target-clock deadlines after this migration. Each delivery keeps the offset from its publish time. Lease deadlines, audit times and original message timestamps use wall time. A state change updates the timeline without scanning or rewriting the backlog.
-
-Migration 023 seeds the default policy for existing queues and subscriptions. Existing deliveries keep their original five-attempt limit. The migration rebuilds the attempts table and the exhausted-deliveries index in the startup transaction. Allow temporary disk space and startup time for that work. A rollback to a broker supporting only schema 22 requires a pre-upgrade backup.
 
 ## Durability and crash recovery
 
