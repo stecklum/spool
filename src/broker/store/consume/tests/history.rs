@@ -2,9 +2,11 @@ use super::*;
 use crate::broker::store::history::{Lookup, read};
 
 fn inspect(store: &mut SqliteMessageStore, id: i64) -> serde_json::Value {
-    read(&mut store.connection, "demo", Lookup::Delivery(id))
-        .unwrap()
-        .unwrap()["deliveries"][0]
+    serde_json::json!(
+        read(&mut store.connection, "demo", Lookup::Delivery(id))
+            .unwrap()
+            .unwrap()
+    )["deliveries"][0]
         .take()
 }
 
@@ -115,14 +117,14 @@ fn history_aggregates_repeated_releases_and_rolls_back_rejected_reservation() {
                 &queue,
                 1,
                 || time(100),
-                |_| Err(StoreError::DeliveryTooLarge)
+                |_| Err::<(), _>(StoreError::DeliveryTooLarge)
             )
             .is_err()
     );
     assert_eq!(inspect(&mut store, 1)["attempts"], serde_json::json!([]));
     for at in [100, 200, 300] {
         let delivery = store
-            .receive_batch_checked(transport, &ns, &queue, 1, || time(at), |_| Ok(()))
+            .receive_batch_checked(transport, &ns, &queue, 1, || time(at), Ok)
             .unwrap()
             .deliveries
             .pop()
@@ -227,28 +229,32 @@ fn history_pages_topic_deliveries_in_isolation() {
         subscription: "worker1".parse().unwrap(),
     };
     let d = store.receive(&ns, &sub).unwrap().unwrap();
-    let first = read(
-        &mut store.connection,
-        "demo",
-        Lookup::Message {
-            id: 1,
-            before: None,
-        },
-    )
-    .unwrap()
-    .unwrap();
+    let first = serde_json::json!(
+        read(
+            &mut store.connection,
+            "demo",
+            Lookup::Message {
+                id: 1,
+                before: None,
+            },
+        )
+        .unwrap()
+        .unwrap()
+    );
     assert_eq!(first["deliveries"].as_array().unwrap().len(), 10);
     assert_eq!(first["nextBefore"], "2");
-    let second = read(
-        &mut store.connection,
-        "demo",
-        Lookup::Message {
-            id: 1,
-            before: Some(2),
-        },
-    )
-    .unwrap()
-    .unwrap();
+    let second = serde_json::json!(
+        read(
+            &mut store.connection,
+            "demo",
+            Lookup::Message {
+                id: 1,
+                before: Some(2),
+            },
+        )
+        .unwrap()
+        .unwrap()
+    );
     assert_eq!(second["deliveries"][0]["deliveryId"], "1");
     assert!(second["nextBefore"].is_null());
     let reserved_id = d.id().as_u64().to_string();
@@ -275,16 +281,18 @@ fn history_pages_topic_deliveries_in_isolation() {
     ",
         )
         .unwrap();
-    let page = read(
-        &mut store.connection,
-        "demo",
-        Lookup::Message {
-            id: 1,
-            before: None,
-        },
-    )
-    .unwrap()
-    .unwrap();
+    let page = serde_json::json!(
+        read(
+            &mut store.connection,
+            "demo",
+            Lookup::Message {
+                id: 1,
+                before: None,
+            },
+        )
+        .unwrap()
+        .unwrap()
+    );
     assert_eq!(
         page["deliveries"][0]["attempts"].as_array().unwrap().len(),
         10

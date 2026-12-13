@@ -1,0 +1,8 @@
+[
+  {"settings": {"initialDelayMs": 1001, "multiplier": 1.5, "maxDelayMs": 5000, "maxAttempts": 6, "expectedRevision": 1}, "schedule": [1001, 1502, 2252, 3378, 5000]},
+  {"settings": {"initialDelayMs": 1000, "multiplier": 1, "maxDelayMs": 1000, "maxAttempts": 10, "expectedRevision": 1}, "schedule": [1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000]},
+  {"settings": {"initialDelayMs": 86400000, "multiplier": 10, "maxDelayMs": 86400000, "maxAttempts": 10, "expectedRevision": 1}, "schedule": [86400000, 86400000, 86400000, 86400000, 86400000, 86400000, 86400000, 86400000, 86400000]},
+  {"settings": {"initialDelayMs": 1000, "multiplier": 1, "maxDelayMs": 1000, "maxAttempts": 1, "expectedRevision": 1}, "schedule": []},
+  {"settings": {"initialDelayMs": 30000, "multiplier": 3, "maxDelayMs": 900000, "maxAttempts": 6, "expectedRevision": 1}, "schedule": [30000, 90000, 270000, 810000, 900000]},
+  {"settings": {"initialDelayMs": 1000, "multiplier": 2, "maxDelayMs": 8000, "maxAttempts": 5, "expectedRevision": 1}, "schedule": [1000, 2000, 4000, 8000]}
+]

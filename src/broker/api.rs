@@ -37,7 +37,7 @@ use crate::config::ApiToken;
 
 use self::{authentication::authenticate, dto::*, error::ApiError};
 use super::{
-    admin::configuration::Active,
+    configuration::Active,
     delivery::LeaseSettlement,
     health::Health,
     message::{EntityName, NewMessage, PublishTarget},
@@ -58,7 +58,7 @@ const REQUEST_SLOTS: usize = 64;
 const BODY_LIMIT: usize = 512 * 1024;
 const CONSUMER_SLOTS: usize = 8;
 const AUTHENTICATION_SLOTS: usize = 16;
-pub(super) const RECEIVE_HTTP_ROUTE: &str = "/v1/namespaces/{namespace}/receive";
+use super::metrics::RECEIVE_HTTP_ROUTE;
 const SLOW_REQUEST_THRESHOLD: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
@@ -723,7 +723,7 @@ async fn amqp_publish_receipt(
     let (target, outcome) = state
         .store
         .with_access_guard(request_access.access_guard)
-        .read_amqp_publish_receipt(identity, id)
+        .read_publish_receipt(identity, id)
         .await?
         .ok_or(ApiError::TargetNotFound)?;
     request_access

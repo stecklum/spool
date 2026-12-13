@@ -35,7 +35,7 @@ impl SqliteMessageStore {
     }
 
     #[cfg(all(unix, feature = "amqp"))]
-    pub(in crate::broker) fn publish_with_amqp_receipt(
+    pub(super) fn publish_with_receipt(
         &mut self,
         identity: &crate::broker::security::authorization::ApplicationIdentity,
         message: NewMessage,
@@ -59,7 +59,7 @@ impl SqliteMessageStore {
             .map_err(StoreError::Publish)?;
         let outcome = publish_on(&tx, namespace, &message)?;
         if let Some((identity, receipt_id)) = receipt {
-            super::amqp_receipts::save(&tx, identity, message.target(), receipt_id, &outcome)?;
+            super::receipts::save(&tx, identity, message.target(), receipt_id, &outcome)?;
         }
         #[cfg(test)]
         checkpoint(CrashPoint::BeforePublishCommit);

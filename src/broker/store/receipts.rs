@@ -63,7 +63,7 @@ pub(super) fn save(
 }
 
 impl SqliteMessageStore {
-    pub(in crate::broker) fn read_amqp_publish_receipt(
+    pub(super) fn read_publish_receipt(
         &self,
         identity: &ApplicationIdentity,
         id: Uuid,

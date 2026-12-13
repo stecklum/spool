@@ -521,6 +521,7 @@ fn automatic_retention_rolls_back_backs_off_and_counts_only_committed_work() {
         store.set_window(namespace, true, 7);
     }
     let scoped = policies(&store.connection, "", Some(r#"["other"]"#.into())).unwrap();
+    let scoped = serde_json::to_value(scoped).unwrap();
     assert_eq!(scoped["items"].as_array().unwrap().len(), 1);
     assert_eq!(scoped["items"][0]["namespace"], "other");
     store

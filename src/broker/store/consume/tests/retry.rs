@@ -1020,14 +1020,19 @@ fn retry_policy_is_frozen_per_subscription_and_redrive_gets_current_settings() {
     let crate::broker::store::administration::RedriveOutcome::Redriven(copy) = &receipts[0] else {
         panic!("redrive failed")
     };
-    let history = read(
-        &mut store.connection,
-        "demo",
-        Lookup::Delivery(copy.delivery),
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(history["deliveries"][0]["retryPolicy"], ten.snapshot());
+    let history = serde_json::json!(
+        read(
+            &mut store.connection,
+            "demo",
+            Lookup::Delivery(copy.delivery),
+        )
+        .unwrap()
+        .unwrap()
+    );
+    assert_eq!(
+        history["deliveries"][0]["retryPolicy"],
+        serde_json::json!(crate::broker::store::retry_policy::RetrySettings::from(ten))
+    );
     drop(store);
     let mut store = SqliteMessageStore::open(&dir.path().join("store.db")).unwrap();
     for attempt in 1..=10 {
@@ -1048,17 +1053,22 @@ fn retry_policy_is_frozen_per_subscription_and_redrive_gets_current_settings() {
             };
             assert_empty(&mut store, &ns, &audit, now - 1);
         } else {
-            let history = read(
-                &mut store.connection,
-                "demo",
-                Lookup::Delivery(delivery_id_to_sql(item.id()).unwrap()),
-            )
-            .unwrap()
-            .unwrap();
+            let history = serde_json::json!(
+                read(
+                    &mut store.connection,
+                    "demo",
+                    Lookup::Delivery(delivery_id_to_sql(item.id()).unwrap()),
+                )
+                .unwrap()
+                .unwrap()
+            );
             let row = &history["deliveries"][0];
             assert_eq!(row["attempts"].as_array().unwrap().len(), 10);
             assert_eq!(row["deadLetterReason"], "max_attempts");
-            assert_eq!(row["retryPolicy"], ten.snapshot());
+            assert_eq!(
+                row["retryPolicy"],
+                serde_json::json!(crate::broker::store::retry_policy::RetrySettings::from(ten))
+            );
         }
     }
 }

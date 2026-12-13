@@ -73,7 +73,13 @@ pub(crate) struct RateLimits {
 
 impl RateLimits {
     pub(crate) fn new(policy: &AuthorizationPolicy) -> Self {
-        Self::with_limits(policy, (100, 200), (20, 40), Instant::now)
+        use crate::broker::limits::{APPLICATION_REQUESTS_PER_SECOND, BROKER_REQUESTS_PER_SECOND};
+        Self::with_limits(
+            policy,
+            (BROKER_REQUESTS_PER_SECOND, 200),
+            (APPLICATION_REQUESTS_PER_SECOND, 40),
+            Instant::now,
+        )
     }
 
     pub(crate) fn with_limits(

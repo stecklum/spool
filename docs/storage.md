@@ -23,6 +23,7 @@ Persisted rows are reconstructed through validated domain types. The store check
 | [`store::api_keys`](../src/broker/store/api_keys.rs) | [Key issuance, verification, listing and revocation](#resource-and-key-storage) |
 | [`store::migrations`](../src/broker/store/migrations.rs) | [Transactional schema upgrades](#schema-migrations) |
 | [`store::retention`](../src/broker/store/retention.rs) | [Bounded pruning of complete message histories](operations.md#retention) |
+| [`store::projection`](../src/broker/store/projection.rs) | Shared delivery status and counts for inspection and monitoring |
 | [`store::statistics`](../src/broker/store/statistics.rs) | [Read-only consistent target aggregation](operations.md#target-statistics) |
 | [`actor::group_commit`](../src/broker/store/actor/group_commit.rs) | [Experimental transaction grouping in tests](#durability-and-crash-recovery) |
 

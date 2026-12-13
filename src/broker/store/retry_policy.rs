@@ -21,12 +21,33 @@ pub(super) fn from_row(row: &Row<'_>, offset: usize) -> rusqlite::Result<RetryPo
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(in crate::broker) struct RetrySettings {
+    initial_delay_ms: i64,
+    multiplier: f64,
+    max_delay_ms: i64,
+    max_attempts: u8,
+}
+
+impl From<RetryPolicy> for RetrySettings {
+    fn from(policy: RetryPolicy) -> Self {
+        let (initial_delay_ms, tenths, max_delay_ms, max_attempts) = policy.values();
+        Self {
+            initial_delay_ms,
+            multiplier: f64::from(tenths) / f64::from(crate::broker::retry::MULTIPLIER_SCALE),
+            max_delay_ms,
+            max_attempts,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(in crate::broker) struct PolicyView {
     revision: i64,
     source: &'static str,
     updated_at_ms: Option<i64>,
     #[serde(flatten)]
-    settings: serde_json::Value,
+    settings: RetrySettings,
     retry_schedule_ms: Vec<i64>,
     total_retry_delay_ms: i64,
     applies_to: &'static str,
@@ -52,7 +73,7 @@ fn read(
                 revision: row.get(0)?,
                 source: if row.get::<_, bool>(1)? { "custom" } else { "default" },
                 updated_at_ms: row.get(2)?,
-                settings: policy.snapshot(),
+                settings: policy.into(),
                 total_retry_delay_ms: schedule.iter().sum(),
                 retry_schedule_ms: schedule,
                 applies_to: "new_deliveries",
@@ -135,8 +156,8 @@ impl MessageStoreHandle {
         namespace: EntityName,
         target: DeliveryTarget,
     ) -> Result<PolicyView, StoreError> {
-        self.administer(move |store| {
-            read(&store.connection, &namespace, &target).map(|p| (p, false))
+        self.execute_on_worker("retry_policy", move |store| {
+            read(&store.connection, &namespace, &target)
         })
         .await
     }
@@ -149,10 +170,8 @@ impl MessageStoreHandle {
         expected: i64,
         actor: String,
     ) -> Result<PolicyView, StoreError> {
-        self.administer(move |store| {
-            store
-                .change_retry_policy(&namespace, &target, policy, expected, actor)
-                .map(|p| (p, false))
+        self.execute_on_worker("configure_retry", move |store| {
+            store.change_retry_policy(&namespace, &target, policy, expected, actor)
         })
         .await
     }

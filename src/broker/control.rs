@@ -13,8 +13,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
+    access::local::LocalAdmin,
     access::{Access, AccessError},
-    admin::local::LocalAdmin,
     message::EntityName,
     security::ApiKeyId,
     store::{
@@ -443,26 +443,11 @@ async fn execute(
                 action: "key.issue",
                 target: format!("{}/{}", namespace.as_str(), application.as_str()),
             };
-            let access = access.clone();
             let issued = store
-                .administer(move |store| {
-                    let allowed = access
-                        .snapshot()
-                        .authorization
-                        .identities()
-                        .any(|identity| {
-                            identity.namespace() == &namespace
-                                && identity.application() == &application
-                        });
-                    if !allowed {
-                        return Err(StoreError::Forbidden);
-                    }
-                    store
-                        .issue_api_key(&namespace, application, ttl, &audit)
-                        .map(|issued| (issued, false))
-                })
+                .issue_authorized_key(access.subscribe(), namespace, application, ttl, audit)
                 .await
-                .map_err(store_error)?;
+                .map_err(store_error)?
+                .ok_or_else(|| store_error(StoreError::Forbidden))?;
             Ok(Response::KeyIssued {
                 id: issued.info.id.to_wire_string(),
                 credential: issued.credential.to_wire_string(),
@@ -495,13 +480,10 @@ async fn list_keys(
         target: namespace.as_str().to_owned(),
     };
     let (keys, next) = store
-        .administer(move |store| {
-            let page = store.list_api_keys(&namespace, after, KEY_PAGE_SIZE)?;
-            store.audit(&audit)?;
-            Ok((page.into_parts(), false))
-        })
+        .list_api_keys_audited(namespace, after, KEY_PAGE_SIZE, audit)
         .await
-        .map_err(store_error)?;
+        .map_err(store_error)?
+        .into_parts();
     let items = keys
         .into_iter()
         .map(|key| KeyInfo {
@@ -584,11 +566,7 @@ async fn create_resource(
         ),
     };
     store
-        .administer(move |store| {
-            store
-                .resource(resource, filters, false, false, &audit)
-                .map(|()| ((), false))
-        })
+        .write_resource(resource, filters, false, audit)
         .await
         .map_err(store_error)?;
     Ok(Response::Done)
@@ -607,7 +585,9 @@ async fn history(
         .await
         .map_err(store_error)?
         .ok_or("The message or delivery does not exist in this namespace.")?;
-    Ok(Response::History { page })
+    Ok(Response::History {
+        page: serde_json::to_value(page).map_err(|_| "Cannot encode history.")?,
+    })
 }
 
 fn retention_error(error: StoreError) -> &'static str {

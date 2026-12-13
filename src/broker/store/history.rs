@@ -1,11 +1,12 @@
+use super::retry_policy::RetrySettings;
 use super::{EntityName, StoreError, actor::MessageStoreHandle};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde_json::{Value, json};
+use serde::Serialize;
 
 const _: () = assert!(crate::broker::retry::ATTEMPT_LIMIT == 10);
 
 #[derive(Clone, Copy)]
-pub(super) enum Transport {
+pub(in crate::broker) enum Transport {
     Http,
     Webhook,
     #[cfg(all(unix, feature = "amqp"))]
@@ -93,16 +94,69 @@ impl Lookup {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::broker) struct MessageHistory {
+    namespace: String,
+    message_id: String,
+    target_kind: String,
+    target: String,
+    accepted_at_ms: i64,
+    scheduled_at_ms: Option<i64>,
+    deliveries: Vec<DeliveryHistory>,
+    next_before: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DeliveryHistory {
+    delivery_id: String,
+    subscription: Option<String>,
+    state: String,
+    attempt_count: i64,
+    completed_at_ms: Option<i64>,
+    dead_letter_reason: Option<String>,
+    dead_lettered_at_ms: Option<i64>,
+    removed_at_ms: Option<i64>,
+    redriven_from: Option<RedriveLink>,
+    redriven_to: Option<RedriveLink>,
+    partial: bool,
+    retry_policy: RetrySettings,
+    attempts: Vec<Attempt>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RedriveLink {
+    message_id: String,
+    delivery_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Attempt {
+    attempt: i64,
+    started_at_ms: Option<i64>,
+    application: Option<String>,
+    transport: Option<String>,
+    lease_expires_at_ms: i64,
+    renewals: i64,
+    releases: i64,
+    last_release_ms: Option<i64>,
+    finished_at_ms: Option<i64>,
+    outcome: String,
+    failure: Option<String>,
+    retry_delay_ms: Option<i64>,
+}
+
 impl MessageStoreHandle {
     pub(in crate::broker) async fn history(
         &self,
         namespace: EntityName,
         lookup: Lookup,
-    ) -> Result<Option<Value>, StoreError> {
-        self.administer(move |store| {
-            read(&mut store.connection, namespace.as_str(), lookup)
-                .map(|page| (page, false))
-                .map_err(StoreError::Read)
+    ) -> Result<Option<MessageHistory>, StoreError> {
+        self.execute_on_worker("delivery_history", move |store| {
+            read(&mut store.connection, namespace.as_str(), lookup).map_err(StoreError::Read)
         })
         .await
     }
@@ -114,7 +168,7 @@ pub(in crate::broker) fn read(
     db: &mut Connection,
     namespace: &str,
     lookup: Lookup,
-) -> rusqlite::Result<Option<Value>> {
+) -> rusqlite::Result<Option<MessageHistory>> {
     let tx = db.transaction()?;
     let (message_id, before) = match lookup {
         Lookup::Message { id, before } => (id, before),
@@ -183,23 +237,23 @@ pub(in crate::broker) fn read(
         .map(|id| delivery(&tx, namespace, id))
         .collect::<rusqlite::Result<Vec<_>>>()?;
     tx.commit()?;
-    Ok(Some(json!({
-        "namespace": namespace,
-        "messageId": message_id.to_string(),
-        "targetKind": kind,
-        "target": target,
-        "acceptedAtMs": accepted,
-        "scheduledAtMs": scheduled,
-        "deliveries": deliveries,
-        "nextBefore": next,
-    })))
+    Ok(Some(MessageHistory {
+        namespace: namespace.to_owned(),
+        message_id: message_id.to_string(),
+        target_kind: kind,
+        target,
+        accepted_at_ms: accepted,
+        scheduled_at_ms: scheduled,
+        deliveries,
+        next_before: next,
+    }))
 }
 
-pub(in crate::broker) fn delivery(
+pub(super) fn delivery(
     tx: &Transaction<'_>,
     namespace: &str,
     id: i64,
-) -> rusqlite::Result<Value> {
+) -> rusqlite::Result<DeliveryHistory> {
     let mut query = tx.prepare_cached(
         "SELECT attempt, started_at_ms, application, transport, lease_expires_at_ms,
         renewals, releases, last_release_ms, finished_at_ms, outcome, failure, retry_delay_ms
@@ -207,20 +261,20 @@ pub(in crate::broker) fn delivery(
     )?;
     let attempts = query
         .query_map([id], |row| {
-            Ok(json!({
-                "attempt": row.get::<_, i64>(0)?,
-                "startedAtMs": row.get::<_, Option<i64>>(1)?,
-                "application": row.get::<_, Option<String>>(2)?,
-                "transport": row.get::<_, Option<String>>(3)?,
-                "leaseExpiresAtMs": row.get::<_, i64>(4)?,
-                "renewals": row.get::<_, i64>(5)?,
-                "releases": row.get::<_, i64>(6)?,
-                "lastReleaseMs": row.get::<_, Option<i64>>(7)?,
-                "finishedAtMs": row.get::<_, Option<i64>>(8)?,
-                "outcome": row.get::<_, String>(9)?,
-                "failure": row.get::<_, Option<String>>(10)?,
-                "retryDelayMs": row.get::<_, Option<i64>>(11)?,
-            }))
+            Ok(Attempt {
+                attempt: row.get(0)?,
+                started_at_ms: row.get(1)?,
+                application: row.get(2)?,
+                transport: row.get(3)?,
+                lease_expires_at_ms: row.get(4)?,
+                renewals: row.get(5)?,
+                releases: row.get(6)?,
+                last_release_ms: row.get(7)?,
+                finished_at_ms: row.get(8)?,
+                outcome: row.get(9)?,
+                failure: row.get(10)?,
+                retry_delay_ms: row.get(11)?,
+            })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     tx.prepare_cached("SELECT d.subscription_name,d.state,d.attempt_count,d.completed_at_unix_ms,
@@ -235,29 +289,19 @@ pub(in crate::broker) fn delivery(
         LEFT JOIN deliveries original ON original.id=back.source_delivery AND original.namespace=d.namespace
         WHERE d.id=?1 AND d.namespace=?2")?
         .query_row(params![id, namespace], |row| {
-            let link = |index: usize| -> rusqlite::Result<Option<Value>> {
+            let link = |index: usize| -> rusqlite::Result<Option<RedriveLink>> {
                 let Some(message) = row.get::<_, Option<i64>>(index)? else {
                     return Ok(None);
                 };
-                Ok(Some(json!({
-                    "messageId": message.to_string(),
-                    "deliveryId": row.get::<_, i64>(index + 1)?.to_string(),
-                })))
+                Ok(Some(RedriveLink {
+                    message_id:message.to_string(),delivery_id:row.get::<_,i64>(index+1)?.to_string(),
+                }))
             };
-            Ok(json!({
-                "deliveryId": id.to_string(),
-                "subscription": row.get::<_, Option<String>>(0)?,
-                "state": row.get::<_, String>(1)?,
-                "attemptCount": row.get::<_, i64>(2)?,
-                "completedAtMs": row.get::<_, Option<i64>>(3)?,
-                "deadLetterReason": row.get::<_, Option<String>>(4)?,
-                "deadLetteredAtMs": row.get::<_, Option<i64>>(5)?,
-                "removedAtMs": row.get::<_, Option<i64>>(6)?,
-                "redrivenFrom": link(7)?,
-                "redrivenTo": link(9)?,
-                "partial": row.get::<_, bool>(11)?,
-                "retryPolicy": super::retry_policy::from_row(row,12)?.snapshot(),
-                "attempts": attempts,
-            }))
+            Ok(DeliveryHistory{
+                delivery_id:id.to_string(),subscription:row.get(0)?,state:row.get(1)?,attempt_count:row.get(2)?,
+                completed_at_ms:row.get(3)?,dead_letter_reason:row.get(4)?,dead_lettered_at_ms:row.get(5)?,
+                removed_at_ms:row.get(6)?,redriven_from:link(7)?,redriven_to:link(9)?,partial:row.get(11)?,
+                retry_policy:super::retry_policy::from_row(row,12)?.into(),attempts,
+            })
         })
 }

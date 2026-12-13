@@ -1,8 +1,13 @@
-use std::time::{Duration, SystemTime};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+use tokio::sync::watch;
 
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::broker::{
+    access::Snapshot,
     message::EntityName,
     resource::Page,
     security::{ApiKey, ApiKeyId, ApiKeyIdentity, ApiKeyInfo, IssuedApiKey, SecretDigest},
@@ -33,7 +38,7 @@ impl SqliteMessageStore {
         self.create_api_key_audited(namespace, application, None)
     }
 
-    pub(in crate::broker) fn create_api_key_audited(
+    pub(super) fn create_api_key_audited(
         &mut self,
         namespace: &EntityName,
         application: EntityName,
@@ -42,7 +47,7 @@ impl SqliteMessageStore {
         self.insert_api_key(namespace, application, None, audit)
     }
 
-    pub(in crate::broker) fn issue_api_key(
+    pub(super) fn issue_api_key(
         &mut self,
         namespace: &EntityName,
         application: EntityName,
@@ -180,7 +185,7 @@ impl SqliteMessageStore {
         self.revoke_api_key_audited(namespace, id, None)
     }
 
-    pub(in crate::broker) fn revoke_api_key_audited(
+    pub(super) fn revoke_api_key_audited(
         &mut self,
         namespace: &EntityName,
         id: ApiKeyId,
@@ -313,5 +318,58 @@ impl RawApiKeyMetadata {
             revoked_at,
             expires_at,
         })
+    }
+}
+
+impl super::actor::MessageStoreHandle {
+    pub(in crate::broker) async fn create_api_key_audited(
+        &self,
+        namespace: EntityName,
+        application: EntityName,
+        audit: Audit,
+    ) -> Result<IssuedApiKey, StoreError> {
+        self.execute_on_worker("create_api_key", move |store| {
+            store.create_api_key_audited(&namespace, application, Some(&audit))
+        })
+        .await
+    }
+
+    pub(in crate::broker) async fn issue_authorized_key(
+        &self,
+        policy: watch::Receiver<Arc<Snapshot>>,
+        namespace: EntityName,
+        application: EntityName,
+        ttl: Duration,
+        audit: Audit,
+    ) -> Result<Option<IssuedApiKey>, StoreError> {
+        self.execute_on_worker("issue_api_key", move |store| {
+            if !policy
+                .borrow()
+                .authorization
+                .contains_application(&namespace, &application)
+            {
+                return Ok(None);
+            }
+            store
+                .issue_api_key(&namespace, application, ttl, &audit)
+                .map(Some)
+        })
+        .await
+    }
+
+    #[cfg(unix)]
+    pub(in crate::broker) async fn list_api_keys_audited(
+        &self,
+        namespace: EntityName,
+        after: Option<ApiKeyId>,
+        limit: usize,
+        audit: Audit,
+    ) -> Result<Page<ApiKeyInfo, ApiKeyId>, StoreError> {
+        self.execute_on_worker("list_api_keys", move |store| {
+            let page = store.list_api_keys(&namespace, after, limit)?;
+            store.audit(&audit)?;
+            Ok(page)
+        })
+        .await
     }
 }

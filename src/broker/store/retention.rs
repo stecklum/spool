@@ -1,7 +1,8 @@
 use std::time::{Duration, Instant, SystemTime};
 
 pub(super) mod automatic;
-pub(in crate::broker) use automatic::{RetentionPolicy, RetentionUpdate, policies};
+pub(super) use automatic::policies;
+pub(in crate::broker) use automatic::{RetentionPage, RetentionPolicy, RetentionUpdate};
 
 use rusqlite::{TransactionBehavior, params};
 use serde::Serialize;
@@ -41,7 +42,7 @@ pub(in crate::broker) struct PruneResult {
 }
 
 impl SqliteMessageStore {
-    pub(in crate::broker) fn prune(
+    pub(super) fn prune(
         &mut self,
         namespace: &EntityName,
         options: PruneOptions,
@@ -49,7 +50,7 @@ impl SqliteMessageStore {
         self.prune_audited(namespace, options, None)
     }
 
-    pub(in crate::broker) fn prune_audited(
+    pub(super) fn prune_audited(
         &mut self,
         namespace: &EntityName,
         options: PruneOptions,

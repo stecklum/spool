@@ -57,11 +57,18 @@ fn policy(row: &Row<'_>) -> rusqlite::Result<RetentionPolicy> {
     })
 }
 
-pub(in crate::broker) fn policies(
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::broker) struct RetentionPage {
+    items: Vec<RetentionPolicy>,
+    next_after: Option<String>,
+}
+
+pub(in crate::broker::store) fn policies(
     db: &Connection,
     after: &str,
     allowed: Option<String>,
-) -> rusqlite::Result<serde_json::Value> {
+) -> rusqlite::Result<RetentionPage> {
     let mut statement = db.prepare(&format!(
         "{SELECT} WHERE namespace > ?1 AND
         (?2 IS NULL OR namespace IN (SELECT value FROM json_each(?2))) ORDER BY namespace LIMIT 101"
@@ -71,11 +78,14 @@ pub(in crate::broker) fn policies(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let next = if items.len() > 100 {
         items.pop();
-        items.last().map(|item| &item.namespace)
+        items.last().map(|item| item.namespace.clone())
     } else {
         None
     };
-    Ok(serde_json::json!({"items":items, "nextAfter":next}))
+    Ok(RetentionPage {
+        items,
+        next_after: next,
+    })
 }
 
 fn read(db: &Connection, namespace: &EntityName) -> Result<RetentionPolicy, StoreError> {

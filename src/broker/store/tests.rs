@@ -1427,9 +1427,11 @@ fn migration_022_preserves_active_leases_without_inventing_attempts() {
             UNIX_EPOCH + Duration::from_secs(2)
         })
         .unwrap();
-    let page = history::read(&mut store.connection, "demo", history::Lookup::Delivery(1))
-        .unwrap()
-        .unwrap();
+    let page = serde_json::json!(
+        history::read(&mut store.connection, "demo", history::Lookup::Delivery(1))
+            .unwrap()
+            .unwrap()
+    );
     let d = &page["deliveries"][0];
     assert_eq!(d["partial"], true);
     assert_eq!(d["attempts"].as_array().unwrap().len(), 1);
@@ -1447,9 +1449,11 @@ fn migration_022_preserves_active_leases_without_inventing_attempts() {
             .unwrap()
             .is_none()
     );
-    let page = history::read(&mut store.connection, "demo", history::Lookup::Delivery(2))
-        .unwrap()
-        .unwrap();
+    let page = serde_json::json!(
+        history::read(&mut store.connection, "demo", history::Lookup::Delivery(2))
+            .unwrap()
+            .unwrap()
+    );
     let d = &page["deliveries"][0];
     assert_eq!(d["partial"], true);
     assert_eq!(d["deadLetterReason"], "max_attempts");
@@ -1492,13 +1496,17 @@ fn migration_023_preserves_retries_and_seeds_both_target_kinds() {
     ] {
         store.set_test_retry(&ns, &target, custom);
     }
-    let page = history::read(&mut store.connection, "demo", history::Lookup::Delivery(1))
-        .unwrap()
-        .unwrap();
+    let page = serde_json::json!(
+        history::read(&mut store.connection, "demo", history::Lookup::Delivery(1))
+            .unwrap()
+            .unwrap()
+    );
     let row = &page["deliveries"][0];
     assert_eq!(
         row["retryPolicy"],
-        crate::broker::retry::RetryPolicy::default().snapshot()
+        serde_json::json!(crate::broker::store::retry_policy::RetrySettings::from(
+            crate::broker::retry::RetryPolicy::default()
+        ))
     );
     assert_eq!(row["partial"], false);
     assert_eq!(row["attempts"][0]["releases"], 2);

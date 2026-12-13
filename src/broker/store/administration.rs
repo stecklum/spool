@@ -7,11 +7,15 @@ use crate::broker::{
     message::{EntityName, MessageHeaders, MessageMetadata, NewMessage},
     publish::{PublishOutcome, PublishReceipt},
     resource::{SubscriptionDefinition, SubscriptionKey},
+    scope::NamespaceAccess,
 };
 
 use super::{
-    SqliteMessageStore, StoreError, get_message_on, insert_message_on, message_id_from_sql,
-    message_id_to_sql, publish::insert_deliveries, system_time_to_unix_ms,
+    SqliteMessageStore, StoreError,
+    actor::{Availability, MessageStoreHandle},
+    get_message_on, insert_message_on, message_id_from_sql, message_id_to_sql,
+    publish::insert_deliveries,
+    system_time_to_unix_ms,
 };
 
 pub(in crate::broker) struct Audit {
@@ -64,11 +68,11 @@ pub(in crate::broker) struct Resource {
 }
 
 impl SqliteMessageStore {
-    pub(in crate::broker) fn audit(&self, audit: &Audit) -> Result<(), StoreError> {
+    pub(super) fn audit(&self, audit: &Audit) -> Result<(), StoreError> {
         audit.write(&self.connection)
     }
 
-    pub(in crate::broker) fn resource(
+    pub(super) fn resource(
         &mut self,
         resource: Resource,
         filters: Vec<String>,
@@ -141,7 +145,7 @@ impl SqliteMessageStore {
         Ok(())
     }
 
-    pub(in crate::broker) fn set_role(
+    pub(super) fn set_role(
         &mut self,
         issuer: &str,
         subject: &str,
@@ -168,7 +172,7 @@ impl SqliteMessageStore {
         tx.commit().map_err(StoreError::Admin)
     }
 
-    pub(in crate::broker) fn save_config(
+    pub(super) fn save_config(
         &mut self,
         expected: i64,
         document: &str,
@@ -206,7 +210,7 @@ impl SqliteMessageStore {
         Ok(next)
     }
 
-    pub(in crate::broker) fn redrive(
+    pub(super) fn redrive(
         &mut self,
         sources: &[i64],
         remove_source: bool,
@@ -420,4 +424,93 @@ fn delete_resource(tx: &Transaction<'_>, resource: &Resource) -> Result<usize, S
             tx.execute("DELETE FROM subscriptions WHERE namespace=?1 AND topic_name=?2 AND name=?3",params![ns,topic,name])
         }
     }.map_err(StoreError::Admin)
+}
+
+impl MessageStoreHandle {
+    pub(in crate::broker) async fn audit(&self, audit: Audit) -> Result<(), StoreError> {
+        self.execute_on_worker("audit", move |store| store.audit(&audit))
+            .await
+    }
+
+    pub(in crate::broker) async fn write_resource(
+        &self,
+        resource: Resource,
+        filters: Vec<String>,
+        replace: bool,
+        audit: Audit,
+    ) -> Result<(), StoreError> {
+        self.execute_on_worker("write_resource", move |store| {
+            store.resource(resource, filters, replace, false, &audit)
+        })
+        .await
+    }
+
+    pub(in crate::broker) async fn delete_resource(
+        &self,
+        resource: Resource,
+        audit: Audit,
+        policy: Option<
+            tokio::sync::watch::Receiver<std::sync::Arc<crate::broker::access::Snapshot>>,
+        >,
+    ) -> Result<(), StoreError> {
+        self.execute_on_worker("delete_resource", move |store| {
+            if policy.is_some_and(|active| active.borrow().references_resource(&resource)) {
+                return Err(StoreError::AdminConflict);
+            }
+            store.resource(resource, Vec::new(), false, true, &audit)
+        })
+        .await
+    }
+
+    pub(in crate::broker) async fn set_role(
+        &self,
+        target: (String, String),
+        role: Option<&'static str>,
+        audit: Audit,
+    ) -> Result<(), StoreError> {
+        self.execute_on_worker("set_role", move |store| {
+            store.set_role(&target.0, &target.1, role, &audit)
+        })
+        .await
+    }
+
+    pub(in crate::broker) async fn save_config(
+        &self,
+        expected: i64,
+        document: String,
+        audit: Audit,
+    ) -> Result<i64, StoreError> {
+        self.execute_on_worker("save_config", move |store| {
+            store.save_config(expected, &document, &audit)
+        })
+        .await
+    }
+
+    pub(in crate::broker) async fn redrive(
+        &self,
+        sources: Vec<i64>,
+        remove_source: bool,
+        actor: String,
+        allowed: NamespaceAccess,
+    ) -> Result<Vec<RedriveOutcome>, StoreError> {
+        let allowed = allowed.into_sql_filter();
+        self.execute_with_availability("redrive", move |store| {
+            store
+                .redrive(&sources, remove_source, &actor, allowed.as_deref())
+                .map(|(outcomes, created)| (outcomes, Availability::changed(created)))
+        })
+        .await
+    }
+
+    pub(in crate::broker) async fn prune_audited(
+        &self,
+        namespace: EntityName,
+        options: super::retention::PruneOptions,
+        audit: Audit,
+    ) -> Result<super::retention::PruneResult, StoreError> {
+        self.execute_on_worker("prune", move |store| {
+            store.prune_audited(&namespace, options, Some(&audit))
+        })
+        .await
+    }
 }

@@ -1,111 +1,22 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use crate::broker::{
-    access::{Access, DataConfig, ManagementPermission, OAuthProfile, Snapshot},
+    access::{
+        Access, ManagementPermission, OAuthProfile, Snapshot,
+        authentication::{DataAccess, token_expiry, verifier, verify_jwt},
+    },
     delivery::DeliveryTarget,
     retry::PolicyUpdate,
-    security::{
-        ApiKey, ApiKeyId, OAuth2Identity,
-        oauth2::{AccessTokenVerifier, OAuth2Error, VerifiedAccessToken},
-    },
+    security::oauth2::{AccessTokenVerifier, OAuth2Error, VerifiedAccessToken},
     store::retry_policy::PolicyView,
     store::{
         AccessGuard, StoreError,
         administration::{Audit, Resource, ResourceKind},
         delivery_pause::{DeliveryState, DeliveryStateInput},
-        history::Lookup,
+        history::{Lookup, MessageHistory},
         retention::{RetentionPolicy, RetentionUpdate},
     },
 };
 
 use super::*;
-
-#[derive(Clone)]
-pub(in crate::broker) struct DataAccess {
-    access: Access,
-    verifier: Option<Arc<AccessTokenVerifier>>,
-    keys_enabled: bool,
-}
-
-pub(in crate::broker) struct DataIdentity {
-    pub principal: Principal,
-    pub expires_at: SystemTime,
-    key_id: Option<ApiKeyId>,
-}
-
-impl DataAccess {
-    pub(in crate::broker) fn new(access: Access, config: &DataConfig) -> Result<Self, OAuth2Error> {
-        Ok(Self {
-            access,
-            verifier: config.oauth2.as_ref().map(verifier).transpose()?,
-            keys_enabled: config.api_keys.enabled,
-        })
-    }
-
-    pub(in crate::broker) fn guard(
-        &self,
-        snapshot: Arc<Snapshot>,
-        identity: &DataIdentity,
-    ) -> AccessGuard {
-        AccessGuard::new(
-            self.access.subscribe(),
-            snapshot,
-            identity.key_id,
-            Some(identity.expires_at),
-        )
-    }
-
-    pub(in crate::broker) async fn authenticate(
-        &self,
-        store: &MessageStoreHandle,
-        snapshot: &Snapshot,
-        wire: &str,
-    ) -> Result<DataIdentity, ApiError> {
-        let (principal, key_id, expiry) = if wire.starts_with("spool_k") && self.keys_enabled {
-            let key = ApiKey::try_from_wire(wire).map_err(|_| ApiError::Unauthorized)?;
-            let identity = store
-                .authenticate_api_key(key.id(), key.digest())
-                .await?
-                .ok_or(ApiError::Unauthorized)?;
-            let expiry = identity
-                .expires_at
-                .filter(|expires| *expires > SystemTime::now())
-                .ok_or(ApiError::Unauthorized)?;
-            let key_id = identity.key_id;
-            let span = tracing::Span::current();
-            span.record("auth_method", "api_key");
-            span.record("credential_id", key_id.to_wire_string());
-            (Principal::ApiKey(identity), Some(key_id), expiry)
-        } else {
-            let verifier = self.verifier.as_ref().ok_or(ApiError::Unauthorized)?;
-            let token = verify_jwt(verifier, wire).await?;
-            if snapshot.key_is_blocked(&token.issuer, &token.key_id) {
-                return Err(ApiError::InvalidAccessToken);
-            }
-            let (namespace, application) = snapshot
-                .data_identity(&token.issuer, &token.subject, &token.client_id)
-                .ok_or(ApiError::Forbidden)?;
-            let expires_at = token_expiry(token.expires_at_unix_secs)?;
-            tracing::Span::current().record("auth_method", "oauth2");
-            (
-                Principal::OAuth2(OAuth2Identity {
-                    issuer: token.issuer,
-                    subject: token.subject,
-                    client_id: token.client_id,
-                    namespace: namespace.clone(),
-                    application: application.clone(),
-                }),
-                None,
-                expires_at,
-            )
-        };
-        Ok(DataIdentity {
-            principal,
-            expires_at: expiry,
-            key_id,
-        })
-    }
-}
 
 #[derive(Clone)]
 struct ManagementAccess {
@@ -155,23 +66,13 @@ impl ManagementCaller {
     }
 }
 
-fn verifier(profile: &OAuthProfile) -> Result<Arc<AccessTokenVerifier>, OAuth2Error> {
-    AccessTokenVerifier::new(
-        profile.issuer.clone(),
-        profile.audience.clone(),
-        profile.jwks_url.clone(),
-        profile.max_token_ttl,
-    )
-    .map(Arc::new)
-}
-
 pub(in crate::broker) fn data(
     store: MessageStoreHandle,
     data: DataAccess,
     health: Health,
     shutdown: CancellationToken,
 ) -> Router {
-    let access = data.access.clone();
+    let access = data.access().clone();
     let mut state = BrokerApiState::new(store, shutdown, AuthorizationPolicy::default());
     state.health = health;
     state.amqp_instance = access.amqp_instance();
@@ -299,35 +200,12 @@ fn access_token(request: &Request) -> Result<&str, ApiError> {
         .ok_or(ApiError::Unauthorized)
 }
 
-fn token_expiry(seconds: u64) -> Result<SystemTime, ApiError> {
-    UNIX_EPOCH
-        .checked_add(Duration::from_secs(seconds))
-        .ok_or(ApiError::InvalidAccessToken)
-}
-
 fn snapshot(access: &Access) -> Result<Arc<Snapshot>, ApiError> {
     let snapshot = access.snapshot();
     if snapshot.revision == 0 {
         return Err(ApiError::BrokerUnavailable);
     }
     Ok(snapshot)
-}
-
-async fn verify_jwt(
-    verifier: &AccessTokenVerifier,
-    wire: &str,
-) -> Result<VerifiedAccessToken, ApiError> {
-    if wire.splitn(4, '.').count() != 3 {
-        return Err(ApiError::Unauthorized);
-    }
-    verifier
-        .authenticate(wire)
-        .await
-        .map_err(|error| match error {
-            OAuth2Error::InvalidToken => ApiError::InvalidAccessToken,
-            OAuth2Error::UnmappedIdentity => ApiError::Forbidden,
-            OAuth2Error::KeysUnavailable => ApiError::IdentityProviderUnavailable,
-        })
 }
 
 async fn protect_data(
@@ -348,7 +226,7 @@ async fn data_request(
     mut request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let snapshot = snapshot(&data.access)?;
+    let snapshot = snapshot(data.access())?;
     snapshot.limits.global()?;
     let _request_permit = state
         .request_slots
@@ -371,7 +249,7 @@ async fn data_request(
     if state.shutdown.is_cancelled() {
         return Err(ApiError::ShuttingDown);
     }
-    if data.access.snapshot().revision != snapshot.revision {
+    if data.access().snapshot().revision != snapshot.revision {
         return Err(ApiError::AccessChanged);
     }
 
@@ -581,7 +459,7 @@ async fn message_history(
     Extension(caller): Extension<ManagementCaller>,
     ApiPath((name, id)): ApiPath<(String, i64)>,
     ApiQuery(page): ApiQuery<HistoryPage>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<MessageHistory>, ApiError> {
     history(
         state,
         caller,
@@ -598,7 +476,7 @@ async fn delivery_history(
     State(state): State<BrokerApiState>,
     Extension(caller): Extension<ManagementCaller>,
     ApiPath((name, id)): ApiPath<(String, i64)>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<MessageHistory>, ApiError> {
     history(state, caller, name, Lookup::Delivery(id)).await
 }
 
@@ -607,7 +485,7 @@ async fn history(
     caller: ManagementCaller,
     name: String,
     lookup: Lookup,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<MessageHistory>, ApiError> {
     let namespace = parse_namespace(&name)?;
     caller.require(&namespace, ManagementPermission::HistoryRead)?;
     if !lookup.valid() {
@@ -852,11 +730,7 @@ async fn write_resource(
     audit: Audit,
 ) -> Result<(), ApiError> {
     store
-        .administer(move |store| {
-            store
-                .resource(resource, filters, false, false, &audit)
-                .map(|()| ((), true))
-        })
+        .write_resource(resource, filters, false, audit)
         .await?;
     Ok(())
 }
