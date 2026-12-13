@@ -4,7 +4,7 @@ Open `/admin/` to see broker readiness, live throughput, latency, storage pressu
 
 ## Set up operator access
 
-For a fresh local Docker installation, set the `admin` password with the one-time setup code. Open the console at `http://127.0.0.1:3001/admin/`. Use **Confirm password for security changes** before issuing or revoking a key or applying configuration if your last authentication was more than five minutes ago. [Local setup and password reset](quickstart.md#2-open-the-console)
+For a fresh local Docker installation, set the `admin` password with the one-time setup code. Open the console at `http://127.0.0.1:3001/admin/`. After five minutes, the next key issuance, revocation, configuration apply or restore prompts you to **Confirm admin password** in the dialog. Confirm the password, then submit the change again. [Local setup and password reset](quickstart.md#2-open-the-console)
 
 For a network deployment, configure the [federated profile](auth-profiles.md#federated-setup) to serve the console at a separate HTTPS management origin. Register the OIDC callback for that origin and mount the client secret read-only. Add the first administrator as a broker-scoped grant in the policy manifest and apply it with `spoolctl` over the private control socket.
 
@@ -22,7 +22,7 @@ For a native development build, run `npm --prefix web ci` and `npm --prefix web 
 | Operator | Viewer access plus audited payload viewing and download, dead-letter redrive and retention policy inspection and previews. |
 | Admin | Operator access plus resource management, subscription filters, application keys where enabled, and manual and automatic retention within the granted scope. |
 
-Assign a role to an exact OIDC issuer and subject at broker or namespace scope. Broker-wide readiness, telemetry and diagnostics require a broker-scoped role. Global configuration, console role visibility and audit history require a broker-scoped admin. Manage role assignments through the local policy. Browser sessions use HttpOnly and SameSite cookies and add the Secure flag on HTTPS origins. Mutations validate the browser origin and a session-bound CSRF token. Sessions use the configured idle and absolute timeouts and end on restart or after a policy change. Before changing keys or applying configuration, use **Sign in again for security changes** to provide fresh MFA evidence for the same account. Complete the confirmation in the new tab, then return to the original tab to continue with your draft.
+Assign a role to an exact OIDC issuer and subject at broker or namespace scope. Broker-wide readiness, telemetry and diagnostics require a broker-scoped role. Global configuration, console role visibility and audit history require a broker-scoped admin. Manage role assignments through the local policy. Browser sessions use HttpOnly and SameSite cookies and add the Secure flag on HTTPS origins. Mutations validate the browser origin and a session-bound CSRF token. Sessions use the configured idle and absolute timeouts and end on restart or after a policy change. When issuing or revoking an API key or applying or restoring configuration, the console asks for confirmation only if the broker needs [fresh authentication](auth-profiles.md#console-confirmation). Choose **Sign in again for security changes** in that dialog. Use the same account in the new tab, then return to the original tab and submit your draft again. The console never resubmits the change automatically.
 
 ## Work with resources and deliveries
 

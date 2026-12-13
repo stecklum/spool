@@ -107,6 +107,7 @@ async fn callback(
 ) -> Response {
     match complete_oidc(&state, &headers, query).await {
         Ok(response) => response,
+        Err(AdminError::Reauthenticate) => Redirect::to("/admin/?auth=assurance").into_response(),
         Err(_) => Redirect::to("/admin/?auth=failed").into_response(),
     }
 }

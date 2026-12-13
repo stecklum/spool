@@ -49,12 +49,13 @@ opentelemetry-appender-tracing = "0.33"
 toml = "1.2"
 mime = "0.3"
 bytes = "1"
-rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.23.1"
 getrandom = "0.4.3"
-sha2 = "0.10.9"
-jsonwebtoken = { version = "11.1", features = ["aws_lc_rs"] }
+hex = "0.4.3"
+sha2 = "0.11.3"
+jsonwebtoken = { version = "12.0", features = ["aws_lc_rs"] }
 argon2 = "0.6.0"
 
 [target.'cfg(unix)'.dependencies]

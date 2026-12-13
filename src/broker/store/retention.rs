@@ -211,7 +211,7 @@ fn prune_page(
             digest.update(id.to_be_bytes());
             digest.update((count as u64).to_be_bytes());
         }
-        let token = format!("{:x}", digest.finalize());
+        let token = hex::encode(digest.finalize());
         if dry_run {
             result.preview_token = Some(token);
             return Ok(result);
