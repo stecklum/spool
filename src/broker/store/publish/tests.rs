@@ -125,7 +125,7 @@ fn publishing_to_queue_creates_exactly_one_delivery() {
         ],
     );
     assert!(
-        matches!(duplicate, Err(rusqlite::Error::SqliteFailure(error, _)) if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
+        matches!(duplicate, Err(rusqlite::Error::SqliteFailure(error, _)) if error.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
     );
     let missing = message(
         PublishTarget::Queue("missing".parse().unwrap()),
@@ -194,7 +194,7 @@ fn topic_publish_creates_deliveries_only_for_matching_subscriptions() {
         ],
     );
     assert!(
-        matches!(duplicate, Err(rusqlite::Error::SqliteFailure(error, _)) if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
+        matches!(duplicate, Err(rusqlite::Error::SqliteFailure(error, _)) if error.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
     );
 
     // No target policy means the insert selects no row. The publish path
@@ -218,7 +218,7 @@ fn topic_publish_creates_deliveries_only_for_matching_subscriptions() {
         [id],
     );
     assert!(
-        matches!(missing_subscription, Err(rusqlite::Error::SqliteFailure(error, _)) if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY)
+        matches!(missing_subscription, Err(rusqlite::Error::SqliteFailure(error, _)) if error.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY)
     );
 
     let unmatched = create_topic(
@@ -241,7 +241,7 @@ fn topic_publish_creates_deliveries_only_for_matching_subscriptions() {
         ],
     );
     assert!(
-        matches!(wrong_topic, Err(rusqlite::Error::SqliteFailure(error, _)) if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY)
+        matches!(wrong_topic, Err(rusqlite::Error::SqliteFailure(error, _)) if error.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY)
     );
     assert!(matches!(
         store.publish(
@@ -616,7 +616,7 @@ fn delivery_expiration_remains_consistent() {
             params!["demo", 2, "queue", "jobs", None::<String>, 0, None::<i64>, 0],
         ),
         Err(rusqlite::Error::SqliteFailure(error, _))
-            if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
+            if error.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
     ));
     for sql in [
         "UPDATE deliveries SET message_expires_at_unix_ms=NULL WHERE message_id=3",

@@ -87,11 +87,14 @@ impl ConsumerAccess {
             } => format!("subscription:{}/{}", topic.as_str(), subscription.as_str()),
         };
         let source = format!("{}:{reference}", namespace.as_str());
-        let digest = format!("{:x}", Sha256::digest(source.as_bytes()));
+        let digest = Sha256::digest(source.as_bytes());
         // The reserved prefix and 160-bit digest fit the 64-byte application name column.
-        let application = format!("{INTERNAL_WEBHOOK_APPLICATION_PREFIX}{}", &digest[..40])
-            .parse()
-            .expect("internal webhook owner matches the entity name format");
+        let application = format!(
+            "{INTERNAL_WEBHOOK_APPLICATION_PREFIX}{}",
+            hex::encode(&digest[..20])
+        )
+        .parse()
+        .expect("internal webhook owner matches the entity name format");
         Self::Application {
             identity: ApplicationIdentity {
                 namespace: namespace.clone(),

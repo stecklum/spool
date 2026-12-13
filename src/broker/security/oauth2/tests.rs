@@ -138,7 +138,8 @@ fn oauth2_verifies_signatures_and_rejects_invalid_access_tokens() {
 
     let mut hs256 = header("key-a");
     hs256.alg = Algorithm::HS256;
-    let symmetric = encode(&hs256, &valid, &EncodingKey::from_secret(b"synthetic key")).unwrap();
+    let symmetric_key = EncodingKey::from_secret(&[0x42; 32]).unwrap();
+    let symmetric = encode(&hs256, &valid, &symmetric_key).unwrap();
     assert!(AccessToken::parse(&symmetric).is_err());
     let mut bad_header = header("key-a");
     for typ in [None, Some("JWT".into())] {

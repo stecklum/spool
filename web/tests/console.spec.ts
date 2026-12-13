@@ -535,6 +535,7 @@ test('target console navigation and security controls follow the session scope',
   await expect(page.getByText(/Last successful sample .*1 sampled targets/)).toBeVisible()
   await expect(page.getByRole('textbox', { name: 'Application authorization' })).toHaveCount(0)
   await expect(page.getByText('Disabled', { exact: true })).toBeVisible()
+  await expect(page.getByRole('link', { name: /Sign in again/ })).toHaveCount(0)
   const draft = 'targets = []'
   await page.getByLabel('Statistics monitoring').fill(draft)
   await page.getByRole('button', { name: 'Apply changes' }).click()
@@ -551,6 +552,9 @@ test('target console navigation and security controls follow the session scope',
   await result.close()
   await expect(page).toHaveURL(/#configuration$/)
   await expect(page.getByLabel('Statistics monitoring')).toHaveValue(draft)
+  await expect(confirmation.getByRole('link')).toHaveCount(0)
+  await expect(confirmation.getByRole('alert')).toHaveCount(0)
+  expect(appliedCsrf).toBeUndefined()
   await confirmation.getByRole('button', { name: 'Apply revision' }).click()
   await expect(page.getByRole('status').filter({ hasText: 'Revision 2 is active.' })).toBeVisible()
   expect(appliedCsrf).toBe('renewed-csrf')
@@ -564,6 +568,8 @@ test('target console navigation and security controls follow the session scope',
   await page.getByRole('link', { name: 'Access', exact: true }).press('Enter')
   await expect(page.getByRole('button', { name: 'Open navigation' })).toBeFocused()
 
+  await page.goto(console + '/admin/?auth=assurance')
+  await expect(page.getByText(/check the MFA policy/)).toBeVisible()
   await page.goto(console + '/admin/?auth=failed')
   await expect(page.getByRole('heading', { name: 'Sign-in could not be completed' })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Open console' })).toHaveAttribute('href', '/admin/')

@@ -125,6 +125,21 @@ test('set up a fresh container profile, use its starter queue and reset the admi
     await page.getByRole('button', { name: 'Open queue' }).click()
     await expect(page.getByRole('link', { name: 'jobs', exact: true })).toBeVisible()
     await expect(keyField).toHaveCount(0)
+    await expect(page.getByRole('button', { name: /Confirm.*password/ })).toHaveCount(0)
+    await page.getByRole('link', { name: 'Access', exact: true }).click()
+    await page.getByRole('button', { name: 'Issue key' }).click()
+    const issue = page.getByRole('dialog', { name: 'Issue API key' })
+    await issue.getByLabel('Application').fill('starter')
+    await page.route('**/admin/api/v1/keys', route => route.fulfill({
+      status: 403, json: { code: 'reauthentication_required' },
+    }), { times: 1 })
+    await issue.getByRole('button', { name: 'Issue key' }).click()
+    await issue.getByRole('button', { name: 'Confirm admin password' }).click()
+    await page.getByLabel('Admin password', { exact: true }).fill(firstPassword)
+    await page.getByRole('button', { name: 'Confirm password', exact: true }).click()
+    await expect(issue.getByRole('alert')).toHaveCount(0)
+    await expect(issue.getByLabel('Application')).toHaveValue('starter')
+    await issue.getByRole('button', { name: 'Cancel' }).click()
 
     // Close the live stream so the broker can shut down cleanly.
     await page.goto('about:blank')

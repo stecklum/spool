@@ -20,6 +20,16 @@ publish = ["queue:exports"]
 "#;
 
 #[test]
+fn webhook_lease_owner_is_stable() {
+    let target = DeliveryTarget::Queue("jobs".parse().unwrap());
+    let access = ConsumerAccess::for_webhook(&"demo".parse().unwrap(), &target);
+    assert_eq!(
+        access.lease_owner(),
+        Some("spool-internal-webhook-45b3ff09b712518503af02dee24f118c41c11e00")
+    );
+}
+
+#[test]
 fn authorization_policy_enforces_explicit_resource_permissions() {
     let key_principal = |namespace: &str, application: &str| {
         Principal::ApiKey(ApiKeyIdentity {

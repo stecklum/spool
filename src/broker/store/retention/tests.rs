@@ -63,6 +63,19 @@ fn fixture(path: &std::path::Path) -> (SqliteMessageStore, EntityName, PublishTa
     (store, namespace, target)
 }
 
+#[test]
+fn retention_preview_token_is_stable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, namespace, _) = fixture(&dir.path().join("spool.db"));
+    let preview = store
+        .prune_at(&namespace, options(true, 0, 100), clock)
+        .unwrap();
+    assert_eq!(
+        preview.preview_token.as_deref(),
+        Some("544bb34258e61784b81ac982b57efed67ed90ac2f23cbbd59a71d68e53e77c31")
+    );
+}
+
 fn add(
     store: &mut SqliteMessageStore,
     namespace: &EntityName,
