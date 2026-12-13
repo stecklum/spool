@@ -296,17 +296,8 @@ fn https_url<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Url, D::Error
 }
 
 fn parse_https(input: &str) -> Option<Url> {
-    let raw = input.strip_prefix("https://")?;
-    let authority = raw.split(['/', '?', '#']).next()?;
-    if authority.is_empty()
-        || authority.contains('@')
-        || input.contains('\\')
-        || input.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return None;
-    }
-    let url = Url::parse(input).ok()?;
-    (url.host().is_some() && url.fragment().is_none()).then_some(url)
+    input.strip_prefix("https://")?;
+    crate::broker::security::oauth2::parse_https_endpoint(input)
 }
 
 fn duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
