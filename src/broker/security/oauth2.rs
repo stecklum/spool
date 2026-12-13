@@ -23,6 +23,28 @@ pub(crate) mod tests;
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
 const MAX_TOKEN_LIFETIME: u64 = 3_600;
 
+pub(in crate::broker) fn safe_https(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+}
+
+pub(in crate::broker) fn parse_https_endpoint(value: &str) -> Option<Url> {
+    let (_, suffix) = value.split_once("://")?;
+    let authority = suffix.split(['/', '?', '#']).next()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || value.contains('\\')
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let url = Url::parse(value).ok()?;
+    safe_https(&url).then_some(url)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum OAuth2Error {
     InvalidToken,

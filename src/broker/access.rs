@@ -21,9 +21,11 @@ use super::{
     },
 };
 
+pub(super) mod authentication;
 mod config;
+pub(super) mod local;
 
-#[cfg(all(unix, feature = "experimental-amqp"))]
+#[cfg(all(unix, feature = "amqp"))]
 pub(super) use config::AmqpConfig;
 pub(crate) use config::{AccessConfig, ApiKeyConfig, DataConfig, OAuthProfile, OidcConfig};
 
@@ -86,9 +88,7 @@ impl Access {
         store: MessageStoreHandle,
         config: Arc<AccessConfig>,
     ) -> Result<Self, AccessError> {
-        let saved = store
-            .administer(|store| store.load_access_policy().map(|saved| (saved, false)))
-            .await?;
+        let saved = store.load_access_policy().await?;
         let initial = match saved {
             Some((revision, document)) => {
                 let snapshot = Snapshot::parse(revision, &document)?;
@@ -129,35 +129,54 @@ impl Access {
         document: String,
         actor: String,
     ) -> Result<i64, AccessError> {
-        let mut next = Snapshot::parse(0, &document)?;
+        let next = Snapshot::parse(0, &document)?;
         next.validate_profiles(&self.config)?;
-        let active = self.active.clone();
+        let update = PendingPolicy {
+            expected,
+            document,
+            next,
+            active: self.active.clone(),
+        };
         let audit = Audit {
             actor,
             action: "auth.policy.apply",
             target: "authentication policy".to_owned(),
         };
-        // Apply and publish from the same serialized store job. A canceled caller cannot
-        // leave committed grants out of sync with authentication in the running process.
         self.store
-            .administer(move |store| {
-                let current = active.borrow().clone();
-                if current.revision != expected {
-                    return Err(StoreError::AdminConflict);
-                }
-                next.limits = Arc::new(current.limits.reconfigured(&next.authorization));
-                let revision = store.save_access_policy(expected, &document, &next, &audit)?;
-                next.revision = revision;
-                active.send_replace(Arc::new(next));
-                tracing::info!(
-                    revision,
-                    previous_revision = expected,
-                    "Broker access policy applied"
-                );
-                Ok((revision, false))
-            })
+            .apply_access_policy(update, audit)
             .await
             .map_err(AccessError::from)
+    }
+}
+
+/// Prepared off the storage thread. Activation runs on it so that even a
+/// disconnected caller cannot leave the live policy behind the committed one.
+pub(super) struct PendingPolicy {
+    expected: i64,
+    document: String,
+    next: Snapshot,
+    active: watch::Sender<Arc<Snapshot>>,
+}
+
+impl PendingPolicy {
+    pub(super) fn commit(
+        mut self,
+        persist: impl FnOnce(i64, &str, &Snapshot) -> Result<i64, StoreError>,
+    ) -> Result<i64, StoreError> {
+        let current = self.active.borrow().clone();
+        if current.revision != self.expected {
+            return Err(StoreError::AdminConflict);
+        }
+        self.next.limits = Arc::new(current.limits.reconfigured(&self.next.authorization));
+        let revision = persist(self.expected, &self.document, &self.next)?;
+        self.next.revision = revision;
+        self.active.send_replace(Arc::new(self.next));
+        tracing::info!(
+            revision,
+            previous_revision = self.expected,
+            "Broker access policy applied"
+        );
+        Ok(revision)
     }
 }
 
@@ -167,6 +186,8 @@ pub(crate) enum ManagementPermission {
     QueueList,
     #[serde(rename = "queue:create")]
     QueueCreate,
+    #[serde(rename = "queue:pause")]
+    QueuePause,
     #[serde(rename = "topic:list")]
     TopicList,
     #[serde(rename = "topic:create")]
@@ -175,6 +196,18 @@ pub(crate) enum ManagementPermission {
     SubscriptionList,
     #[serde(rename = "subscription:create")]
     SubscriptionCreate,
+    #[serde(rename = "subscription:pause")]
+    SubscriptionPause,
+    #[serde(rename = "retry:read")]
+    RetryRead,
+    #[serde(rename = "retry:write")]
+    RetryWrite,
+    #[serde(rename = "history:read")]
+    HistoryRead,
+    #[serde(rename = "retention:read")]
+    RetentionRead,
+    #[serde(rename = "retention:write")]
+    RetentionWrite,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
@@ -257,10 +290,7 @@ impl Snapshot {
 
         for binding in raw.data_oauth_bindings {
             let identity = workload_identity(binding.issuer, binding.subject, binding.client_id)?;
-            if !authorization.identities().any(|application| {
-                application.namespace() == &binding.namespace
-                    && application.application() == &binding.application
-            }) {
+            if !authorization.contains_application(&binding.namespace, &binding.application) {
                 return Err(AccessError::Invalid(
                     "data binding references an unknown application",
                 ));

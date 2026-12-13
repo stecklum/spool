@@ -21,7 +21,7 @@ use crate::broker::{
     message::PublishTarget,
     publish::PublishOutcome,
     security::authorization::ConsumerAccess,
-    store::{StoreError, unix_ms_to_system_time},
+    store::{StoreError, history::Transport, unix_ms_to_system_time},
 };
 
 const BUDGET_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -208,12 +208,14 @@ async fn publish_messages(
 ) -> Result<(), AmqpError> {
     while let Some(Ok((mut delivery, transfer))) = link.recv().await {
         if delivery.is_remote_settled() || transfer.settled() == Some(true) {
+            context.metrics.published("rejected");
             return Err(AmqpError::not_allowed().text("publish transfers must be unsettled"));
         }
         if transfer.resume()
             || transfer.state().is_some()
             || transfer.rcv_settle_mode() == Some(ReceiverSettleMode::Second)
         {
+            context.metrics.published("rejected");
             return Err(AmqpError::not_implemented().text("unsupported publish transfer mode"));
         }
         let outcome = if !context.charge() {
@@ -226,6 +228,9 @@ async fn publish_messages(
                         Err(AmqpError::new(Condition::PreconditionFailed)
                             .text("deduplication conflict"))
                     }
+                    Err(StoreError::InvalidSchedule) => {
+                        Err(AmqpError::invalid_field().text("schedule must be in the next 30 days"))
+                    }
                     Err(StoreError::NoMatchingSubscriptions) => {
                         Err(AmqpError::not_found().text("no matching subscription"))
                     }
@@ -237,12 +242,14 @@ async fn publish_messages(
                         | StoreError::CredentialInvalid
                         | StoreError::Forbidden,
                     ) => {
+                        context.metrics.published("rejected");
                         delivery.settle(rejected(AmqpError::unauthorized_access()));
                         return Err(AmqpError::unauthorized_access());
                     }
                     Err(_) => {
                         // Dropping an unsettled receiver delivery can emit a rejection.
                         // Close the connection first when the commit outcome is unknown.
+                        context.metrics.published("unknown");
                         link.session().connection().force_close();
                         return Ok(());
                     }
@@ -250,6 +257,11 @@ async fn publish_messages(
                 Err(error) => Err(error),
             }
         };
+        context.metrics.published(if outcome.is_ok() {
+            "accepted"
+        } else {
+            "rejected"
+        });
         delivery.settle(match outcome {
             Ok(()) => DeliveryState::Accepted(Accepted {}),
             Err(error) => rejected(error),
@@ -267,14 +279,9 @@ async fn publish_on(
     receipt_id: Option<uuid::Uuid>,
 ) -> Result<PublishOutcome, StoreError> {
     if let Some(id) = receipt_id {
-        let identity = context.application.clone();
         context
             .store
-            .administer(move |store| {
-                let outcome = store.publish_with_amqp_receipt(&identity, message, id)?;
-                let wake = matches!(outcome, PublishOutcome::Created(_));
-                Ok((outcome, wake))
-            })
+            .publish_with_receipt(context.application.clone(), message, id)
             .await
     } else {
         context
@@ -309,17 +316,19 @@ async fn consume(
         // concurrent with an empty read is still observed.
         let available = context.store.availability_changed();
         let credit_updated = link.on_credit_update();
+        let maximum = link.max_message_size();
         let mut batch = tokio::select! {
             biased;
             _ = link.on_close() => return Ok(()),
-            result = context.store.receive_amqp(
-                access.clone(), namespace.clone(), target.clone(), link.max_message_size(), sdk,
+            result = context.store.receive_checked(
+                access.clone(), namespace.clone(), target.clone(), Transport::Amqp,
+                move |item| messages::prepare(item, maximum, sdk),
             ) => result.map_err(attach_error)?,
         };
         if batch.continue_recovery {
             continue;
         }
-        let Some(item) = batch.deliveries.pop() else {
+        let Some((item, prepared)) = batch.deliveries.pop() else {
             drop(settlement_budget);
             if link.drain_requested() {
                 link.finish_drain();
@@ -348,7 +357,10 @@ async fn consume(
             .duration_since(SystemTime::now())
             .map_err(|_| AmqpError::not_allowed().text("lease expired"))?;
         let deadline = Instant::now() + remaining;
-        let encoded = messages::encode(&item, sdk).map_err(attach_error)?;
+        let encoded = match prepared {
+            Some(encoded) => encoded,
+            None => messages::encode(&item, sdk).map_err(attach_error)?,
+        };
         let mut delivery = timeout_at(deadline, link.transfer(encoded).send())
             .await
             .map_err(|_| AmqpError::not_allowed().text("lease expired"))?

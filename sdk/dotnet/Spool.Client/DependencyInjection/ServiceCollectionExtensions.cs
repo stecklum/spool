@@ -3,18 +3,11 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Spool.Client.Amqp;
 using Spool.Client.Protocol;
 
 namespace Spool.Client;
-
-public sealed class SpoolOptions
-{
-    public Uri BaseAddress { get; set; } = new("http://127.0.0.1:3000");
-    public string Namespace { get; set; } = "demo";
-    public SpoolTransport Transport { get; set; } = SpoolTransport.Http;
-    public Uri? AmqpControlAddress { get; set; }
-}
 
 public static class ServiceCollectionExtensions
 {
@@ -68,14 +61,20 @@ public static class ServiceCollectionExtensions
         if (settings.Transport == SpoolTransport.Http)
         {
             services.AddSingleton<ISpoolClient>(provider =>
-                settings.HttpClient(provider, SpoolBuilder.PublisherCredential(provider)));
+                provider.CreateSpoolClient(settings, SpoolBuilder.PublisherCredential(provider)));
             services.AddSingleton(provider => new MessagePublisher(provider.GetRequiredService<ISpoolClient>()));
         }
         else
         {
             services.TryAddSingleton<AmqpTransport>(_ => new());
-            services.AddSingleton(provider => provider.GetRequiredService<AmqpTransport>()
-                .CreatePublisher(settings, SpoolBuilder.PublisherCredential(provider), provider));
+            services.AddSingleton(provider =>
+            {
+                var credential = SpoolBuilder.PublisherCredential(provider);
+                return provider.GetRequiredService<AmqpTransport>().CreatePublisher(
+                    settings, credential, provider.CreateSpoolClient(settings, credential),
+                    provider.GetRequiredService<TimeProvider>(),
+                    provider.GetService<ILogger<AmqpPublisher>>() ?? NullLogger<AmqpPublisher>.Instance);
+            });
             services.AddSingleton(provider =>
             {
                 var publisher = provider.GetRequiredService<AmqpPublisher>();
@@ -84,6 +83,11 @@ public static class ServiceCollectionExtensions
         }
         return new SpoolBuilder(services, settings);
     }
+
+    internal static SpoolClient CreateSpoolClient(this IServiceProvider provider,
+        SpoolTransportSettings settings, ICredentialProvider credentials) =>
+        new(settings.ControlAddress ?? settings.Address, settings.Namespace, credentials,
+            provider.GetRequiredService<IHttpClientFactory>(), provider.GetRequiredService<TimeProvider>());
 }
 
 public sealed class SpoolBuilder
@@ -139,44 +143,32 @@ public sealed class SpoolBuilder
         where THandler : class, IMessageHandler<TMessage>
     {
         ArgumentNullException.ThrowIfNull(target);
-        var http = _settings.Transport == SpoolTransport.Http;
-        var options = http ? new ConsumerOptions() : new()
-        {
-            MaxConcurrency = 1,
-            MaxProcessingDuration = TimeSpan.FromSeconds(25),
-            LeaseRenewalInterval = TimeSpan.Zero
-        };
-        configure?.Invoke(options);
-        if (!http && (options.MaxConcurrency != 1 || options.MaxProcessingDuration > TimeSpan.FromSeconds(25)
-            || options.LeaseRenewalInterval != TimeSpan.Zero || options.LongPollWait != TimeSpan.FromSeconds(10)
-            || options.SettlementBuffer > TimeSpan.FromSeconds(4)))
-            throw new ArgumentException("AMQP requires one delivery per consumer, at most 25 seconds of processing, "
-                + "a settlement buffer of at most 4 seconds, no lease renewal, and no HTTP poll override.", nameof(configure));
-        var selected = options.ValidatedCopy(renewal: http);
+        var selected = _settings.ConfigureConsumer(configure);
         if (selected.CredentialName is { } name && !_services.Any(service =>
             service.ServiceType == typeof(ICredentialProvider) && Equals(service.ServiceKey, name)))
             throw new InvalidOperationException("Register the named Spool worker credential before adding its consumer.");
 
         _services.TryAddScoped<THandler>();
-        _services.AddSingleton<IHostedService>(provider => new SpoolConsumerService<TMessage, THandler>(
-            (handler, token) => RunConsumerAsync(provider, target, selected, handler, token),
-            provider.GetRequiredService<IServiceScopeFactory>()));
+        _services.AddSingleton<IHostedService>(provider =>
+        {
+            var scopes = provider.GetRequiredService<IServiceScopeFactory>();
+            var time = provider.GetRequiredService<TimeProvider>();
+            if (_settings.Transport == SpoolTransport.Amqp)
+            {
+                var credential = WorkerCredential(provider, selected);
+                var consumer = provider.GetRequiredService<AmqpTransport>().CreateConsumer(
+                    _settings, credential, provider.CreateSpoolClient(_settings, credential), target, selected, time,
+                    provider.GetService<ILogger<AmqpConsumer>>() ?? NullLogger<AmqpConsumer>.Instance);
+                return new SpoolConsumerService<TMessage, THandler>(consumer.RunAsync<TMessage>, scopes);
+            }
+
+            var client = selected.CredentialName is null && provider.GetKeyedService<ICredentialProvider>(PublisherKey) is null
+                ? provider.GetRequiredService<ISpoolClient>()
+                : provider.CreateSpoolClient(_settings, WorkerCredential(provider, selected));
+            var http = new MessageConsumer(client, target, selected, time, provider.GetService<ILogger<MessageConsumer>>());
+            return new SpoolConsumerService<TMessage, THandler>((handler, token) => http.RunAsync(handler, token), scopes);
+        });
         return this;
-    }
-
-    private Task RunConsumerAsync<T>(IServiceProvider provider, DeliveryTarget target, ConsumerOptions options,
-        Func<MessageContext<T>, CancellationToken, Task> handler, CancellationToken stoppingToken)
-    {
-        if (_settings.Transport == SpoolTransport.Amqp)
-            return provider.GetRequiredService<AmqpTransport>().RunConsumerAsync(_settings,
-                WorkerCredential(provider, options), target, options, provider, handler, stoppingToken);
-
-        var client = options.CredentialName is null && provider.GetKeyedService<ICredentialProvider>(PublisherKey) is null
-            ? provider.GetRequiredService<ISpoolClient>()
-            : _settings.HttpClient(provider, WorkerCredential(provider, options));
-        var consumer = new MessageConsumer(client, target, options,
-            provider.GetRequiredService<TimeProvider>(), provider.GetService<ILogger<MessageConsumer>>());
-        return consumer.RunAsync(handler, stoppingToken);
     }
 
     private static ICredentialProvider WorkerCredential(IServiceProvider provider, ConsumerOptions options) =>

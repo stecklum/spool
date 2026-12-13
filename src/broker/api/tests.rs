@@ -854,7 +854,7 @@ async fn broker_api_abandons_deliveries_and_lists_dead_letters() {
         .parse::<i64>()
         .unwrap();
     conn.execute(
-        "UPDATE messages SET accepted_at_unix_ms = 1, expires_at_unix_ms = 1001 WHERE id = ?1",
+        "UPDATE messages SET accepted_at_unix_ms = 1, acceptance_expires_at_unix_ms = 1001 WHERE id = ?1",
         [expired_id],
     )
     .unwrap();

@@ -3,7 +3,7 @@ using Spool.Client.Protocol;
 
 namespace Spool.Client;
 
-internal sealed class LeaseCoordinator(ISpoolClient client, ConsumerOptions options, TimeProvider time, ILogger logger)
+internal sealed class LeaseCoordinator(ILeaseSettlement client, ConsumerOptions options, TimeProvider time, ILogger logger)
 {
     private static readonly TimeSpan MinRenewDelay = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan MaxRenewDelay = TimeSpan.FromSeconds(10);

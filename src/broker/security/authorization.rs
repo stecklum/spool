@@ -240,6 +240,17 @@ impl AuthorizationPolicy {
         }
     }
 
+    pub(in crate::broker) fn contains_application(
+        &self,
+        namespace: &EntityName,
+        application: &EntityName,
+    ) -> bool {
+        self.applications.contains_key(&ApplicationIdentity {
+            namespace: namespace.clone(),
+            application: application.clone(),
+        })
+    }
+
     pub(crate) fn identities(&self) -> impl Iterator<Item = &ApplicationIdentity> {
         self.applications.keys()
     }

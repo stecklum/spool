@@ -4,7 +4,9 @@ Run one broker per persistent SQLite volume. Use `/livez` to detect a stalled HT
 
 ## Operational logs
 
-The broker logs readiness transitions, startup waiting for an access policy, graceful shutdown, and stale control socket recovery. Policy and settings changes log their revision after the database commit. Queries to operational HTTP routes that take at least one second log the route template, response status and duration. Health probes and receive polls do not generate these slow-request warnings.
+The broker logs readiness transitions, startup waiting for an access policy, graceful shutdown, and stale control socket recovery. Policy and settings changes log their revision after the database commit. Queries to operational HTTP routes that take at least one second log the route template, response status and duration. Health probes, Receive polls and denied authentication or authorization requests are excluded from these slow-request warnings.
+
+The storage actor, AMQP listener and webhook adapter log the first operational failure for each component and reason. Further occurrences in the same 60-second window contribute to a summary. For example, `component=storage reason=sqlite_busy` points to SQLite contention and `component=webhook reason=http_5xx` points to a failing receiver. Expected lease, credential and policy rejections are counted at their applicable boundary. The structured warnings use fixed components and reasons, plus an occurrence count in each summary.
 
 The statistics sampler logs the first failure in a series, then reports the number of failed samples when it recovers. Use Prometheus for request and delivery counts and traces for individual successful operations. Log entries added for these events contain no message bodies, authentication values or configuration documents.
 
@@ -29,13 +31,49 @@ Use OpenTelemetry target gauges to monitor configured queues and subscriptions. 
 | Target field | What it measures |
 | --- | --- |
 | `available`, `leased`, `completed`, `deadLettered` | Counts by persisted delivery state. Dead letters removed during redrive are excluded. |
-| `ready` | Available now, before TTL expiry and below the attempt limit. |
-| `delayed` | Available after a future retry time, still within TTL and under the attempt limit. |
+| `ready` | Immediately leasable on an active target, before TTL expiry and below the attempt limit. |
+| `paused` | Whether the queue or subscription is paused. |
+| `readyAfterResume` | Deliveries that would be immediately leasable if the target resumed now. Exported as `state=ready_after_resume` on the target delivery gauge. |
+| `delayed` | Available at a future time, still within TTL and under the attempt limit. Includes scheduled deliveries and delayed retries. |
+| `scheduled` | Waiting for the original schedule with no delivery attempt yet. |
+| `retryDelayed` | Waiting for a retry under the broker's delivery policy. |
+| `oldestReadyAgeMs` | Time since the oldest currently ready delivery became eligible, measured in active target time. Null when no delivery is ready. |
 | `expiredLeases` | Persisted leased deliveries whose lease expiry passed. |
 | `ttlDue` | Available or leased deliveries awaiting TTL recovery. |
 | `oldestPendingAgeMs` | Age since original acceptance for the oldest available or leased message. Null when there is no pending delivery. |
 
-A delivery can contribute to one physical count and more than one time-based view. Use `available + leased` for the persisted backlog and track `ready` separately. Alert on age only while backlog is positive and the sample is fresh.
+A delivery can contribute to one physical count and more than one time-based view. For example, a leased delivery past both deadlines counts toward both `expiredLeases` and `ttlDue`. It matches both filters in the console, where its primary status is `ttl_due`. Use `available + leased` for the persisted backlog and track `ready` separately. Alert on pending age only while backlog is positive and the sample is fresh. For ready age, require a positive ready count and a fresh sample.
+
+## Pause and resume from the host
+
+Run these commands as an allowed operator of the private control socket. Use `--socket PATH` before the command when the socket is outside the default database location.
+
+```sh
+spoolctl queue status --namespace demo jobs
+spoolctl queue pause --namespace demo jobs
+spoolctl queue resume --namespace demo jobs
+
+spoolctl subscription status --namespace demo --topic orders audit
+spoolctl subscription pause --namespace demo --topic orders audit
+spoolctl subscription resume --namespace demo --topic orders audit
+```
+
+All three commands report `paused` and `pausedSinceMs`. Wait for existing leases to settle or expire if the goal is to take a consumer offline. Pending counts can keep growing while delivery is paused, because publishers still enqueue work. Broker readiness continues to describe broker health.
+
+## Configure retries
+
+Use the private control socket. Read the revision first and replace the example revision numbers with those returned by your broker.
+
+```sh
+spoolctl retry-policy show --namespace demo --queue jobs
+spoolctl retry-policy set --namespace demo --queue jobs --initial-delay 30s --multiplier 3 --max-delay 15m --max-attempts 6 --expected-revision 12
+spoolctl retry-policy reset --namespace demo --queue jobs --expected-revision 13
+spoolctl retry-policy show --namespace demo --topic orders --subscription audit
+```
+
+Replace `--queue jobs` with `--topic orders --subscription audit` to set or reset a subscription. Pass whole durations with `ms`, `s`, `m`, `h` or `d`. Check [limits and examples](messaging.md#retry-policies). A revision conflict requires reading the target again. The audit actions are `retry.set` and `retry.reset`.
+
+The `spool.broker.deliveries.retry_delay` histogram records scheduled delays in seconds after commit, grouped by `reason` (`abandoned` or `lease_expired`) and `target_kind`. Compare it with retry and dead-letter counts. Actual time until the next receive also depends on pauses, consumer availability and expiry.
 
 ## Telemetry and metrics
 
@@ -49,26 +87,68 @@ A delivery can contribute to one physical count and more than one time-based vie
 | `deliveries.received`, `deliveries.completed`, `deliveries.renewed`, `deliveries.abandoned` | Counter | Committed delivery and settlement transitions. A repeated lease contributes another receive. |
 | `deliveries.retries_scheduled`, `deliveries.dead_lettered`, `deliveries.lease_lost` | Counter | Scheduled retries, terminal transitions by `reason`, and rejected lease settlements. |
 | `storage.command.duration`, `storage.command.queue_wait` | Histogram in seconds | Work inside the actor and time in its queue, respectively. Queue wait excludes time acquiring a channel slot. |
+| `storage.command.failures` | Counter | Technical storage failures by command and reason, including actor unavailability. |
 | `storage.channel.used` | Gauge | Used slots in the 32-entry storage channel, including reserved capacity. |
 | `http.requests`, `http.requests.rejected` | Counter | Requests by route and status. Rejections count 4xx and 503. |
+| `http.client_rejections`, `http.server_errors` | Counter | Disjoint 4xx and 5xx totals by route and status. |
+| `http.receive.outcomes` | Counter | Handled HTTP Receive responses by `outcome=empty\|delivered\|failed`. |
 | `http.request.duration` | Histogram in seconds | HTTP elapsed time, including long polling. |
 | `webhook.attempts`, `webhook.attempt.duration` | Counter and histogram in seconds | Outbound attempts and latency by outcome. |
+| `webhook.failures` | Counter | Failed attempts by response class or technical reason. |
+| `amqp.connections.current`, `amqp.connections.active` | Gauge and UpDownCounter | Current admitted connections and the existing signed connection accounting. Present when the AMQP listener is enabled. |
+| `amqp.handshakes`, `amqp.connections.refused` | Counter | Handshake outcomes and connection or handshake-slot capacity refusals. |
+| `amqp.publish.outcomes` | Counter | Transfer outcomes `accepted\|rejected\|unknown`. An unknown outcome indicates the broker closed the connection because it could not confirm the commit result. |
 | `ready`, `statistics.fresh` | Gauge | Broker readiness, and whether an enabled sampler has a current snapshot. |
-| `target.deliveries`, `target.oldest_pending_age` | Gauge | Fresh per-target delivery counts and age in seconds. Age is omitted for an empty target. |
+| `target.deliveries`, `target.oldest_pending_age`, `target.oldest_ready_age` | Gauge | Fresh per-target delivery counts and ages in seconds. Each age is omitted when its corresponding set is empty. |
 
-Storage counters record transitions after commit. A crash between commit and recording can omit an event. Use persistent counts for current backlog and counters for throughput or failure rates. Metrics reset with the process and serve operational monitoring. The HTTP trace imports incoming W3C context and carries it into the storage span. Outbound webhooks propagate their current context to the receiver.
+The storage histograms and command spans identify AMQP publishes that create a receipt as `operation=publish_amqp_with_receipt` and receipt lookups as `operation=read_amqp_publish_receipt`. Other publishes use `operation=publish`.
+
+Storage counters record transitions after commit. A crash between commit and recording can omit an event. Use persistent counts for current backlog and counters for throughput or failure rates. Metrics reset with the process and serve operational monitoring. The HTTP trace imports incoming W3C context and carries it into the storage span. Successful empty Receive polls produce no end-to-end result span. Outbound webhooks propagate their current context to the receiver.
 
 Useful signals include sustained 429s, low readiness, a growing pending backlog, new dead letters, and sustained growth in actor queue wait. Separate long-poll latency from other API routes before interpreting HTTP tail latency.
 
+## Inspect delivery history
+
+Use the private control socket as the configured operator. Start with a message ID to inspect all destinations or look up a single delivery directly.
+
+```sh
+spoolctl message history --namespace demo --id 123
+spoolctl delivery history --namespace demo --id 4821
+```
+
+If the message response includes a non-null `nextBefore`, pass its exact value as `--before` to the next message lookup. Keep IDs as strings when processing JSON. A delivery marked `partial` predates the upgrade. History expires with the message. These reads do not reserve messages or run recovery. See [the response fields and management permission](http-api.md#delivery-history).
+
 ## Retention
 
-[`store::retention`](../src/broker/store/retention.rs) implements manual pruning. In the federated console, open **Retention** to inspect or remove eligible completed message histories. Start with **Preview**.
+Automatic retention is **off by default**, including after an upgrade. It applies to a whole namespace across queues and topic subscriptions. Before enabling it, take a backup and use the manual preview to check which histories would disappear.
 
-Select the namespace and a cutoff at least seven days before the broker's current time. An eligible message has at least one delivery, and all its deliveries completed by the cutoff. The operation retains active deliveries, dead letters, messages with a deduplication key and messages referenced by a deduplication record.
+Both paths use the [same eligibility check](../src/broker/store/retention.rs). A message needs at least one delivery. Every delivery must have completed by the cutoff, at least seven full days ago. Open, scheduled, leased and dead-lettered deliveries protect the whole fan-out. A deduplication key or a matching deduplication record protects the message indefinitely. Pausing delivery leaves completed history subject to its usual retention window.
 
-Each operation scans up to 100 message IDs and can remove at most 1,000 deliveries. It removes the complete eligible fan-out and its message in the same transaction. Oversized fan-outs are skipped and counted. If a valid fan-out would exceed the remaining budget, the next page can resume before that message. Use **Preview next page** to continue with the same cutoff.
+Each transaction scans at most 100 messages and deletes at most 1,000 deliveries. It removes the entire eligible fan-out together with its message. A fan-out over 1,000 is skipped and counted. A smaller fan-out that exceeds the remaining budget is reconsidered on the next page. SQLite can reuse freed pages. SPOOL does not run `VACUUM` automatically. Monitor volume usage separately because protected histories can still grow.
 
-The preview shows scanned messages, eligible messages and deliveries, and skipped oversized fan-outs. Review the counts and select **Apply prune** to delete eligible entries. The broker checks eligibility again and reports the number of deleted messages and deliveries. SQLite can reuse the freed space.
+### Automatic cleanup
+
+In **Retention → Automatic retention**, select **Configure** for the namespace, choose **Enabled**, enter the number of days and confirm the permanent deletion. The suggested window is 30 days. For a private control socket, the equivalent commands below enable a 30-day window.
+
+```sh
+spoolctl retention status --namespace demo
+spoolctl retention enable --namespace demo --days 30
+spoolctl retention status --namespace demo
+```
+
+Run `spoolctl retention disable --namespace demo` to stop future batches. Disabling waits behind any transaction already executing. It cannot undo committed deletions. The [management API](http-api.md#administration-endpoints) also supports reading and updating the policy. Policy changes and their audit records commit together.
+
+The worker processes at most one batch per second across the broker, giving waiting namespaces a turn before continuing a scan. It skips work when at least half the storage channel is occupied. Every pass fixes the cutoff and highest message ID at its start. The cursor and deletions commit together, so a restart resumes the same pass. Enabling cleanup or changing the window starts a new pass behind already waiting namespaces. Each completed pass waits 15 minutes before becoming eligible again. The window is a minimum age, and a busy broker can retain data longer.
+
+Read `lastScanMs` for the latest complete pass, `lastDeletionMs` for the latest removal, and `cutoffMs` for an active scan. Times are Unix milliseconds. `scanned` and `oversized` describe the current or most recent pass. `deletedMessages` and `deletedDeliveries` count automatic deletions across passes. On failure check `lastError` and `nextRunMs`. The failed page rolls back and retries with a delay from two seconds up to five minutes. If the broker cannot save the error, check the scheduler warning and storage health. A skipped tick preserves the scheduler retry delay. A successful storage check clears it.
+
+OpenTelemetry exports `spool.broker.retention.enabled_namespaces` and the following instruments under `spool.broker.retention.` with `mode=automatic|manual|preview`. The counters are `messages.scanned`, `messages.deleted`, `deliveries.deleted`, `batches` and `failures`. The `batch.duration` histogram uses seconds. A preview contributes no deletions. Use the persisted status for namespace details.
+
+### Manual cleanup
+
+Open **Retention → Prune a namespace**, select a cutoff at least seven days before the broker's current time and choose **Preview**. Review eligible messages, deliveries and skipped oversized fan-outs. **Preview next page** advances the cursor with the same cutoff. **Apply prune** rechecks eligibility in the deletion transaction. If an automatic pass or another operator changes which messages would be deleted, the entire request fails with HTTP 409. Run **Preview** again and review the new counts before confirming.
+
+The console sends the returned `previewToken` with the unchanged namespace, cutoff, cursor and scan limit when applying a page. Manual requests with `dryRun: false` require this token. A missing token returns HTTP 400. Each page needs its own preview.
 
 ## Backup and restore
 
@@ -76,7 +156,7 @@ Use SQLite's online backup API to take a live, consistent copy. For example, wit
 
 Run `PRAGMA integrity_check;` and `PRAGMA foreign_key_check;` against the backup. Expect `ok` and zero result rows respectively. Keep the deployment TOML, identity-provider credentials and TLS settings securely alongside your recovery procedure. Database backups contain payloads and credential digests.
 
-Restore into a new data directory with ownership writable by the broker user. Start a compatible broker with a different endpoint and check readiness, messages, credentials, lease recovery and application permissions. A database restore brings back the database's state at the backup point, including older key-revocation status. Reconcile security changes and missing business operations before exposing the recovered instance. A rewind can also allow IDs allocated after the backup to reappear. Account for this if external inboxes or webhook receivers key on delivery IDs.
+Restore into a new data directory with ownership writable by the broker user. Start a compatible broker with a different endpoint and check readiness, messages, credentials, lease recovery and application permissions. A database restore brings back the database's state at the backup point, including older key-revocation status. A restore also brings back enabled retention policies and saved cursors. They can resume as soon as the broker starts. Keep the original backup intact and reconcile retention, security changes and missing business operations before exposing the recovered instance. A rewind can also allow IDs allocated after the backup to reappear. Account for this if external inboxes or webhook receivers key on delivery IDs.
 
 ## Upgrade
 

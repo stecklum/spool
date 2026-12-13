@@ -103,3 +103,20 @@ fn otel_logs_are_correlated_with_active_trace() {
         .shutdown()
         .expect("failed to shut down traces");
 }
+
+#[test]
+fn local_capture_follows_the_active_subscriber() {
+    let first = Arc::<Signals>::default();
+    let second = Arc::<Signals>::default();
+    let subscriber = |signals: &Arc<Signals>| {
+        tracing_subscriber::registry().with(Some(InstalledCapture(Arc::downgrade(signals))))
+    };
+    let capture = || installed(Export::Off).signals;
+    tracing::subscriber::with_default(subscriber(&first), || {
+        assert!(Arc::ptr_eq(&capture(), &first));
+        tracing::subscriber::with_default(subscriber(&second), || {
+            assert!(Arc::ptr_eq(&capture(), &second));
+        });
+        assert!(Arc::ptr_eq(&capture(), &first));
+    });
+}

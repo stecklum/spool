@@ -2,9 +2,9 @@
 
 ## Supported releases
 
-Check [GitHub Releases](https://github.com/stecklum/spool/releases) for the latest published SPOOL version. The current stable release and the latest active release candidate are the versions to use when checking whether a vulnerability is still present. During the prerelease phase, use the latest published release candidate. Older releases and superseded candidates may require an upgrade to receive a fix.
+Check the latest stable SPOOL release when testing whether a vulnerability is still present. If the affected feature is available in an active release candidate, include that version in the report. Older versions may require an upgrade to receive a fix. [GitHub Releases](https://github.com/stecklum/spool/releases)
 
-Reports are welcome for the broker, container image, administration console, and .NET packages, including the experimental AMQP features. Include the affected version even if you have only reproduced the issue on an older release.
+Reports are welcome for the broker, including HTTP and AMQP, the container image, the administration console, and the .NET SDK. Include the affected version even if you have only reproduced the issue on an older release.
 
 ## Reporting a vulnerability
 

@@ -29,7 +29,8 @@ A subscription accepts 1–32 unique filters of up to 128 bytes each. An exact f
 | Headers | Up to 32 pairs, with a combined name and value budget of 8 KiB. Names use lowercase letters, digits, underscore or hyphen and are 1–64 bytes. Values are up to 1,024 bytes with no control characters. Duplicate names and reserved `authorization`, `cookie`, `set-cookie`, `traceparent` and `tracestate` names are rejected. |
 | Correlation ID | Optional 1–128 printable ASCII bytes. Use it to correlate a message with an application operation. |
 | Deduplication key | Optional 1–128 ASCII letters, digits, dots, underscores or hyphens. Reuse it for retries of one logical publish. |
-| Time to live | Optional 1,000–604,800,000 milliseconds. The expiry is based on the broker's acceptance time. |
+| Scheduled delivery | Optional Unix timestamp in milliseconds. A new message can be scheduled in the next 30 days. |
+| Time to live | Optional 1,000–604,800,000 milliseconds. It starts at the scheduled time or at acceptance for immediate messages. |
 
 The name `spool-deduplication-key` is reserved for AMQP protocol metadata. Use the dedicated deduplication field when publishing over HTTP or through an SDK.
 
@@ -39,9 +40,23 @@ A received message has the original publish target, payload, headers and accepta
 
 [`broker::publish`](../src/broker/publish.rs) models the publish outcome and receipt. The store commits the message, fan-out and any deduplication link together. A fresh publish returns `created`. A replay under the same namespace, target kind, target name and key returns `existing` with the original ID, acceptance time and delivery count if the content matches.
 
-Content comparison includes subject, MIME type, payload bytes, headers, correlation ID and TTL. A different value under the same key returns `deduplication_conflict`. Replaying an accepted message preserves its original expiry and fan-out. Assign a new key to intentional new work.
+Content comparison includes subject, MIME type, payload bytes, headers, correlation ID, TTL and the scheduled time. A different value under the same key returns `deduplication_conflict`. Replaying an accepted message preserves its original expiry and fan-out. Assign a new key to intentional new work.
 
 An application can lose the response after the broker commits a publish. A producer with a deduplication key can repeat the identical operation to recover the receipt. An outbox can persist the payload and key together with the producer's business transaction.
+
+## Schedule a delivery
+
+The broker commits the message and its fan-out at publish time. The receipt confirms that storage commit. The first reservation can occur at or after the scheduled time. If the broker is offline when the schedule becomes due, the persisted delivery becomes available after restart, subject to its expiry. An accepted message can be replayed with the same schedule and deduplication key after its scheduled time has passed.
+
+The schedule applies to the first delivery attempt. Each subsequent retry uses the regular backoff. A dead-letter redrive has immediate availability and a fresh TTL duration.
+
+## Pause delivery
+
+Pause a queue or a single subscription to stop new delivery leases. HTTP receives, AMQP links and webhook workers all observe the same target state. Publishing and topic fan-out continue. A topic can have both active and paused subscriptions. An empty HTTP poll behaves normally, and a waiting consumer can receive as soon as the target resumes and has eligible work.
+
+Schedule, retry and TTL timers measure active time for each target. They freeze during a pause, even for leased deliveries. Publishing a scheduled message to a paused target preserves the interval from acceptance to the requested schedule. TTL begins when the delivery first becomes available. The original message timestamps and deduplication receipt still describe the publish.
+
+Existing leases keep their wall-clock deadline. A consumer can complete, renew or abandon a lease while it remains valid. An expired lease can return to the backlog while paused. A failure during the pause starts its full retry wait after resume. Exhausted attempts still dead-letter, and TTL already due when the target paused remains due. Resume preserves the remaining times and works across broker restarts.
 
 ## Delivery lifecycle
 
@@ -62,8 +77,25 @@ stateDiagram-v2
 - **Complete** confirms processing and clears the token and owner. Completed deliveries cannot be received again. Batch complete commits the valid entries together and reports individual lost leases in the input order.
 - **Renew** retains the token and extends eligibility to settle, subject to the 30-second window measured from renewal and to the message's expiry.
 - **Abandon** ends the current lease and schedules retry or terminal failure. When a lease expires, the retry delay is measured from the lease expiry. For explicit abandon it is measured from the failure operation.
-- **Retry** delays after attempts 1–4 are 1, 2, 4 and 8 seconds. On the fifth failed attempt the delivery can become a dead letter with reason `max_attempts`. TTL wins when it is reached during recovery and produces `ttl_expired`.
+- **Retry** follows the [policy saved with the delivery](#retry-policies). Failure on the last allowed attempt sends the delivery to dead letters with reason `max_attempts`. TTL wins when it is reached during recovery and produces `ttl_expired`.
 
 Recovery is scoped to the target and happens as part of the store's receive path. An expired lease can therefore still appear in the persisted leased count before recovery. Within a target, available deliveries are selected by availability time and then delivery ID. Retry and competing workers can change completion order.
 
 SPOOL supports at-least-once processing within the broker's lease, retry and TTL rules. A consumer that writes to another system should use an inbox or other idempotent write keyed by the delivery or a stable business ID. If completion returns an unknown outcome, the handler may run again. [Crash and recovery behavior](storage.md#durability-and-crash-recovery)
+
+## Retry policies
+
+A queue or subscription owns its retry policy. For example, an email service can wait for its provider to recover while a subscription storing the same event locally retries quickly. The default allows five attempts with waits of 1, 2, 4 and 8 seconds.
+
+| Setting | Range | Default |
+| --- | --- | --- |
+| Initial delay | 1 second to 24 hours, whole milliseconds | 1 second |
+| Multiplier | 1 to 10, at most one decimal place | 2 |
+| Maximum delay | Initial delay to 24 hours | 8 seconds |
+| Attempts including the first | 1 to 10 | 5 |
+
+After failed attempt `n`, the broker waits `min(maxDelayMs, initialDelayMs × multiplier^(n−1))`. It rounds once to the nearest millisecond, with ties rounded up. A multiplier of 1 gives a fixed delay. One attempt disables retries. The 24-hour limit applies to each wait. The sum of waits excludes processing, leases and pauses. TTL can expire first.
+
+Each new delivery stores its own settings in the publish transaction, even if scheduled or paused. A topic can therefore have a different schedule for every matching subscription. Changing or resetting a policy leaves the backlog, active leases, pending retries and dead letters unchanged. Repeating a deduplicated publish returns the original receipt. Redrive creates a delivery under the current target policy.
+
+HTTP Abandon, AMQP Rejected, webhook failures and lease expiry use the same policy. AMQP Released returns the attempt for reuse. SDK retries for communication failures are separate. Use the [console](admin.md#retry-policies), [management API](http-api.md#retry-policies) or [control socket](operations.md#configure-retries) to change a policy.

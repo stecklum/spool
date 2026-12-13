@@ -1,8 +1,22 @@
+use super::Console;
+use super::session::{Identity, Role, Settings};
+use crate::broker::access::Access;
+use crate::broker::configuration::{self, Configuration, Document};
+use crate::broker::health::Health;
+use crate::broker::now_ms;
+use crate::broker::scope::Scope;
+use crate::broker::store::inspect::Reader;
+use crate::config::ApiToken;
+use axum::http::{HeaderMap, StatusCode, header};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
 use reqwest::{Client, Method, Response};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use super::*;
+use super::Deployment;
 use crate::{
     broker::{api, operations::Statistics, store::actor::start_message_store},
     test_support::TestServer,
@@ -89,8 +103,9 @@ async fn administration_roles_inspection_redrive_and_revisions() {
         Deployment {
             bind_address: address.to_string(),
             database: path.clone(),
-            telemetry: "off".into(),
+            telemetry: Default::default(),
             version: env!("CARGO_PKG_VERSION"),
+            amqp_enabled: false,
         },
     )
     .await
@@ -102,7 +117,7 @@ async fn administration_roles_inspection_redrive_and_revisions() {
         stop.clone(),
         health,
         Statistics::default(),
-        configuration.active.subscribe(),
+        configuration.subscribe(),
     )))
     .await;
     let client = Client::builder()
@@ -196,6 +211,27 @@ async fn administration_roles_inspection_redrive_and_revisions() {
             response.text().await.unwrap()
         );
     }
+    let retry = "/admin/api/v1/resources/retry-policy?kind=subscription&namespace=demo&topic=events&name=one";
+    let settings = json!({"initialDelayMs":1500, "maxDelayMs":8500, "multiplier":1.5, "maxAttempts":10, "expectedRevision":1});
+    for (method, body) in [
+        (Method::PUT, settings.clone()),
+        (Method::DELETE, json!({"expectedRevision":1})),
+    ] {
+        assert_eq!(
+            call(
+                &client,
+                &recovery,
+                method,
+                retry,
+                Some(&admin),
+                None,
+                Some(body)
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
     let publish_body = json!({"subject":"jobs.requested","target":{"kind":"topic","name":"events"},
         "contentType":"text/plain","payloadBase64":"ZGVtbw==","deduplicationKey":"original"});
     let publish_url = public.endpoint.join("/v1/namespaces/demo/publish").unwrap();
@@ -213,6 +249,7 @@ async fn administration_roles_inspection_redrive_and_revisions() {
         issuer: "https://issuer.example/".into(),
         subject: "viewer-1".into(),
         authenticated_at: None,
+        local_generation: None,
     };
     let key = (identity.issuer.clone(), identity.subject.clone());
     console
@@ -230,6 +267,50 @@ async fn administration_roles_inspection_redrive_and_revisions() {
         .next()
         .unwrap()
         .to_owned();
+    let session_info = json_body(
+        call(
+            &client,
+            &public,
+            Method::GET,
+            "/admin/api/v1/session",
+            Some(&viewer),
+            None,
+            None,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    let read_csrf = session_info["csrf"].as_str().unwrap();
+    let policy = json_body(
+        call(
+            &client,
+            &public,
+            Method::GET,
+            retry,
+            Some(&viewer),
+            None,
+            None,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(policy["maxAttempts"], 5);
+    assert_eq!(
+        call(
+            &client,
+            &public,
+            Method::PUT,
+            retry,
+            Some(&viewer),
+            Some(read_csrf),
+            Some(settings)
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
     let list = json_body(call(&client, &public, Method::GET,
         &format!("/admin/api/v1/messages?namespace=demo&kind=topic&name=events&state=ready&id={id}&limit=1"),
         Some(&viewer), None, None).await, StatusCode::OK).await;
@@ -288,6 +369,20 @@ async fn administration_roles_inspection_redrive_and_revisions() {
         .write()
         .unwrap()
         .insert(key.clone(), Role::Operator);
+    assert_eq!(
+        call(
+            &client,
+            &public,
+            Method::DELETE,
+            retry,
+            Some(&viewer),
+            Some(read_csrf),
+            Some(json!({"expectedRevision":policy["revision"]}))
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
     let data = json_body(
         call(
             &client,
@@ -479,12 +574,19 @@ async fn administration_roles_inspection_redrive_and_revisions() {
         let dead_letters = json_body(response, StatusCode::OK).await;
         assert_eq!(dead_letters["deadLetters"], json!([]));
         assert_eq!(
-            db.query_row(
-                include_str!("../store/scripts/select_target_statistics.sql"),
-                rusqlite::params!["demo", "topic", "events", sub, 2000],
-                |row| row.get::<_, i64>(6)
-            )
-            .unwrap(),
+            json!(
+                Reader::new(path.clone())
+                    .target(Scope {
+                        namespace: Some("demo".into()),
+                        kind: Some("subscription".into()),
+                        name: Some("events".into()),
+                        subscription: Some(sub.into()),
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .counts
+            )["deadLettered"],
             0
         );
     }
@@ -694,13 +796,15 @@ namespace = "demo"
         store.clone(),
         configuration.clone(),
         policy.clone(),
+        None,
         Health::default(),
         stop.clone(),
         Deployment {
             bind_address: "127.0.0.1:3001".into(),
             database,
-            telemetry: "off".into(),
+            telemetry: Default::default(),
             version: env!("CARGO_PKG_VERSION"),
+            amqp_enabled: false,
         },
     )
     .await
@@ -713,6 +817,7 @@ namespace = "demo"
                 issuer: "https://issuer.example/".into(),
                 subject: "operator".into(),
                 authenticated_at: Some((now_ms() / 1000) as u64),
+                local_generation: None,
             },
             false,
             true,
@@ -729,6 +834,22 @@ namespace = "demo"
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
+    let callback = call(
+        &Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+        &server,
+        Method::GET,
+        "/admin/api/v1/session/callback?error=access_denied",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(callback.status(), StatusCode::SEE_OTHER);
+    assert_eq!(callback.headers()[header::LOCATION], "/admin/?auth=failed");
+
     let namespaces = "/admin/api/v1/resources?kind=namespace";
     let items = json_body(
         call(
@@ -749,6 +870,27 @@ namespace = "demo"
     assert!(items["items"][0].get("counts").is_none());
     assert!(items["sampledAtMs"].is_null());
 
+    for (ns, name, status) in [
+        ("demo", "jobs-000", StatusCode::OK),
+        ("private", "jobs", StatusCode::FORBIDDEN),
+    ] {
+        let path =
+            format!("/admin/api/v1/resources/retry-policy?kind=queue&namespace={ns}&name={name}");
+        assert_eq!(
+            call(
+                &client,
+                &server,
+                Method::GET,
+                &path,
+                Some(&session),
+                None,
+                None
+            )
+            .await
+            .status(),
+            status
+        );
+    }
     let queues = "/admin/api/v1/resources?kind=queue&counts=true";
     for (route, start, end, next) in [
         (queues, 0, 100, json!("demo/jobs-099")),
@@ -782,11 +924,53 @@ namespace = "demo"
                 *row,
                 json!({
                     "kind": "queue", "namespace": "demo", "name": format!("jobs-{index:03}"),
-                    "topic": null, "filters": [], "counts": { "pending": 0, "deadLettered": 0 }
+                    "topic": null, "filters": [], "counts": { "pending": 0, "deadLettered": 0 },
+                    "deliveryState": { "paused": false, "pausedSinceMs": null }
                 })
             );
         }
     }
+    for (namespace, queue) in [("demo", "jobs-000"), ("private", "jobs")] {
+        use crate::broker::message::{MessageHeaders, MessageMetadata, NewMessage, PublishTarget};
+        let metadata = MessageMetadata::try_new(
+            MessageHeaders::try_from_entries(Vec::new()).unwrap(),
+            None,
+            None,
+        )
+        .unwrap();
+        let publication = NewMessage::try_new(
+            PublishTarget::Queue(queue.parse().unwrap()),
+            "job.scheduled".parse().unwrap(),
+            "text/plain".parse().unwrap(),
+            bytes::Bytes::from_static(b"job"),
+            metadata,
+        )
+        .unwrap()
+        .with_schedule(now_ms() + 60_000);
+        store
+            .publish(namespace.parse().unwrap(), publication)
+            .await
+            .unwrap();
+    }
+    let scheduled = json_body(
+        call(
+            &client,
+            &server,
+            Method::GET,
+            "/admin/api/v1/messages?state=scheduled",
+            Some(&session),
+            None,
+            None,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(scheduled["items"].as_array().unwrap().len(), 1);
+    assert_eq!(scheduled["items"][0]["namespace"], "demo");
+    assert_eq!(scheduled["items"][0]["status"], "scheduled");
+    assert!(scheduled["items"][0]["scheduledAtMs"].is_i64());
+
     let session_info = json_body(
         call(
             &client,
@@ -808,11 +992,12 @@ namespace = "demo"
     assert!(session_info["brokerRole"].is_null());
     for route in [
         "/admin/api/v1/resources?kind=queue&namespace=private&counts=true",
-        "/admin/api/v1/messages?namespace=private",
+        "/admin/api/v1/messages?namespace=private&state=scheduled",
+        "/admin/api/v1/keys?namespace=demo",
         "/admin/api/v1/telemetry/live?namespace=private",
         "/admin/api/v1/telemetry/history",
         "/admin/api/v1/telemetry/history?minutes=15&aggregation=overview",
-        "/admin/api/v1/telemetry/diagnostics?kind=log",
+        "/admin/api/v1/telemetry/diagnostics?kind=log&component=storage&fromMs=1&toMs=2",
     ] {
         let response = call(
             &client,

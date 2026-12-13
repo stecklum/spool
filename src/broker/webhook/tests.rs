@@ -16,6 +16,7 @@ use tokio::{
 use crate::{
     broker::{
         message::{MessageHeaders, MessageId, MessageMetadata, NewMessage, PublishTarget},
+        metrics::BrokerMetrics,
         publish::PublishOutcome,
         resource::{EntityKey, SubscriptionDefinition, SubscriptionKey},
         retry::DeadLetterReason,
@@ -281,6 +282,29 @@ async fn webhook_delivers_original_payload_and_completes_delivery() {
         .await;
     let adapter = fixture.adapter(&server.endpoint, WebhookSettings::default());
     let delivery_id = fixture.state(message_id).id;
+    fixture
+        .store
+        .set_delivery_state(
+            fixture.namespace.clone(),
+            fixture.target.clone(),
+            true,
+            "test".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(adapter.process_once().await.unwrap(), 0);
+    assert!(received.try_recv().is_err());
+    fixture.assert_delivery(message_id, "available", 0);
+    fixture
+        .store
+        .set_delivery_state(
+            fixture.namespace.clone(),
+            fixture.target.clone(),
+            false,
+            "test".into(),
+        )
+        .await
+        .unwrap();
     assert_eq!(adapter.process_once().await.unwrap(), 1);
 
     let (method, headers, body) = next_request(&mut received).await;
@@ -311,6 +335,15 @@ async fn webhook_delivers_original_payload_and_completes_delivery() {
     }
     let state = fixture.assert_delivery(message_id, "completed", 1);
     assert_eq!(state.id, delivery_id);
+    let transport: String = fixture
+        .connection()
+        .query_row(
+            "SELECT transport FROM delivery_attempts WHERE delivery_id=?1 AND attempt=1",
+            [delivery_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(transport, "webhook");
     assert!(
         fixture
             .store
@@ -408,7 +441,17 @@ consume = ["queue:integrations"]
 
 #[tokio::test]
 async fn webhook_retries_failed_requests_with_stable_delivery_identity() {
+    use opentelemetry::metrics::MeterProvider;
+    use opentelemetry_sdk::metrics::{
+        InMemoryMetricExporter, SdkMeterProvider,
+        data::{AggregatedMetrics, MetricData},
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let exporter = InMemoryMetricExporter::default();
+    let provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(exporter.clone())
+        .build();
 
     let fixture = Fixture::start().await;
     let (sent, mut received) = mpsc::unbounded_channel();
@@ -429,7 +472,8 @@ async fn webhook_retries_failed_requests_with_stable_delivery_identity() {
         }),
     ))
     .await;
-    let adapter = fixture.adapter(&server.endpoint, WebhookSettings::default());
+    let mut adapter = fixture.adapter(&server.endpoint, WebhookSettings::default());
+    adapter.metrics = BrokerMetrics::new(&provider.meter("spool.broker"));
     let message_id = fixture.publish("delivery.busy", b"retry", None).await;
 
     let before = unix_ms(SystemTime::now());
@@ -459,6 +503,27 @@ async fn webhook_retries_failed_requests_with_stable_delivery_identity() {
         fixture.assert_delivery(message_id, "completed", 2).id,
         retry.id
     );
+
+    provider.force_flush().unwrap();
+    let exported = exporter.get_finished_metrics().unwrap();
+    let metric = exported
+        .iter()
+        .flat_map(|r| r.scope_metrics())
+        .flat_map(|s| s.metrics())
+        .find(|m| m.name() == "spool.broker.webhook.failures")
+        .unwrap();
+    let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+        panic!("expected webhook failure counter");
+    };
+    let point = sum.data_points().next().unwrap();
+    assert_eq!(sum.data_points().count(), 1);
+    assert_eq!(point.value(), 1);
+    assert!(
+        point
+            .attributes()
+            .any(|a| a.key.as_str() == "reason" && a.value.as_str() == "http_5xx")
+    );
+    provider.shutdown().unwrap();
 
     drop(adapter);
     fixture.shutdown().await;
@@ -852,4 +917,58 @@ async fn webhook_example_receiver_smoke_test() {
 
     drop(adapter);
     fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn webhook_waits_until_the_first_scheduled_delivery() {
+    let fixture = Fixture::start().await;
+    let (sent, mut received) = mpsc::unbounded_channel();
+    let server = TestServer::start(Router::new().route(
+        "/deliver",
+        post(move || {
+            let sent = sent.clone();
+            async move {
+                sent.send(SystemTime::now()).unwrap();
+                StatusCode::NO_CONTENT
+            }
+        }),
+    ))
+    .await;
+    let schedule = unix_ms(SystemTime::now()) + 1_500;
+    let input = NewMessage::try_new(
+        fixture.publish_target.clone(),
+        "delivery.scheduled".parse().unwrap(),
+        "text/plain".parse().unwrap(),
+        Bytes::from_static(b"scheduled"),
+        MessageMetadata::try_new(
+            MessageHeaders::try_from_entries(Vec::new()).unwrap(),
+            None,
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap()
+    .with_schedule(schedule);
+    let PublishOutcome::Created(receipt) = fixture
+        .store
+        .publish(fixture.namespace.clone(), input)
+        .await
+        .unwrap()
+    else {
+        panic!("expected publish")
+    };
+    let adapter = fixture.adapter(&server.endpoint, WebhookSettings::default());
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(adapter.run(shutdown.clone()));
+    let attempted_at = timeout(TEST_TIMEOUT, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(unix_ms(attempted_at) >= schedule);
+    shutdown.cancel();
+    timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
+    fixture.assert_delivery(receipt.message_id(), "completed", 1);
+
+    fixture.shutdown().await;
+    server.shutdown().await;
 }

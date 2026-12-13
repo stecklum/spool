@@ -42,6 +42,7 @@ fn readiness_probe() -> Request<Body> {
 async fn broker_readiness_tracks_storage_and_shutdown() {
     let (sender, mut receiver) = mpsc::channel(1);
     let store = MessageStoreHandle {
+        retention_enabled: Arc::default(),
         sender,
         availability: Arc::new(Notify::new()),
         access_guard: None,
@@ -125,6 +126,110 @@ async fn broker_readiness_tracks_storage_and_shutdown() {
     worker.join().await.unwrap();
 }
 
+#[cfg(all(unix, feature = "amqp"))]
+#[tokio::test]
+async fn amqp_publish_receipt_commands_enforce_access_and_report_storage_operations() {
+    use crate::broker::security::{OAuth2Identity, Principal};
+    use opentelemetry::KeyValue;
+    use opentelemetry_sdk::metrics::{
+        InMemoryMetricExporter, SdkMeterProvider,
+        data::{AggregatedMetrics, MetricData},
+    };
+
+    let exporter = InMemoryMetricExporter::default();
+    let provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(exporter.clone())
+        .build();
+    let metrics = BrokerMetrics::new(&provider.meter("spool.broker"));
+    let dir = tempfile::tempdir().unwrap();
+    let (store, worker) = start_message_store_with(
+        dir.path().join("spool.db"),
+        false,
+        move |mut store, receiver, availability| {
+            store.metrics = metrics;
+            run_commands(store, receiver, availability);
+        },
+    )
+    .await
+    .unwrap();
+    let namespace: EntityName = "demo".parse().unwrap();
+    let target = PublishTarget::Queue("jobs".parse().unwrap());
+    store.create_namespace(namespace.clone()).await.unwrap();
+    store
+        .create_entity(EntityKey::new(namespace.clone(), target.clone()))
+        .await
+        .unwrap();
+    let identity = Principal::OAuth2(OAuth2Identity {
+        issuer: "https://issuer.example/".to_owned(),
+        subject: "publisher".to_owned(),
+        client_id: "publisher".to_owned(),
+        namespace,
+        application: "publisher".parse().unwrap(),
+    })
+    .application_identity()
+    .unwrap();
+    let snapshot = Arc::new(Snapshot::empty());
+    let (_revision, revisions) = watch::channel(Arc::clone(&snapshot));
+    let expired = store.with_access_guard(Some(AccessGuard::new(
+        revisions,
+        snapshot,
+        None,
+        Some(SystemTime::UNIX_EPOCH),
+    )));
+    let receipt_id = Uuid::new_v4();
+    let message = || message_with_key(target.clone(), Bytes::from_static(b"job"), None);
+    assert!(matches!(
+        expired
+            .publish_with_receipt(identity.clone(), message(), receipt_id)
+            .await,
+        Err(StoreError::CredentialInvalid)
+    ));
+    let published = store
+        .publish_with_receipt(identity.clone(), message(), receipt_id)
+        .await
+        .unwrap();
+    assert!(matches!(published, PublishOutcome::Created(_)));
+    assert!(matches!(
+        expired
+            .read_publish_receipt(identity.clone(), receipt_id)
+            .await,
+        Err(StoreError::CredentialInvalid)
+    ));
+    assert_eq!(
+        store
+            .read_publish_receipt(identity, receipt_id)
+            .await
+            .unwrap(),
+        Some((target, published))
+    );
+    drop(expired);
+    drop(store);
+    worker.join().await.unwrap();
+
+    provider.force_flush().unwrap();
+    let exported = exporter.get_finished_metrics().unwrap();
+    for metric_name in ["duration", "queue_wait"] {
+        let name = format!("spool.broker.storage.command.{metric_name}");
+        let metric = exported
+            .iter()
+            .flat_map(|resource| resource.scope_metrics())
+            .flat_map(|scope| scope.metrics())
+            .find(|metric| metric.name() == name)
+            .unwrap();
+        let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data() else {
+            panic!("expected histogram for {name}");
+        };
+        for operation in ["publish_amqp_with_receipt", "read_amqp_publish_receipt"] {
+            let attribute = KeyValue::new("operation", operation);
+            let point = histogram
+                .data_points()
+                .find(|point| point.attributes().any(|value| value == &attribute))
+                .unwrap();
+            assert_eq!(point.count(), 2);
+        }
+    }
+}
+
 #[test]
 fn broker_metrics_record_committed_transitions_only() {
     use opentelemetry_sdk::metrics::{
@@ -148,6 +253,11 @@ fn broker_metrics_record_committed_transitions_only() {
     store
         .create_entity(&EntityKey::new(namespace.clone(), target.clone()))
         .unwrap();
+    store.set_test_retry(
+        &namespace,
+        &delivery_target,
+        crate::broker::retry::RetryPolicy::new(1500, 15, 8000, 5).unwrap(),
+    );
     let message = |payload: &'static [u8], key| {
         message_with_key(target.clone(), Bytes::from_static(payload), key)
     };
@@ -165,14 +275,31 @@ fn broker_metrics_record_committed_transitions_only() {
         .publish(&namespace, message(b"ttl", None).with_ttl(ttl))
         .unwrap();
     store.connection.execute_batch(
-        "UPDATE messages SET accepted_at_unix_ms=0, expires_at_unix_ms=1000 WHERE ttl_ms IS NOT NULL;
+        "UPDATE messages SET accepted_at_unix_ms=0, acceptance_expires_at_unix_ms=1000 WHERE ttl_ms IS NOT NULL;
          CREATE TEMP TRIGGER fail_publish BEFORE INSERT ON deliveries
              WHEN (SELECT payload FROM messages WHERE id=NEW.message_id)=X'6661696c'
              BEGIN SELECT RAISE(ABORT, 'test publish failure'); END;
          CREATE TEMP TRIGGER fail_reserve BEFORE UPDATE OF state ON deliveries
              WHEN NEW.state='leased' BEGIN SELECT RAISE(ABORT, 'test receive failure'); END;"
     ).unwrap();
-    assert!(store.publish(&namespace, message(b"fail", None)).is_err());
+    for (payload, key, storage_failure) in [
+        (b"fail" as &[u8], None, true),
+        (b"conflicting duplicate", Some("dedup"), false),
+    ] {
+        let (response, mut result) = oneshot::channel();
+        run_command(
+            &mut store,
+            &Notify::new(),
+            MessageStoreCommand::Publish(PublishCommand {
+                namespace: namespace.clone(),
+                message: Box::new(message(payload, key)),
+                response,
+            }),
+            None,
+        );
+        let error = result.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.diagnostic_reason().is_some(), storage_failure);
+    }
     let access = ConsumerAccess::Trusted;
     assert!(
         store
@@ -257,6 +384,7 @@ fn broker_metrics_record_committed_transitions_only() {
         ("deliveries.abandoned", 1),
         ("deliveries.dead_lettered", 1),
         ("deliveries.retries_scheduled", 1),
+        ("storage.command.failures", 1),
     ] {
         let name = format!("spool.broker.{suffix}");
         let metric = exported
@@ -271,9 +399,43 @@ fn broker_metrics_record_committed_transitions_only() {
         let points: Vec<_> = sum.data_points().collect();
         assert_eq!(points.len(), 1, "{name}");
         assert_eq!(points[0].value(), expected, "{name}");
-        let expected_attributes = usize::from(suffix == "deliveries.dead_lettered");
-        assert_eq!(points[0].attributes().count(), expected_attributes);
+        let keys: Vec<_> = points[0]
+            .attributes()
+            .map(|attribute| attribute.key.as_str())
+            .collect();
+        match suffix {
+            "storage.command.failures" => {
+                let attributes = points[0]
+                    .attributes()
+                    .map(|attribute| (attribute.key.as_str(), attribute.value.as_str()))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                assert_eq!(attributes["operation"], "publish");
+                assert_eq!(attributes["reason"], "sqlite");
+            }
+            "deliveries.dead_lettered" => assert_eq!(keys, ["reason"]),
+            _ => assert!(keys.is_empty(), "{name}: {keys:?}"),
+        }
     }
+    let delay = exported
+        .iter()
+        .flat_map(|r| r.scope_metrics())
+        .flat_map(|s| s.metrics())
+        .find(|m| m.name() == "spool.broker.deliveries.retry_delay")
+        .unwrap();
+    let AggregatedMetrics::F64(MetricData::Histogram(delays)) = delay.data() else {
+        panic!("expected retry delay histogram")
+    };
+    let points = delays.data_points().collect::<Vec<_>>();
+    assert_eq!(points.len(), 1);
+    assert_eq!(points[0].count(), 1);
+    assert_eq!(points[0].sum(), 1.5);
+    let labels = points[0]
+        .attributes()
+        .map(|pair| (pair.key.as_str(), pair.value.as_str()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(labels.len(), 2);
+    assert_eq!(labels["reason"], "abandoned");
+    assert_eq!(labels["target_kind"], "queue");
     provider.shutdown().unwrap();
 }
 
@@ -423,4 +585,52 @@ async fn broker_records_receive_outcomes_without_tracing_the_poll_wait() {
             .any(|span| matches!(span.status, Status::Error { .. }))
     );
     provider.shutdown().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn retention_worker_skips_pressure_and_cancels_one_outstanding_tick() {
+    let (sender, mut receiver) = mpsc::channel(2);
+    let store = MessageStoreHandle {
+        sender: sender.clone(),
+        retention_enabled: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        availability: Arc::new(Notify::new()),
+        access_guard: None,
+    };
+    let permit = sender.try_reserve().unwrap();
+    assert!(store.retention_tick().await.is_none());
+    assert!(receiver.is_empty());
+    drop(permit);
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(crate::broker::runtime::retention_worker(
+        store,
+        stop.clone(),
+    ));
+    let MessageStoreCommand::RetentionTick { response } = receiver.recv().await.unwrap().command
+    else {
+        panic!("expected retention tick")
+    };
+    let permit = sender.try_reserve().unwrap();
+    response.send(Err(StoreError::AdminConflict)).unwrap();
+    tokio::task::yield_now().await;
+    // The failed tick starts a two-second delay. A skipped retry must keep it.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    assert!(receiver.is_empty());
+    drop(permit);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(receiver.is_empty());
+    drop(sender);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    let MessageStoreCommand::RetentionTick { response } = receiver.try_recv().unwrap().command
+    else {
+        panic!("expected retry")
+    };
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(receiver.is_empty());
+    stop.cancel();
+    task.await.unwrap();
+    assert!(response.is_closed());
+    assert!(receiver.recv().await.is_none());
 }

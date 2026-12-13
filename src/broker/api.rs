@@ -1,6 +1,6 @@
 mod authentication;
 mod dto;
-mod error;
+pub(super) mod error;
 #[cfg(unix)]
 pub(super) mod target;
 
@@ -37,7 +37,7 @@ use crate::config::ApiToken;
 
 use self::{authentication::authenticate, dto::*, error::ApiError};
 use super::{
-    admin::configuration::Active,
+    configuration::Active,
     delivery::LeaseSettlement,
     health::Health,
     message::{EntityName, NewMessage, PublishTarget},
@@ -58,7 +58,7 @@ const REQUEST_SLOTS: usize = 64;
 const BODY_LIMIT: usize = 512 * 1024;
 const CONSUMER_SLOTS: usize = 8;
 const AUTHENTICATION_SLOTS: usize = 16;
-pub(super) const RECEIVE_HTTP_ROUTE: &str = "/v1/namespaces/{namespace}/receive";
+use super::metrics::RECEIVE_HTTP_ROUTE;
 const SLOW_REQUEST_THRESHOLD: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
@@ -252,7 +252,11 @@ async fn prune(
     let result = state
         .store
         .prune(parse_namespace(&namespace)?, request.try_into()?)
-        .await?;
+        .await
+        .map_err(|error| match error {
+            super::store::StoreError::AdminConflict => ApiError::RetentionPreviewConflict,
+            error => error.into(),
+        })?;
     if !dry_run {
         tracing::info!("broker retention batch committed");
     }
@@ -297,6 +301,13 @@ async fn observe_http(
             .extensions()
             .get::<ReceivedDeliveries>()
             .map_or(0, |count| count.0);
+        metrics.receive_result(if status != StatusCode::OK {
+            "failed"
+        } else if count > 0 {
+            "delivered"
+        } else {
+            "empty"
+        });
         if status != StatusCode::OK || count > 0 {
             let span = tracing::info_span!(
                 "spool.broker.receive.result",
@@ -332,7 +343,10 @@ async fn observe_http(
         let status = response.status().as_u16();
         let elapsed = started.elapsed();
         tracing::Span::current().record("http.response.status_code", status);
-        if route.starts_with("/v1/") && elapsed >= SLOW_REQUEST_THRESHOLD {
+        if route.starts_with("/v1/")
+            && !matches!(status, 401 | 403)
+            && elapsed >= SLOW_REQUEST_THRESHOLD
+        {
             tracing::warn!(
                 http.route = route.as_str(),
                 http.response.status_code = status,
@@ -709,11 +723,7 @@ async fn amqp_publish_receipt(
     let (target, outcome) = state
         .store
         .with_access_guard(request_access.access_guard)
-        .administer(move |store| {
-            store
-                .read_amqp_publish_receipt(&identity, id)
-                .map(|result| (result, false))
-        })
+        .read_publish_receipt(identity, id)
         .await?
         .ok_or(ApiError::TargetNotFound)?;
     request_access
