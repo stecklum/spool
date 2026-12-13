@@ -1,6 +1,6 @@
-import { useState } from 'react'
+import { type ReactNode, useState } from 'react'
 import { RotateCcw, Check } from 'lucide-react'
-import { Button, Empty, Field, Modal, Notice, Status, ReauthenticateLink } from '../../components'
+import { Button, Empty, Field, Modal, Notice, Status } from '../../components'
 import type { Page, Auth, Document, Revision } from '../../api/contracts'
 import { useLoad } from '../../hooks/useLoad'
 import { useRefreshInterval } from '../../hooks/useRefreshInterval'
@@ -18,7 +18,7 @@ const configSources = [
   ['monitoringToml', 'Statistics monitoring', 'Choose the targets sampled for operational metrics.'],
 ] as const
 
-export function ConfigurationView({ auth, managedPolicy, federated }: { auth: Auth; managedPolicy: boolean; federated: boolean }) {
+export function ConfigurationView({ auth, managedPolicy, confirmationAction }: { auth: Auth; managedPolicy: boolean; confirmationAction: ReactNode }) {
   const sources = managedPolicy ? configSources.slice(2) : configSources
   const view = useLoad<Configuration>('/configuration')
   const statistics = useLoad<Statistics>('/statistics')
@@ -33,7 +33,10 @@ export function ConfigurationView({ auth, managedPolicy, federated }: { auth: Au
   const [conflict, setConflict] = useState(false)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
-  const [needsSignIn, setNeedsSignIn] = useState(false)
+  const [challengedSession, setChallengedSession] = useState<string>()
+  const challenge = challengedSession === auth.csrf
+    ? <><Notice message="Sign in again before making this change." />{confirmationAction}</>
+    : null
   const current = saved ?? view.data?.configuration
   const active = draft ?? current
   const document = active?.document
@@ -58,7 +61,7 @@ export function ConfigurationView({ auth, managedPolicy, federated }: { auth: Au
   }
   async function submit(action: 'validate' | 'apply' | 'restore') {
     if (!active) return
-    setBusy(action); setError(''); setSuccess(''); setNeedsSignIn(false)
+    setBusy(action); setError(''); setSuccess(''); setChallengedSession(undefined)
     try {
       if (action === 'validate') {
         await request('/configuration/validate', 'POST', active.document, auth.csrf)
@@ -76,8 +79,8 @@ export function ConfigurationView({ auth, managedPolicy, federated }: { auth: Au
         setConfirmation(undefined); setRestore(undefined); setConflict(true)
         setError('Someone changed the active revision. Your draft is still here. Copy any edits you want to keep, then reload the saved configuration.')
       } else {
-        setError((failure as Error).message)
-        setNeedsSignIn(failure instanceof ApiError && failure.code === 'reauthentication_required')
+        if (failure instanceof ApiError && failure.code === 'reauthentication_required') setChallengedSession(auth.csrf)
+        else setError((failure as Error).message)
       }
     } finally { setBusy(undefined) }
   }
@@ -90,7 +93,7 @@ export function ConfigurationView({ auth, managedPolicy, federated }: { auth: Au
         <Button onClick={() => changed ? setConfirmation('reload') : reload()} disabled={!!busy || view.loading || view.refreshing}>Reload saved</Button>
         <Button onClick={() => void submit('validate')} disabled={!!busy || !!historyIssue}>
           <Check size={16} aria-hidden /> {busy === 'validate' ? 'Validating…' : 'Validate'}</Button>
-        <Button variant="primary" onClick={() => { setError(''); setConfirmation('apply') }}
+        <Button variant="primary" onClick={() => { setError(''); setChallengedSession(undefined); setConfirmation('apply') }}
           disabled={!!busy || !changed || !!historyIssue || conflict || view.loading || view.refreshing}>Apply changes</Button>
       </div>
     </div>}
@@ -149,14 +152,14 @@ export function ConfigurationView({ auth, managedPolicy, federated }: { auth: Au
         <tbody>{history.data?.items.map(item => <tr key={item.revision}>
           <td className="mono">{item.revision}</td><td>{timestamp(item.savedAtMs)}</td><td>{item.actor}</td>
           <td>{item.revision === current?.revision ? <Status value="active" />
-            : <Button onClick={() => { setRestore(item.revision); setError('') }} disabled={!!busy || conflict || !current}
+            : <Button onClick={() => { setRestore(item.revision); setError(''); setChallengedSession(undefined) }} disabled={!!busy || conflict || !current}
               variant="ghost"><RotateCcw size={15} aria-hidden /> Restore</Button>}</td>
         </tr>)}</tbody></table></div>
     </section>
     {restore !== undefined && <Modal title={`Restore revision ${restore}?`} close={() => { if (!busy) setRestore(undefined) }}>
       <p>The broker will validate the saved configuration and create a new active revision.{changed && ' Restoring will discard the current draft.'}</p>
       <Notice message={error} />
-      {needsSignIn && federated && <ReauthenticateLink />}
+      {challenge}
       <div className="row-actions"><Button onClick={() => setRestore(undefined)} disabled={!!busy}>Cancel</Button>
         <Button onClick={() => void submit('restore')} variant="primary" disabled={!!busy}>{busy === 'restore' ? 'Restoring…' : 'Restore revision'}</Button></div>
     </Modal>}
@@ -166,7 +169,7 @@ export function ConfigurationView({ auth, managedPolicy, federated }: { auth: Au
         ? 'The broker will validate the draft and make it active as a new revision. You can restore a previous revision from the history.'
         : 'Reloading will replace your local edits with the active configuration.'}</p>
       {confirmation === 'apply' && <Notice message={error} />}
-      {confirmation === 'apply' && needsSignIn && federated && <ReauthenticateLink />}
+      {confirmation === 'apply' && challenge}
       <div className="row-actions"><Button onClick={() => setConfirmation(undefined)} disabled={!!busy}>Cancel</Button>
         <Button variant="primary" disabled={!!busy} onClick={() => confirmation === 'reload' ? reload() : void submit('apply')}>
           {confirmation === 'reload' ? 'Discard and reload' : busy === 'apply' ? 'Applying…' : 'Apply revision'}

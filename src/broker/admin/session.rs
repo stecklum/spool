@@ -305,6 +305,7 @@ impl Sessions {
         if flow.step_up.is_some() {
             let assurance = oidc.assurance.as_ref().ok_or(AdminError::Missing)?;
             url.query_pairs_mut()
+                .append_pair("prompt", "login")
                 .append_pair("max_age", "0")
                 .append_pair("acr_values", &assurance.acr);
         }
@@ -570,6 +571,8 @@ pub(super) struct Oidc {
     assurance: Option<Assurance>,
 }
 
+const MULTI_FACTOR_ACR: &str = "http://schemas.openid.net/pape/policies/2007/06/multi-factor";
+
 struct Assurance {
     max_age: Duration,
     acr: String,
@@ -605,6 +608,22 @@ struct Claims {
     iat: u64,
     auth_time: Option<u64>,
     acr: Option<String>,
+    amr: Option<Vec<String>>,
+}
+
+impl Assurance {
+    fn verified_time(&self, claims: &Claims, now: u64) -> Option<u64> {
+        // Auth0 reports MFA via AMR. Never substitute generic MFA for a specific ACR.
+        let matches = claims.acr.as_ref() == Some(&self.acr)
+            || (self.acr == MULTI_FACTOR_ACR
+                && claims
+                    .amr
+                    .as_ref()
+                    .is_some_and(|methods| methods.iter().any(|method| method == "mfa")));
+        claims.auth_time.filter(|&time| {
+            matches && time <= claims.iat && now.saturating_sub(time) <= self.max_age.as_secs()
+        })
+    }
 }
 
 impl Oidc {
@@ -751,9 +770,9 @@ impl Oidc {
         let claims = decode::<Claims>(&response.id_token, &key, &validation)
             .map_err(|_| AdminError::Unauthorized)?
             .claims;
-        let audience = match claims.aud {
-            Audience::One(value) => vec![value],
-            Audience::Many(values) => values,
+        let audience = match &claims.aud {
+            Audience::One(value) => std::slice::from_ref(value),
+            Audience::Many(values) => values.as_slice(),
         };
         let now = unix_now();
         if claims.nonce != flow.nonce
@@ -768,22 +787,24 @@ impl Oidc {
         if self.assurance.is_some() && audience.len() != 1 {
             return Err(AdminError::Unauthorized);
         }
-        let authenticated_at = if let Some(expected) = &flow.step_up {
-            let assurance = self.assurance.as_ref().ok_or(AdminError::Unauthorized)?;
-            let time = claims.auth_time.ok_or(AdminError::Unauthorized)?;
-            if expected.issuer != self.issuer()
-                || expected.subject != claims.sub
-                || claims.acr.as_deref() != Some(&assurance.acr)
-                || time > claims.iat
-                || time.saturating_add(60) < flow.started_at
-                || now.saturating_sub(time) > assurance.max_age.as_secs()
-            {
+        let authenticated_at = self
+            .assurance
+            .as_ref()
+            .and_then(|a| a.verified_time(&claims, now));
+        if let Some(expected) = &flow.step_up {
+            if expected.issuer != self.issuer() || expected.subject != claims.sub {
                 return Err(AdminError::Unauthorized);
             }
-            Some(time)
-        } else {
-            None
-        };
+            if !authenticated_at.is_some_and(|time| time.saturating_add(60) >= flow.started_at) {
+                tracing::warn!(
+                    has_auth_time = claims.auth_time.is_some(),
+                    has_acr = claims.acr.is_some(),
+                    has_amr = claims.amr.is_some(),
+                    "Console confirmation lacks fresh authentication or required assurance"
+                );
+                return Err(AdminError::Reauthenticate);
+            }
+        }
         Ok(Identity {
             issuer: self.issuer().into(),
             subject: claims.sub,
@@ -879,10 +900,21 @@ mod tests {
                     if body["code"] == "access-token" {
                         header.typ = Some("at+jwt".into());
                     }
-                    let claims = json!({
+                    let mut claims = json!({
                         "iss":"https://issuer.example/","aud":"console","sub":"auth0|operator",
                         "iat":now,"exp":now+300,"nonce":nonce,"auth_time":auth_time,"acr":acr
                     });
+                    if body["code"].starts_with("amr-") {
+                        claims["acr"] = json!(null);
+                        claims["amr"] = if body["code"] == "amr-password" {
+                            json!(["pwd"])
+                        } else {
+                            json!(["pwd", "mfa"])
+                        };
+                        if body["code"] == "amr-no-time" {
+                            claims["auth_time"] = json!(null);
+                        }
+                    }
                     let key = jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!(
                         "../security/oauth2/fixtures/key-a.pem",
                     ))
@@ -892,7 +924,7 @@ mod tests {
             }),
         ))
         .await;
-        let oidc = Oidc {
+        let mut oidc = Oidc {
             issuer: Url::parse("https://issuer.example/").unwrap(),
             issuer_name: "https://issuer.example/".into(),
             client_id: "console".into(),
@@ -922,8 +954,16 @@ mod tests {
             "valid",
             "ordinary-login",
             "different-account",
+            "amr-custom",
+            "amr-password",
+            "amr-no-time",
+            "amr-valid",
+            "amr-initial",
         ] {
-            let privileged = code != "ordinary-login";
+            if code == "amr-password" {
+                oidc.assurance.as_mut().unwrap().acr = MULTI_FACTOR_ACR.into();
+            }
+            let privileged = !matches!(code, "ordinary-login" | "amr-initial");
             let step_up = privileged.then(|| Identity {
                 issuer: oidc.issuer().to_owned(),
                 subject: if code == "different-account" {
@@ -943,8 +983,10 @@ mod tests {
             assert_eq!(query["scope"], "openid");
             if privileged {
                 assert_eq!(query["max_age"], "0");
-                assert_eq!(query["acr_values"], "strong");
+                assert_eq!(query["prompt"], "login");
+                assert_eq!(query["acr_values"], oidc.assurance.as_ref().unwrap().acr);
             } else {
+                assert!(!query.contains_key("prompt"));
                 assert!(!query.contains_key("max_age"));
                 assert!(!query.contains_key("acr_values"));
             }
@@ -966,12 +1008,27 @@ mod tests {
                 state: Some(state.clone()),
             };
             let result = sessions.finish_oidc(&oidc, &headers, callback()).await;
-            if matches!(code, "valid" | "ordinary-login") {
+            if matches!(
+                code,
+                "valid" | "ordinary-login" | "amr-valid" | "amr-initial"
+            ) {
                 let (identity, reauthenticated) = result.unwrap();
                 assert_eq!(reauthenticated, privileged);
                 assert_eq!(identity.issuer, "https://issuer.example/");
                 assert_eq!(identity.subject, "auth0|operator");
-                assert_eq!(oidc.has_recent_authentication(&identity), privileged);
+                assert_eq!(
+                    oidc.has_recent_authentication(&identity),
+                    code != "ordinary-login"
+                );
+            } else if matches!(
+                code,
+                "amr-custom"
+                    | "amr-password"
+                    | "amr-no-time"
+                    | "weak-acr"
+                    | "expired-authentication"
+            ) {
+                assert!(matches!(result, Err(AdminError::Reauthenticate)));
             } else {
                 assert!(matches!(result, Err(AdminError::Unauthorized)));
             }
