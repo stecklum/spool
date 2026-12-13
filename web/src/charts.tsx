@@ -4,8 +4,8 @@ import { BarChart, LineChart, type BarSeriesOption, type LineSeriesOption } from
 import { AriaComponent, GridComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import type { TooltipComponentFormatterCallbackParams } from 'echarts'
-import type { Point } from './api'
-import { number, timestamp } from './api'
+import type { Point } from './api/contracts'
+import { number, timestamp } from './formatting'
 import type { Series } from './series'
 
 echarts.use([BarChart, LineChart, AriaComponent, GridComponent, TooltipComponent, CanvasRenderer])

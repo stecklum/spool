@@ -1,32 +1,16 @@
+import { describePolicy, duration, units, unitNames, unitFor, type Unit } from './presentation'
 import { useState, type FormEvent } from 'react'
-import { ApiError, canAccess, path, request, useLoad, type Auth, type Resource } from './api'
-import { Button, Modal, Notice, Refresh } from './components'
+import { ApiError } from '../../api/errors'
+import { canAccess } from '../../auth/permissions'
+import { path, request } from '../../api/client'
+import { useLoad } from '../../hooks/useLoad'
+import type { Auth, Resource } from '../../api/contracts'
+import { Button, Modal, Notice, Refresh } from '../../components'
+import { previewSchedule, type RetryLimits, type RetrySettings } from './schedule'
 
-export type RetrySettings = {
-  initialDelayMs: number; multiplier: number; maxDelayMs: number; maxAttempts: number
-}
-type Policy = RetrySettings & { source: 'default' | 'custom'; revision: number; retryScheduleMs: number[] }
-const defaults: RetrySettings = { initialDelayMs: 1000, multiplier: 2, maxDelayMs: 8000, maxAttempts: 5 }
-const units = { h: 3600000, min: 60000, s: 1000, ms: 1 }
-type Unit = keyof typeof units
-const unitNames = Object.keys(units) as Unit[]
-const unitFor = (ms: number) => unitNames.find(key => ms % units[key] === 0) ?? 'ms'
-
-export function duration(ms: number) {
-  const unit = unitFor(ms)
-  return (ms / units[unit]).toLocaleString() + ' ' + unit
-}
-
-export function describePolicy(p: RetrySettings) {
-  return p.maxAttempts === 1 ? 'One attempt, no retries'
-    : p.maxAttempts + ' attempts · ' + duration(p.initialDelayMs) + ' initial delay · ×' + p.multiplier
-      + ' · ' + duration(p.maxDelayMs) + ' maximum delay'
-}
-
-export function Attempts({ count, limit }: { count: number; limit?: number }) {
-  if (!limit) return <>{count}</>
-  if (count > limit) return <span title="Recorded before the current limit applied">{count} (historical)</span>
-  return <span title="Attempts used / limit">{count} / {limit}</span>
+type Policy = RetrySettings & {
+  source: 'default' | 'custom'; revision: number; retryScheduleMs: number[]
+  defaults: RetrySettings; limits: RetryLimits
 }
 
 function delayField(ms: number) {
@@ -38,28 +22,18 @@ function milliseconds({ value, unit }: Delay) {
   const ms = Math.round(Number(value) * units[unit])
   return ms / units[unit] === Number(value) ? ms : NaN
 }
-function DelayInput({ label, delay, change }: { label: string; delay: Delay; change: (delay: Delay) => void }) {
+function DelayInput({ label, delay, change, limits }: {
+  label: string; delay: Delay; change: (delay: Delay) => void; limits: RetryLimits
+}) {
   const scale = units[delay.unit]
   return <div className="retry-duration">
-    <label>{label}<input type="number" min={1000 / scale} step="any" max={86400000 / scale}
+    <label>{label}<input type="number" min={limits.minDelayMs / scale} step="any" max={limits.maxDelayMs / scale}
       required value={delay.value} onChange={e => change({ ...delay, value: e.target.value })} /></label>
     <select aria-label={label + ' unit'} value={delay.unit}
       onChange={e => change({ ...delay, unit: e.target.value as Unit })}>
       {unitNames.map(unit => <option key={unit}>{unit}</option>)}
     </select>
   </div>
-}
-
-// Use integer tenths and round only the final delay, just like the store.
-function schedule(p: RetrySettings) {
-  let numerator = BigInt(p.initialDelayMs)
-  let divisor = 1n
-  return Array.from({ length: p.maxAttempts - 1 }, () => {
-    const delay = Math.min(p.maxDelayMs, Number((numerator + divisor / 2n) / divisor))
-    numerator *= BigInt(Math.round(p.multiplier * 10))
-    divisor *= 10n
-    return delay
-  })
 }
 
 function Preview({ delays }: { delays: number[] }) {
@@ -90,18 +64,21 @@ function Editor({ policy, resource, save, close }: {
   const [error, setError] = useState('')
   const [conflict, setConflict] = useState(false)
   const [busy, setBusy] = useState(false)
+  const { defaults, limits } = policy
   const single = Number(attempts) === 1
   const draft = reset ? defaults : {
     initialDelayMs: single ? policy.initialDelayMs : milliseconds(initial),
     maxDelayMs: single ? policy.maxDelayMs : milliseconds(maximum),
     multiplier: single ? policy.multiplier : Number(multiplier), maxAttempts: Number(attempts),
   }
-  const problem = !Number.isInteger(draft.maxAttempts) || draft.maxAttempts < 1 || draft.maxAttempts > 10
-    ? 'Choose 1 to 10 attempts including the first.'
-    : !Number.isInteger(draft.multiplier * 10) || draft.multiplier < 1 || draft.multiplier > 10
-      ? 'Use a multiplier from 1 to 10 with at most one decimal place.'
-      : ![draft.initialDelayMs, draft.maxDelayMs].every(ms => Number.isInteger(ms) && ms >= 1000 && ms <= 86400000)
-        ? 'Use whole milliseconds between 1 second and 24 hours.'
+  const problem = !Number.isInteger(draft.maxAttempts) || draft.maxAttempts < limits.minAttempts || draft.maxAttempts > limits.maxAttempts
+    ? `Choose ${limits.minAttempts} to ${limits.maxAttempts} attempts including the first.`
+    : !Number.isInteger(draft.multiplier * limits.multiplierScale)
+        || draft.multiplier < limits.minMultiplier || draft.multiplier > limits.maxMultiplier
+      ? `Use a multiplier from ${limits.minMultiplier} to ${limits.maxMultiplier} in steps of ${1 / limits.multiplierScale}.`
+      : ![draft.initialDelayMs, draft.maxDelayMs].every(ms =>
+          Number.isInteger(ms) && ms >= limits.minDelayMs && ms <= limits.maxDelayMs)
+        ? `Use whole milliseconds between ${duration(limits.minDelayMs)} and ${duration(limits.maxDelayMs)}.`
         : draft.maxDelayMs < draft.initialDelayMs ? 'Maximum delay must cover the initial delay.' : ''
 
   async function submit(event: FormEvent) {
@@ -122,16 +99,16 @@ function Editor({ policy, resource, save, close }: {
         Applies to new publishes and redrives. Existing deliveries keep their policy.</p>
       {reset ? <p>Restore the broker default of {describePolicy(defaults)}?</p> :
         <fieldset className="form-grid retry-fields" disabled={busy || conflict}>
-          <label>Attempts including first<input type="number" min={1} max={10} required
+          <label>Attempts including first<input type="number" min={limits.minAttempts} max={limits.maxAttempts} required
             value={attempts} onChange={e => setAttempts(e.target.value)} /></label>
           {!single && <>
-            <label>Multiplier<input type="number" min={1} max={10} step={0.1} required
+            <label>Multiplier<input type="number" min={limits.minMultiplier} max={limits.maxMultiplier} step={1 / limits.multiplierScale} required
               value={multiplier} onChange={e => setMultiplier(e.target.value)} /></label>
-            <DelayInput label="Initial delay" delay={initial} change={setInitial} />
-            <DelayInput label="Maximum delay" delay={maximum} change={setMaximum} />
+            <DelayInput limits={limits} label="Initial delay" delay={initial} change={setInitial} />
+            <DelayInput limits={limits} label="Maximum delay" delay={maximum} change={setMaximum} />
           </>}
         </fieldset>}
-      {problem ? <Notice message={problem} /> : <Preview delays={schedule(draft)} />}
+      {problem ? <Notice message={problem} /> : <Preview delays={previewSchedule(draft, limits.multiplierScale)} />}
       <Notice message={error} />
       <div className="form-actions">
         {policy.source === 'custom' && <Button disabled={busy || conflict} onClick={() => setReset(!reset)}>

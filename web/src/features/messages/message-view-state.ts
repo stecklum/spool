@@ -1,4 +1,4 @@
-import type { Item } from './api'
+import type { Item } from '../../api/contracts'
 
 const emptyFilters = { subject: '', id: '', state: '', from: '', to: '' }
 const redriveLimit = 100
