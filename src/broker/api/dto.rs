@@ -21,7 +21,7 @@ use crate::broker::{
 use super::error::ApiError;
 
 const MAX_ENCODED_PAYLOAD: usize = MAX_PAYLOAD_BYTES.div_ceil(3) * 4;
-const MAX_CONSUMER_LIMIT: usize = 16;
+use crate::broker::limits::HTTP_BATCH_SIZE;
 const MAX_WAIT_MS: u64 = 30_000;
 
 #[derive(Deserialize, Serialize)]
@@ -498,7 +498,7 @@ impl CompleteBatchRequest {
         self,
         namespace: &EntityName,
     ) -> Result<Vec<LeaseSettlement>, ApiError> {
-        if !(1..=MAX_CONSUMER_LIMIT).contains(&self.settlements.len()) {
+        if !(1..=HTTP_BATCH_SIZE).contains(&self.settlements.len()) {
             return Err(ApiError::InvalidRequest);
         }
         self.settlements
@@ -563,7 +563,7 @@ pub(super) struct DeadLetterResponse {
 }
 
 fn validate_consumer_limit(limit: usize) -> Result<(), ApiError> {
-    if !(1..=MAX_CONSUMER_LIMIT).contains(&limit) {
+    if !(1..=HTTP_BATCH_SIZE).contains(&limit) {
         return Err(ApiError::InvalidRequest);
     }
     Ok(())

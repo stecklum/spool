@@ -154,15 +154,24 @@ fn metadata(
     .map_err(|_| invalid_metadata())
 }
 
-pub(in crate::broker) fn check_size(
-    item: &LeasedDelivery,
-    maximum: u32,
+// Reuse the exact message that passed the negotiated size check. Without
+// a limit, leave encoding to the link after commit, off the storage thread.
+pub(super) fn prepare(
+    item: LeasedDelivery,
+    maximum: Option<u32>,
     sdk: bool,
-) -> Result<(), StoreError> {
-    if encode(item, sdk)?.encoded_size() > maximum as usize {
+) -> Result<(LeasedDelivery, Option<Message>), StoreError> {
+    let Some(limit) = maximum else {
+        return Ok((item, None));
+    };
+    if item.message().message().payload().len() > limit as usize {
         return Err(StoreError::DeliveryTooLarge);
     }
-    Ok(())
+    let encoded = encode(&item, sdk)?;
+    if encoded.encoded_size() > limit as usize {
+        return Err(StoreError::DeliveryTooLarge);
+    }
+    Ok((item, Some(encoded)))
 }
 
 pub(super) fn encode(item: &LeasedDelivery, sdk: bool) -> Result<Message, StoreError> {
@@ -216,4 +225,61 @@ fn unsupported() -> AmqpError {
 
 fn invalid_metadata() -> AmqpError {
     AmqpError::invalid_field().text("invalid message metadata or payload")
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn negotiated_limit_applies_to_the_encoded_envelope_before_reservation() {
+    use crate::broker::{
+        delivery::DeliveryTarget,
+        message::EntityName,
+        resource::EntityKey,
+        security::authorization::ConsumerAccess,
+        store::{actor::start_message_store, history::Transport},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, worker) = start_message_store(dir.path().join("broker.db"))
+        .await
+        .unwrap();
+    let ns: EntityName = "demo".parse().unwrap();
+    let target = PublishTarget::Queue("jobs".parse().unwrap());
+    store.create_namespace(ns.clone()).await.unwrap();
+    store
+        .create_entity(EntityKey::new(ns.clone(), target.clone()))
+        .await
+        .unwrap();
+    let message = NewMessage::try_new(
+        target,
+        "job".parse().unwrap(),
+        "text/plain".parse().unwrap(),
+        bytes::Bytes::from_static(b"body"),
+        MessageMetadata::try_new(
+            MessageHeaders::try_from_entries(Vec::new()).unwrap(),
+            None,
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    store.publish(ns.clone(), message).await.unwrap();
+    let receive = |limit| {
+        store.receive_checked(
+            ConsumerAccess::Trusted,
+            ns.clone(),
+            DeliveryTarget::Queue("jobs".parse().unwrap()),
+            Transport::Amqp,
+            move |delivery| prepare(delivery, Some(limit), true),
+        )
+    };
+    // The payload fits exactly, but the SDK annotations and properties do not.
+    assert!(matches!(
+        receive(4).await,
+        Err(StoreError::DeliveryTooLarge)
+    ));
+    let (item, prepared) = receive(4096).await.unwrap().deliveries.pop().unwrap();
+    assert_eq!(item.attempt_count().get(), 1);
+    assert_eq!(prepared.unwrap(), encode(&item, true).unwrap());
+    drop(store);
+    worker.join().await.unwrap();
 }

@@ -42,7 +42,7 @@ Use OpenTelemetry target gauges to monitor configured queues and subscriptions. 
 | `ttlDue` | Available or leased deliveries awaiting TTL recovery. |
 | `oldestPendingAgeMs` | Age since original acceptance for the oldest available or leased message. Null when there is no pending delivery. |
 
-A delivery can contribute to one physical count and more than one time-based view. Use `available + leased` for the persisted backlog and track `ready` separately. Alert on pending age only while backlog is positive and the sample is fresh. For ready age, require a positive ready count and a fresh sample.
+A delivery can contribute to one physical count and more than one time-based view. For example, a leased delivery past both deadlines counts toward both `expiredLeases` and `ttlDue`. It matches both filters in the console, where its primary status is `ttl_due`. Use `available + leased` for the persisted backlog and track `ready` separately. Alert on pending age only while backlog is positive and the sample is fresh. For ready age, require a positive ready count and a fresh sample.
 
 ## Pause and resume from the host
 

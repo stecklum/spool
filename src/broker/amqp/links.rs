@@ -21,7 +21,7 @@ use crate::broker::{
     message::PublishTarget,
     publish::PublishOutcome,
     security::authorization::ConsumerAccess,
-    store::{StoreError, unix_ms_to_system_time},
+    store::{StoreError, history::Transport, unix_ms_to_system_time},
 };
 
 const BUDGET_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -281,7 +281,7 @@ async fn publish_on(
     if let Some(id) = receipt_id {
         context
             .store
-            .publish_with_amqp_receipt(context.application.clone(), message, id)
+            .publish_with_receipt(context.application.clone(), message, id)
             .await
     } else {
         context
@@ -316,17 +316,19 @@ async fn consume(
         // concurrent with an empty read is still observed.
         let available = context.store.availability_changed();
         let credit_updated = link.on_credit_update();
+        let maximum = link.max_message_size();
         let mut batch = tokio::select! {
             biased;
             _ = link.on_close() => return Ok(()),
-            result = context.store.receive_amqp(
-                access.clone(), namespace.clone(), target.clone(), link.max_message_size(), sdk,
+            result = context.store.receive_checked(
+                access.clone(), namespace.clone(), target.clone(), Transport::Amqp,
+                move |item| messages::prepare(item, maximum, sdk),
             ) => result.map_err(attach_error)?,
         };
         if batch.continue_recovery {
             continue;
         }
-        let Some(item) = batch.deliveries.pop() else {
+        let Some((item, prepared)) = batch.deliveries.pop() else {
             drop(settlement_budget);
             if link.drain_requested() {
                 link.finish_drain();
@@ -355,7 +357,10 @@ async fn consume(
             .duration_since(SystemTime::now())
             .map_err(|_| AmqpError::not_allowed().text("lease expired"))?;
         let deadline = Instant::now() + remaining;
-        let encoded = messages::encode(&item, sdk).map_err(attach_error)?;
+        let encoded = match prepared {
+            Some(encoded) => encoded,
+            None => messages::encode(&item, sdk).map_err(attach_error)?,
+        };
         let mut delivery = timeout_at(deadline, link.transfer(encoded).send())
             .await
             .map_err(|_| AmqpError::not_allowed().text("lease expired"))?

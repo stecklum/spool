@@ -1,8 +1,22 @@
+use super::Console;
+use super::session::{Identity, Role, Settings};
+use crate::broker::access::Access;
+use crate::broker::configuration::{self, Configuration, Document};
+use crate::broker::health::Health;
+use crate::broker::now_ms;
+use crate::broker::scope::Scope;
+use crate::broker::store::inspect::Reader;
+use crate::config::ApiToken;
+use axum::http::{HeaderMap, StatusCode, header};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
 use reqwest::{Client, Method, Response};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use super::*;
+use super::Deployment;
 use crate::{
     broker::{api, operations::Statistics, store::actor::start_message_store},
     test_support::TestServer,
@@ -89,7 +103,7 @@ async fn administration_roles_inspection_redrive_and_revisions() {
         Deployment {
             bind_address: address.to_string(),
             database: path.clone(),
-            telemetry: "off".into(),
+            telemetry: Default::default(),
             version: env!("CARGO_PKG_VERSION"),
             amqp_enabled: false,
         },
@@ -103,7 +117,7 @@ async fn administration_roles_inspection_redrive_and_revisions() {
         stop.clone(),
         health,
         Statistics::default(),
-        configuration.active.subscribe(),
+        configuration.subscribe(),
     )))
     .await;
     let client = Client::builder()
@@ -560,12 +574,19 @@ async fn administration_roles_inspection_redrive_and_revisions() {
         let dead_letters = json_body(response, StatusCode::OK).await;
         assert_eq!(dead_letters["deadLetters"], json!([]));
         assert_eq!(
-            db.query_row(
-                include_str!("../store/scripts/select_target_statistics.sql"),
-                rusqlite::params!["demo", "topic", "events", sub, 2000, 2000],
-                |row| row.get::<_, i64>(6)
-            )
-            .unwrap(),
+            json!(
+                Reader::new(path.clone())
+                    .target(Scope {
+                        namespace: Some("demo".into()),
+                        kind: Some("subscription".into()),
+                        name: Some("events".into()),
+                        subscription: Some(sub.into()),
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .counts
+            )["deadLettered"],
             0
         );
     }
@@ -781,7 +802,7 @@ namespace = "demo"
         Deployment {
             bind_address: "127.0.0.1:3001".into(),
             database,
-            telemetry: "off".into(),
+            telemetry: Default::default(),
             version: env!("CARGO_PKG_VERSION"),
             amqp_enabled: false,
         },

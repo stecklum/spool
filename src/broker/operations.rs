@@ -122,7 +122,7 @@ impl Statistics {
             .with_callback(move |observer| {
                 if let Some(snapshot) = state.latest().filter(|sample| sample.fresh()) {
                     for entry in &snapshot.targets {
-                        for (state, count) in entry.statistics.counts() {
+                        for (state, count) in entry.statistics.counts.by_state() {
                             observer.observe(
                                 count,
                                 &[
@@ -166,7 +166,7 @@ impl Statistics {
                     stats.oldest_pending_age_ms
                 }),
                 age_gauge("spool.broker.target.oldest_ready_age", |stats| {
-                    stats.oldest_ready_age_ms
+                    stats.counts.oldest_ready_age_ms
                 }),
             ],
         )

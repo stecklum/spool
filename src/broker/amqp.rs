@@ -33,17 +33,14 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
+    access::authentication::{AuthenticationError, DataAccess, DataIdentity},
     access::{Access, AmqpConfig, Snapshot},
-    api::{
-        error::ApiError,
-        target::{DataAccess, DataIdentity},
-    },
     security::{Principal, authorization::ApplicationIdentity, rate_limit::TokenBucket},
     store::actor::MessageStoreHandle,
 };
 
 mod links;
-pub(super) mod messages;
+mod messages;
 
 const CONNECTIONS: usize = 32;
 const HANDSHAKES: usize = 8;
@@ -438,11 +435,13 @@ async fn authorize(
         .authenticate(&ctx.store, snapshot, password)
         .await
         .map_err(|error| match error {
-            ApiError::Unauthorized | ApiError::InvalidAccessToken | ApiError::Forbidden => invalid,
-            ApiError::IdentityProviderUnavailable => (SaslCode::SysTemp, "identity_provider"),
-            // In this path Internal is a storage error while reading an API key.
-            ApiError::BrokerUnavailable | ApiError::Internal => (SaslCode::SysTemp, "storage"),
-            _ => (SaslCode::Sys, "internal"),
+            AuthenticationError::Unauthorized
+            | AuthenticationError::InvalidAccessToken
+            | AuthenticationError::Forbidden => invalid,
+            AuthenticationError::IdentityProviderUnavailable => {
+                (SaslCode::SysTemp, "identity_provider")
+            }
+            AuthenticationError::Storage(_) => (SaslCode::SysTemp, "storage"),
         })?;
     if identity.expires_at <= SystemTime::now() {
         return Err(invalid);

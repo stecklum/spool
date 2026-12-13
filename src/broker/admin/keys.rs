@@ -11,12 +11,10 @@ use serde_json::{Value, json};
 
 use crate::broker::security::ApiKeyId;
 
-use super::{
-    AdminError, Console,
-    inspect::keys::{self, KeyMode, KeyPage},
-    make_audit,
-    session::Role,
-    valid_name,
+use super::{AdminError, Console, audit::make_audit, session::Role};
+use crate::broker::{
+    scope::valid_name,
+    store::inspect::keys::{KeyMode, KeyPage},
 };
 
 pub(super) fn routes() -> Router<Console> {
@@ -55,14 +53,14 @@ async fn list(
             },
         ),
         None => (
-            state.shared.config.active.borrow().authorization.clone(),
+            state.shared.config.current().authorization.clone(),
             KeyMode::AnyLifetime,
         ),
     };
     let page = state
         .shared
         .reader
-        .read(move |db| keys::read(db, &query.namespace, query.after.as_deref(), &policy, mode))
+        .keys(query.namespace, query.after, policy, mode)
         .await?;
     Ok(Json(page))
 }
@@ -98,27 +96,12 @@ async fn issue_key(
         if !keys.enabled {
             return Err(AdminError::Forbidden);
         }
-        let target = target.clone();
         let ttl = keys.max_ttl;
         state
             .shared
             .store
             .with_access_guard(access_guard)
-            .administer(move |store| {
-                if !target
-                    .snapshot()
-                    .authorization
-                    .identities()
-                    .any(|identity| {
-                        identity.namespace() == &namespace && identity.application() == &application
-                    })
-                {
-                    return Ok((None, false));
-                }
-                store
-                    .issue_api_key(&namespace, application, ttl, &audit)
-                    .map(|key| (Some(key), false))
-            })
+            .issue_authorized_key(target.subscribe(), namespace, application, ttl, audit)
             .await?
             .ok_or(AdminError::Invalid("The application has no active policy."))?
     } else {
@@ -126,11 +109,7 @@ async fn issue_key(
             .shared
             .store
             .with_access_guard(access_guard)
-            .administer(move |store| {
-                store
-                    .create_api_key_audited(&namespace, application, Some(&audit))
-                    .map(|key| (key, false))
-            })
+            .create_api_key_audited(namespace, application, audit)
             .await?
     };
     Ok(Json(

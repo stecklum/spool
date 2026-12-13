@@ -19,7 +19,6 @@ mod access;
 pub(crate) mod actor;
 pub(in crate::broker) use actor::AccessGuard;
 pub(in crate::broker) mod administration;
-mod amqp_receipts;
 mod api_keys;
 mod consume;
 #[cfg(test)]
@@ -27,13 +26,17 @@ pub(super) mod crash_tests;
 mod dead_letters;
 pub(in crate::broker) mod delivery_pause;
 pub(in crate::broker) mod history;
+pub(super) mod inspect;
 mod migrations;
 mod namespaces;
+mod projection;
 mod publish;
+mod receipts;
 mod recovery;
 mod resources;
 pub(super) mod retention;
 pub(super) mod retry_policy;
+mod scope;
 pub(super) mod statistics;
 #[cfg(test)]
 mod tests;
@@ -471,14 +474,14 @@ pub(crate) struct SqliteMessageStore {
     retention_enabled: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
-pub(super) struct ReceiveBatchResult {
-    pub deliveries: Vec<LeasedDelivery>,
+pub(super) struct ReceiveBatchResult<T = LeasedDelivery> {
+    pub deliveries: Vec<T>,
     pub next_wakeup_at_unix_ms: Option<i64>,
     // The target needs another storage command before it can be considered empty.
     pub continue_recovery: bool,
 }
 
-impl std::fmt::Debug for ReceiveBatchResult {
+impl<T> std::fmt::Debug for ReceiveBatchResult<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReceiveBatchResult")
             .field("delivery_count", &self.deliveries.len())

@@ -2,10 +2,15 @@ use std::{collections::HashSet, time::SystemTime};
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
-use crate::broker::{access::Snapshot, delivery::DeliveryTarget, message::PublishTarget};
+use crate::broker::{
+    access::{PendingPolicy, Snapshot},
+    delivery::DeliveryTarget,
+    message::PublishTarget,
+};
 
 use super::{
     SqliteMessageStore, StoreError,
+    actor::MessageStoreHandle,
     administration::Audit,
     namespaces::require_namespace,
     resources::{require_delivery_target, require_topic},
@@ -13,9 +18,7 @@ use super::{
 };
 
 impl SqliteMessageStore {
-    pub(in crate::broker) fn load_access_policy(
-        &self,
-    ) -> Result<Option<(i64, String)>, StoreError> {
+    fn load_access_policy(&self) -> Result<Option<(i64, String)>, StoreError> {
         self.connection
             .query_row(
                 "SELECT revision, document FROM auth_policy ORDER BY revision DESC LIMIT 1",
@@ -26,7 +29,7 @@ impl SqliteMessageStore {
             .map_err(StoreError::Admin)
     }
 
-    pub(in crate::broker) fn save_access_policy(
+    fn save_access_policy(
         &mut self,
         expected: i64,
         document: &str,
@@ -92,7 +95,7 @@ impl SqliteMessageStore {
 }
 
 impl SqliteMessageStore {
-    pub(in crate::broker) fn local_account(&self) -> Result<(i64, Option<String>), StoreError> {
+    fn local_account(&self) -> Result<(i64, Option<String>), StoreError> {
         self.connection
             .query_row(
                 "SELECT generation, password_hash FROM local_installation WHERE id = 1",
@@ -102,7 +105,7 @@ impl SqliteMessageStore {
             .map_err(StoreError::Admin)
     }
 
-    pub(in crate::broker) fn save_local_password(
+    fn save_local_password(
         &mut self,
         generation: i64,
         hash: &str,
@@ -125,5 +128,62 @@ impl SqliteMessageStore {
         audit.write(&tx)?;
         tx.commit().map_err(StoreError::Admin)?;
         Ok(next)
+    }
+}
+
+impl MessageStoreHandle {
+    pub(in crate::broker) async fn load_access_policy(
+        &self,
+    ) -> Result<Option<(i64, String)>, StoreError> {
+        self.execute_on_worker("load_access_policy", |store| store.load_access_policy())
+            .await
+    }
+
+    pub(in crate::broker) async fn apply_access_policy(
+        &self,
+        update: PendingPolicy,
+        audit: Audit,
+    ) -> Result<i64, StoreError> {
+        self.execute_on_worker("apply_access_policy", move |store| {
+            update.commit(|expected, document, next| {
+                store.save_access_policy(expected, document, next, &audit)
+            })
+        })
+        .await
+    }
+
+    pub(in crate::broker) async fn local_account(
+        &self,
+    ) -> Result<(i64, Option<String>), StoreError> {
+        self.execute_on_worker("local_account", |store| store.local_account())
+            .await
+    }
+
+    pub(in crate::broker) async fn redeem_password_code(
+        &self,
+        local: crate::broker::access::local::LocalAdmin,
+        digest: [u8; 32],
+        hash: String,
+    ) -> Result<Option<i64>, StoreError> {
+        // Recheck the code on the worker. Complete the generation change even if
+        // the HTTP client disconnects after the command has been admitted.
+        self.execute_on_worker("save_local_password", move |store| {
+            local.redeem(digest, hash, |generation, hash, reset| {
+                store.save_local_password(
+                    generation,
+                    hash,
+                    &Audit {
+                        actor: "local:admin".to_owned(),
+                        action: if reset {
+                            "admin.password.reset"
+                        } else {
+                            "admin.password.set"
+                        },
+                        target: "local admin".to_owned(),
+                    },
+                )
+            })
+        })
+        .await
     }
 }

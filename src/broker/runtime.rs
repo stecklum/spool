@@ -11,14 +11,13 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::config::BrokerConfig;
+use super::telemetry::RuntimeTelemetry;
+use crate::config::{BrokerConfig, startup::Profile};
 
 use super::{
-    admin::{
-        AdminSettings, Console, Deployment,
-        configuration::{self, Active, Configuration, Document},
-    },
+    admin::{AdminSettings, Console, Deployment},
     api,
+    configuration::{self, Active, Configuration, Document},
     health::Health,
     operations::Statistics,
     security::oauth2::OAuth2Verifier,
@@ -33,10 +32,13 @@ type ComponentError = Box<dyn Error + Send + Sync>;
 type ComponentResult = (&'static str, Result<(), ComponentError>);
 
 pub(crate) async fn run_broker(
-    auth: Option<super::access::AccessConfig>,
+    profile: Profile,
+    telemetry: RuntimeTelemetry,
 ) -> Result<(), ComponentError> {
-    if let Some(auth) = auth {
-        return run_target_deployment(auth).await;
+    match profile {
+        Profile::Container => return run_local_default(telemetry).await,
+        Profile::Managed(auth) => return run_target_deployment(*auth, telemetry).await,
+        Profile::Configured => {}
     }
     let admin = AdminSettings::from_env()?;
     let database =
@@ -46,13 +48,13 @@ pub(crate) async fn run_broker(
     let signal = shutdown_signal()?;
     let listener = TcpListener::bind(config.bind_addr).await?;
     run_until_shutdown(signal, |shutdown| {
-        run_configured(listener, config, shutdown, admin, persisted)
+        run_configured(listener, config, shutdown, admin, persisted, telemetry)
     })
     .await
 }
 
 #[cfg(unix)]
-pub(crate) async fn run_local_default() -> Result<(), ComponentError> {
+async fn run_local_default(telemetry: RuntimeTelemetry) -> Result<(), ComponentError> {
     use std::{
         fs,
         os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -78,23 +80,37 @@ pub(crate) async fn run_local_default() -> Result<(), ComponentError> {
         peer.peer_cred()?.uid(),
     )?);
     run_until_shutdown(shutdown_signal()?, |shutdown| {
-        run_target(network, auth, shutdown, true)
+        run_target(
+            network,
+            auth,
+            shutdown,
+            TargetOptions {
+                local_defaults: true,
+                telemetry,
+            },
+        )
     })
     .await
 }
 
 #[cfg(not(unix))]
-pub(crate) async fn run_local_default() -> Result<(), ComponentError> {
+async fn run_local_default(_telemetry: RuntimeTelemetry) -> Result<(), ComponentError> {
     Err(io::Error::other("container defaults require Unix control socket support").into())
 }
 
 #[cfg(not(unix))]
-async fn run_target_deployment(_auth: super::access::AccessConfig) -> Result<(), ComponentError> {
+async fn run_target_deployment(
+    _auth: super::access::AccessConfig,
+    _telemetry: RuntimeTelemetry,
+) -> Result<(), ComponentError> {
     Err(io::Error::other("SPOOL_AUTH_CONFIG requires Unix control socket support").into())
 }
 
 #[cfg(unix)]
-async fn run_target_deployment(auth: super::access::AccessConfig) -> Result<(), ComponentError> {
+async fn run_target_deployment(
+    auth: super::access::AccessConfig,
+    telemetry: RuntimeTelemetry,
+) -> Result<(), ComponentError> {
     use crate::config::TargetNetwork;
 
     let auth = Arc::new(auth);
@@ -106,7 +122,15 @@ async fn run_target_deployment(auth: super::access::AccessConfig) -> Result<(), 
         network.validate_listener(amqp.bind_addr)?;
     }
     run_until_shutdown(shutdown_signal()?, |shutdown| {
-        run_target(network, auth, shutdown, false)
+        run_target(
+            network,
+            auth,
+            shutdown,
+            TargetOptions {
+                local_defaults: false,
+                telemetry,
+            },
+        )
     })
     .await
 }
@@ -134,27 +158,27 @@ where
 }
 
 #[cfg(unix)]
+struct TargetOptions {
+    local_defaults: bool,
+    telemetry: RuntimeTelemetry,
+}
+
+#[cfg(unix)]
 async fn run_target(
     network: crate::config::TargetNetwork,
     auth: Arc<super::access::AccessConfig>,
     shutdown: CancellationToken,
-    local_defaults: bool,
+    options: TargetOptions,
 ) -> Result<(), ComponentError> {
     // The control socket lock serializes startup for the same installation.
     let control =
         super::control::Listener::bind(&auth.control.socket, &auth.control.allowed_uids).await?;
     let persisted = configuration::stored(&network.database_path)?;
-    with_message_store(network.database_path.clone(), local_defaults, |store| {
-        serve_target(
-            network,
-            auth,
-            store,
-            shutdown,
-            persisted,
-            control,
-            local_defaults,
-        )
-    })
+    with_message_store(
+        network.database_path.clone(),
+        options.local_defaults,
+        |store| serve_target(network, auth, store, shutdown, persisted, control, options),
+    )
     .await
 }
 
@@ -166,10 +190,14 @@ async fn serve_target(
     shutdown: CancellationToken,
     persisted: Option<(i64, Document)>,
     control: super::control::Listener,
-    local_defaults: bool,
+    options: TargetOptions,
 ) -> Result<(), ComponentError> {
-    use super::{access::Access, admin::local::LocalAdmin};
+    use super::{access::Access, access::local::LocalAdmin};
 
+    let TargetOptions {
+        local_defaults,
+        telemetry,
+    } = options;
     let access = Access::start(store.clone(), auth.clone()).await?;
     if access.snapshot().revision == 0 {
         tracing::info!("Broker is waiting for its first access policy");
@@ -205,9 +233,10 @@ async fn serve_target(
     let data_listener = TcpListener::bind(network.bind_addr).await?;
     let health = Health::with_policy(access.subscribe());
     let statistics = Statistics::enabled();
-    statistics.set_enabled(configuration.active.borrow().monitoring.is_some());
+    statistics.set_enabled(configuration.current().monitoring.is_some());
     let mut tasks = RuntimeTasks::new(&store, &health, &statistics, shutdown.clone());
-    let authentication = api::target::DataAccess::new(access.clone(), &auth.data)?;
+    let authentication =
+        super::access::authentication::DataAccess::new(access.clone(), &auth.data)?;
     let data_router = api::target::data(
         store.clone(),
         authentication.clone(),
@@ -228,8 +257,7 @@ async fn serve_target(
                 Deployment {
                     bind_address: listener.local_addr()?.to_string(),
                     database: network.database_path.clone(),
-                    telemetry: std::env::var("SPOOL_TELEMETRY")
-                        .unwrap_or_else(|_| if local_defaults { "off" } else { "otlp" }.into()),
+                    telemetry,
                     version: env!("CARGO_PKG_VERSION"),
                     amqp_enabled: auth.amqp.is_some(),
                 },
@@ -328,7 +356,15 @@ pub(crate) async fn run_broker_on(
     config: BrokerConfig,
     shutdown: CancellationToken,
 ) -> Result<(), ComponentError> {
-    run_configured(listener, config, shutdown, None, None).await
+    run_configured(
+        listener,
+        config,
+        shutdown,
+        None,
+        None,
+        RuntimeTelemetry::default(),
+    )
+    .await
 }
 
 async fn run_configured(
@@ -337,10 +373,13 @@ async fn run_configured(
     shutdown: CancellationToken,
     settings: Option<AdminSettings>,
     persisted: Option<(i64, Document)>,
+    telemetry: RuntimeTelemetry,
 ) -> Result<(), ComponentError> {
     config.validate_listener(listener.local_addr()?)?;
     with_message_store(config.database_path.clone(), false, |store| {
-        serve_broker(listener, store, config, shutdown, settings, persisted)
+        serve_broker(
+            listener, store, config, shutdown, settings, persisted, telemetry,
+        )
     })
     .await
 }
@@ -370,6 +409,7 @@ async fn serve_broker(
     shutdown: CancellationToken,
     settings: Option<AdminSettings>,
     persisted: Option<(i64, Document)>,
+    telemetry: RuntimeTelemetry,
 ) -> Result<(), ComponentError> {
     let configured = if settings.is_some() || persisted.is_some() {
         let outbound = settings
@@ -423,7 +463,7 @@ async fn serve_broker(
         Statistics::default()
     };
     if let Some(settings) = &configured {
-        statistics.set_enabled(settings.active.borrow().monitoring.is_some());
+        statistics.set_enabled(settings.current().monitoring.is_some());
     }
     let mut tasks = RuntimeTasks::new(&store, &health, &statistics, shutdown.clone());
     let mut router = if let Some(settings) = &configured {
@@ -433,7 +473,7 @@ async fn serve_broker(
             shutdown.clone(),
             health.clone(),
             statistics.clone(),
-            settings.active.subscribe(),
+            settings.subscribe(),
         )
     } else {
         api::router(
@@ -458,7 +498,7 @@ async fn serve_broker(
                 Deployment {
                     bind_address: listener.local_addr()?.to_string(),
                     database: database_path.clone(),
-                    telemetry: std::env::var("SPOOL_TELEMETRY").unwrap_or_else(|_| "otlp".into()),
+                    telemetry,
                     version: env!("CARGO_PKG_VERSION"),
                     amqp_enabled: false,
                 },
@@ -614,14 +654,14 @@ impl RuntimeTasks {
         configuration: &Configuration,
         scoped_webhook: bool,
     ) {
-        let active = configuration.active.subscribe();
+        let active = configuration.subscribe();
         let stop = self.shutdown.clone();
         self.spawn(
             "statistics sampler",
             run_managed_statistics(statistics, database, active, stop),
         );
 
-        let active = configuration.active.subscribe();
+        let active = configuration.subscribe();
         let stop = self.shutdown.clone();
         self.spawn(
             "webhook adapter",

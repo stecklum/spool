@@ -5,13 +5,13 @@ use serde::Serialize;
 
 use crate::broker::security::authorization::AuthorizationPolicy;
 
-use super::super::now_ms;
+use super::now_ms;
 
 const PAGE_SIZE: usize = 100;
-const LIST_API_KEYS: &str = include_str!("../../store/scripts/list_api_keys.sql");
+const LIST_API_KEYS: &str = include_str!("../scripts/list_api_keys.sql");
 
 #[derive(Clone, Copy)]
-pub(in crate::broker::admin) enum KeyMode {
+pub(in crate::broker) enum KeyMode {
     AnyLifetime,
     ExpiringOnly,
     Disabled,
@@ -19,7 +19,7 @@ pub(in crate::broker::admin) enum KeyMode {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(in crate::broker::admin) struct KeyPage {
+pub(in crate::broker) struct KeyPage {
     items: Vec<KeyItem>,
     next_after: Option<String>,
     sampled_at_ms: i64,
@@ -46,7 +46,20 @@ enum KeyStatus {
     Valid,
 }
 
-pub(in crate::broker::admin) fn read(
+impl super::Reader {
+    pub(in crate::broker) async fn keys(
+        &self,
+        namespace: String,
+        after: Option<String>,
+        policy: std::sync::Arc<AuthorizationPolicy>,
+        mode: KeyMode,
+    ) -> Result<KeyPage, super::ReadError> {
+        self.read(move |db| read(db, &namespace, after.as_deref(), &policy, mode))
+            .await
+    }
+}
+
+fn read(
     db: &Connection,
     namespace: &str,
     after: Option<&str>,

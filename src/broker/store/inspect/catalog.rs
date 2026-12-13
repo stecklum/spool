@@ -1,18 +1,29 @@
 use rusqlite::{Connection, ErrorCode, params};
 use serde::Serialize;
 
-use crate::broker::store::delivery_pause::{DeliveryState, read_delivery_state};
-
-use super::{
-    super::{CatalogQuery, ResourceKind, now_ms},
-    Scope,
+use crate::broker::store::{
+    administration::ResourceKind,
+    delivery_pause::{DeliveryState, read_delivery_state},
+    projection::{self, CatalogCounts},
 };
+
+use super::{NamespaceAccess, Scope, now_ms};
+
+#[derive(serde::Deserialize)]
+pub(in crate::broker) struct CatalogQuery {
+    pub(in crate::broker) kind: ResourceKind,
+    pub(in crate::broker) namespace: Option<String>,
+    pub(in crate::broker) topic: Option<String>,
+    pub(in crate::broker) after: Option<String>,
+    #[serde(default)]
+    pub(in crate::broker) counts: bool,
+}
 
 const PAGE_SIZE: usize = 100;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(in crate::broker::admin) struct CatalogPage {
+pub(in crate::broker) struct CatalogPage {
     items: Vec<CatalogItem>,
     next_after: Option<String>,
     sampled_at_ms: Option<i64>,
@@ -34,14 +45,18 @@ struct CatalogItem {
     cursor: String,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CatalogCounts {
-    pending: i64,
-    dead_lettered: i64,
+impl super::Reader {
+    pub(in crate::broker) async fn catalog(
+        &self,
+        query: CatalogQuery,
+        allowed: NamespaceAccess,
+    ) -> Result<CatalogPage, super::ReadError> {
+        self.read(move |db| read(db, query, allowed.into_sql_filter()))
+            .await
+    }
 }
 
-pub(in crate::broker::admin) fn read(
+fn read(
     db: &mut Connection,
     query: CatalogQuery,
     allowed_namespaces: Option<String>,
@@ -183,23 +198,5 @@ fn count_deliveries(
             scope.name = Some(item.name.clone());
         }
     }
-    let mut values = Vec::new();
-    let conditions = scope.conditions("d", &mut values);
-    db.query_row(
-        &format!(
-            "SELECT
-            (SELECT count(*) FROM deliveries d WHERE d.state='available'{conditions}) +
-            (SELECT count(*) FROM deliveries d WHERE d.state='leased'{conditions}),
-            (SELECT count(*) FROM deliveries d WHERE d.state='dead_lettered'{conditions}
-             AND NOT EXISTS (SELECT 1 FROM admin_redrives r
-              WHERE r.source_delivery=d.id AND r.removed_at_ms IS NOT NULL))"
-        ),
-        rusqlite::params_from_iter(values),
-        |row| {
-            Ok(CatalogCounts {
-                pending: row.get(0)?,
-                dead_lettered: row.get(1)?,
-            })
-        },
-    )
+    projection::catalog_counts(db, &scope)
 }

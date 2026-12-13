@@ -44,7 +44,23 @@ struct PublishCommand {
     response: oneshot::Sender<Result<PublishOutcome, StoreError>>,
 }
 
-type AdminCommand = Box<dyn FnOnce(&mut SqliteMessageStore, &Notify, Option<&AccessGuard>) + Send>;
+pub(super) enum Availability {
+    Unchanged,
+    Notify,
+}
+
+impl Availability {
+    pub(super) fn changed(changed: bool) -> Self {
+        if changed {
+            Self::Notify
+        } else {
+            Self::Unchanged
+        }
+    }
+}
+
+type StoreOperation =
+    Box<dyn FnOnce(&mut SqliteMessageStore, &Notify, Option<&AccessGuard>) + Send>;
 
 #[derive(Clone)]
 pub(in crate::broker) struct AccessGuard {
@@ -157,13 +173,16 @@ impl ReceiveBatchRequest {
             &self.target,
             self.limit,
             SystemTime::now,
-            |_| Ok(()),
+            Ok,
         )
     }
 }
 
 enum MessageStoreCommand {
-    Admin(AdminCommand),
+    Operation {
+        operation: &'static str,
+        run: StoreOperation,
+    },
     Prune {
         namespace: EntityName,
         options: super::retention::PruneOptions,
@@ -183,28 +202,19 @@ enum MessageStoreCommand {
     },
     Publish(PublishCommand),
     #[cfg(all(unix, feature = "amqp"))]
-    PublishAmqpWithReceipt {
+    PublishWithReceipt {
         identity: ApplicationIdentity,
         message: Box<NewMessage>,
         receipt_id: Uuid,
         response: oneshot::Sender<Result<PublishOutcome, StoreError>>,
     },
-    ReadAmqpPublishReceipt {
+    ReadPublishReceipt {
         identity: ApplicationIdentity,
         receipt_id: Uuid,
         response: oneshot::Sender<Result<Option<(PublishTarget, PublishOutcome)>, StoreError>>,
     },
     ReceiveBatch {
         request: Box<ReceiveBatchRequest>,
-        response: oneshot::Sender<Result<ReceiveBatchResult, StoreError>>,
-    },
-    #[cfg(all(unix, feature = "amqp"))]
-    ReceiveAmqp {
-        access: ConsumerAccess,
-        namespace: EntityName,
-        target: DeliveryTarget,
-        max_message_size: Option<u32>,
-        sdk: bool,
         response: oneshot::Sender<Result<ReceiveBatchResult, StoreError>>,
     },
     Complete {
@@ -320,7 +330,7 @@ enum MessageStoreCommand {
 impl MessageStoreCommand {
     fn operation(&self) -> &'static str {
         match self {
-            Self::Admin(_) => "admin",
+            Self::Operation { operation, .. } => operation,
             Self::Prune { .. } => "prune",
             Self::RetentionTick { .. } => "retention_tick",
             Self::HealthCheck { .. } => "health_check",
@@ -328,11 +338,9 @@ impl MessageStoreCommand {
             Self::Insert { .. } => "insert",
             Self::Publish(_) => "publish",
             #[cfg(all(unix, feature = "amqp"))]
-            Self::PublishAmqpWithReceipt { .. } => "publish_amqp_with_receipt",
-            Self::ReadAmqpPublishReceipt { .. } => "read_amqp_publish_receipt",
+            Self::PublishWithReceipt { .. } => "publish_amqp_with_receipt",
+            Self::ReadPublishReceipt { .. } => "read_amqp_publish_receipt",
             Self::ReceiveBatch { .. } => "receive_batch",
-            #[cfg(all(unix, feature = "amqp"))]
-            Self::ReceiveAmqp { .. } => "receive_batch",
             Self::Complete { .. } => "complete",
             Self::CompleteBatch { .. } => "complete_batch",
             Self::Renew { .. } => "renew",
@@ -400,9 +408,8 @@ impl MessageStoreHandle {
         namespace: EntityName,
         topic: EntityName,
     ) -> Result<(), StoreError> {
-        self.administer(move |store| {
+        self.execute_on_worker("require_topic", move |store| {
             super::resources::require_topic(&store.connection, &namespace, &topic)
-                .map(|()| ((), false))
         })
         .await
     }
@@ -412,10 +419,8 @@ impl MessageStoreHandle {
         namespace: EntityName,
         target: DeliveryTarget,
     ) -> Result<DeliveryState, StoreError> {
-        self.administer(move |store| {
-            store
-                .delivery_state(&namespace, &target)
-                .map(|state| (state, false))
+        self.execute_on_worker("delivery_state", move |store| {
+            store.delivery_state(&namespace, &target)
         })
         .await
     }
@@ -445,30 +450,49 @@ impl MessageStoreHandle {
             },
             target: format!("{}/{}", namespace.as_str(), resource),
         };
-        self.administer(move |store| store.set_delivery_state(&namespace, &target, paused, &audit))
-            .await
+        self.execute_with_availability("set_delivery_state", move |store| {
+            store
+                .set_delivery_state(&namespace, &target, paused, &audit)
+                .map(|(state, changed)| (state, Availability::changed(changed)))
+        })
+        .await
     }
 
-    pub(in crate::broker) async fn administer<T: Send + 'static>(
+    pub(super) async fn execute_on_worker<T: Send + 'static>(
         &self,
-        work: impl FnOnce(&mut SqliteMessageStore) -> Result<(T, bool), StoreError> + Send + 'static,
+        operation: &'static str,
+        work: impl FnOnce(&mut SqliteMessageStore) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<T, StoreError> {
-        self.request(|response| {
-            MessageStoreCommand::Admin(Box::new(move |store, availability, guard| {
+        self.execute_with_availability(operation, move |store| {
+            work(store).map(|result| (result, Availability::Unchanged))
+        })
+        .await
+    }
+
+    pub(super) async fn execute_with_availability<T: Send + 'static>(
+        &self,
+        operation: &'static str,
+        work: impl FnOnce(&mut SqliteMessageStore) -> Result<(T, Availability), StoreError>
+        + Send
+        + 'static,
+    ) -> Result<T, StoreError> {
+        self.request(|response| MessageStoreCommand::Operation {
+            operation,
+            run: Box::new(move |store, availability, guard| {
                 let result = guard
                     .map_or(Ok(()), |guard| guard.check_store(store))
                     .and_then(|()| work(store))
                     .map(|(value, wake)| {
-                        if wake {
+                        if matches!(wake, Availability::Notify) {
                             availability.notify_waiters();
                         }
                         value
                     });
                 if let Err(error) = &result {
-                    store.metrics.storage_failure("admin", error);
+                    store.metrics.storage_failure(operation, error);
                 }
                 let _ = response.send(result);
-            }))
+            }),
         })
         .await
     }
@@ -601,21 +625,24 @@ impl MessageStoreHandle {
     }
 
     #[cfg(all(unix, feature = "amqp"))]
-    pub(in crate::broker) async fn receive_amqp(
+    pub(in crate::broker) async fn receive_checked<T: Send + 'static>(
         &self,
         access: ConsumerAccess,
         namespace: EntityName,
         target: DeliveryTarget,
-        max_message_size: Option<u32>,
-        sdk: bool,
-    ) -> Result<ReceiveBatchResult, StoreError> {
-        self.request(|response| MessageStoreCommand::ReceiveAmqp {
-            access,
-            namespace,
-            target,
-            max_message_size,
-            sdk,
-            response,
+        transport: Transport,
+        // A synchronous, side-effect-free check only. No I/O on the writer.
+        prepare: impl Fn(LeasedDelivery) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<ReceiveBatchResult<T>, StoreError> {
+        self.execute_on_worker("receive_batch", move |store| {
+            store.receive_batch_checked(
+                (&access, transport),
+                &namespace,
+                &target,
+                1,
+                SystemTime::now,
+                prepare,
+            )
         })
         .await
     }
@@ -801,13 +828,13 @@ impl MessageStoreHandle {
     }
 
     #[cfg(all(unix, feature = "amqp"))]
-    pub(in crate::broker) async fn publish_with_amqp_receipt(
+    pub(in crate::broker) async fn publish_with_receipt(
         &self,
         identity: ApplicationIdentity,
         message: NewMessage,
         receipt_id: Uuid,
     ) -> Result<PublishOutcome, StoreError> {
-        self.request(|response| MessageStoreCommand::PublishAmqpWithReceipt {
+        self.request(|response| MessageStoreCommand::PublishWithReceipt {
             identity,
             message: Box::new(message),
             receipt_id,
@@ -816,12 +843,12 @@ impl MessageStoreHandle {
         .await
     }
 
-    pub(in crate::broker) async fn read_amqp_publish_receipt(
+    pub(in crate::broker) async fn read_publish_receipt(
         &self,
         identity: ApplicationIdentity,
         receipt_id: Uuid,
     ) -> Result<Option<(PublishTarget, PublishOutcome)>, StoreError> {
-        self.request(|response| MessageStoreCommand::ReadAmqpPublishReceipt {
+        self.request(|response| MessageStoreCommand::ReadPublishReceipt {
             identity,
             receipt_id,
             response,
@@ -1003,10 +1030,8 @@ impl MessageStoreHandle {
         ttl: Duration,
         audit: Audit,
     ) -> Result<IssuedApiKey, StoreError> {
-        self.administer(move |store| {
-            store
-                .issue_api_key(&namespace, application, ttl, &audit)
-                .map(|issued| (issued, false))
+        self.execute_on_worker("issue_api_key", move |store| {
+            store.issue_api_key(&namespace, application, ttl, &audit)
         })
         .await
     }
@@ -1043,10 +1068,10 @@ impl MessageStoreHandle {
         id: ApiKeyId,
         audit: Audit,
     ) -> Result<(), StoreError> {
-        self.administer(move |store| {
+        self.execute_with_availability("revoke_api_key", move |store| {
             store
                 .revoke_api_key_audited(&namespace, id, Some(&audit))
-                .map(|()| ((), true))
+                .map(|()| ((), Availability::Notify))
         })
         .await
     }
@@ -1084,8 +1109,10 @@ impl MessageStoreHandle {
         &self,
         namespace: EntityName,
     ) -> Result<super::retention::RetentionPolicy, StoreError> {
-        self.administer(move |store| store.retention_policy(&namespace).map(|p| (p, false)))
-            .await
+        self.execute_on_worker("retention_policy", move |store| {
+            store.retention_policy(&namespace)
+        })
+        .await
     }
 
     pub(in crate::broker) async fn configure_retention(
@@ -1094,10 +1121,8 @@ impl MessageStoreHandle {
         input: super::retention::RetentionUpdate,
         actor: String,
     ) -> Result<super::retention::RetentionPolicy, StoreError> {
-        self.administer(move |store| {
-            store
-                .configure_retention(&namespace, input, actor)
-                .map(|p| (p, false))
+        self.execute_on_worker("configure_retention", move |store| {
+            store.configure_retention(&namespace, input, actor)
         })
         .await
     }
@@ -1321,7 +1346,9 @@ fn run_command(
         }};
     }
     match command {
-        MessageStoreCommand::Admin(command) => command(store, availability, access_guard.as_ref()),
+        MessageStoreCommand::Operation { run, .. } => {
+            run(store, availability, access_guard.as_ref())
+        }
         MessageStoreCommand::Prune {
             namespace,
             options,
@@ -1370,56 +1397,30 @@ fn run_command(
             reply!(response, result);
         }
         #[cfg(all(unix, feature = "amqp"))]
-        MessageStoreCommand::PublishAmqpWithReceipt {
+        MessageStoreCommand::PublishWithReceipt {
             identity,
             message,
             receipt_id,
             response,
         } => {
             let result = check_access(store)
-                .and_then(|()| store.publish_with_amqp_receipt(&identity, *message, receipt_id));
+                .and_then(|()| store.publish_with_receipt(&identity, *message, receipt_id));
             if matches!(&result, Ok(PublishOutcome::Created(_))) {
                 availability.notify_waiters();
             }
             reply!(response, result);
         }
-        MessageStoreCommand::ReadAmqpPublishReceipt {
+        MessageStoreCommand::ReadPublishReceipt {
             identity,
             receipt_id,
             response,
         } => {
             let result = check_access(store)
-                .and_then(|()| store.read_amqp_publish_receipt(&identity, receipt_id));
+                .and_then(|()| store.read_publish_receipt(&identity, receipt_id));
             reply!(response, result);
         }
         MessageStoreCommand::ReceiveBatch { request, response } => {
             reply!(response, request.reserve(store));
-        }
-        #[cfg(all(unix, feature = "amqp"))]
-        MessageStoreCommand::ReceiveAmqp {
-            access,
-            namespace,
-            target,
-            max_message_size,
-            sdk,
-            response,
-        } => {
-            let result = check_access(store).and_then(|()| {
-                store.receive_batch_checked(
-                    (&access, Transport::Amqp),
-                    &namespace,
-                    &target,
-                    1,
-                    SystemTime::now,
-                    |delivery| match max_message_size {
-                        Some(maximum) => {
-                            crate::broker::amqp::messages::check_size(delivery, maximum, sdk)
-                        }
-                        None => Ok(()),
-                    },
-                )
-            });
-            reply!(response, result);
         }
         MessageStoreCommand::Complete {
             access,

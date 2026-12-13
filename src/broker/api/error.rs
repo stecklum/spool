@@ -10,6 +10,7 @@ use axum::{
 use serde::Serialize;
 
 use crate::broker::{
+    access::authentication::AuthenticationError,
     message::MessageError,
     resource::ResourceError,
     security::{authorization::AuthorizationError, rate_limit::RateLimitError},
@@ -296,6 +297,18 @@ impl From<RateLimitError> for ApiError {
                 );
                 Self::Internal
             }
+        }
+    }
+}
+
+impl From<AuthenticationError> for ApiError {
+    fn from(error: AuthenticationError) -> Self {
+        match error {
+            AuthenticationError::Unauthorized => Self::Unauthorized,
+            AuthenticationError::Forbidden => Self::Forbidden,
+            AuthenticationError::InvalidAccessToken => Self::InvalidAccessToken,
+            AuthenticationError::IdentityProviderUnavailable => Self::IdentityProviderUnavailable,
+            AuthenticationError::Storage(error) => error.into(),
         }
     }
 }

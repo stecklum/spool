@@ -1,5 +1,7 @@
 use super::*;
+use crate::broker::scope::messages::MessageQuery;
 use crate::broker::store::SqliteMessageStore;
+use serde_json::{Value, json};
 
 fn database() -> (tempfile::TempDir, Connection) {
     let dir = tempfile::tempdir().unwrap();
@@ -18,8 +20,7 @@ fn database() -> (tempfile::TempDir, Connection) {
 
 fn list(db: &mut Connection, fields: Value) -> Value {
     let query: MessageQuery = serde_json::from_value(fields).unwrap();
-    let page = query.validate().unwrap();
-    messages(db, query, page, None).unwrap()
+    json!(messages(db, query.validate().unwrap(), None).unwrap())
 }
 
 #[test]
@@ -56,7 +57,7 @@ fn scheduled_topic_filter_and_ttl_follow_subscription_clock() {
     let paused = &list(&mut db, sub.clone())["items"][0];
     assert_eq!(paused["availableInMs"], 60_000);
     assert_eq!(paused["ttlRemainingMs"], 2_000);
-    let detail = message(&mut db, 1, false, i64::MAX, None).unwrap().unwrap();
+    let detail = json!(message(&mut db, 1, false, i64::MAX, None).unwrap().unwrap());
     assert_eq!(detail["deliveries"][0]["ttlRemainingMs"], 2_000);
 
     db.execute("UPDATE delivery_pause_periods SET resumed_at_ms=?1", [now])
@@ -90,7 +91,7 @@ fn history_refresh_projects_the_current_status_without_reserving() {
             [available],
         )
         .unwrap();
-        let row = delivery_history(&mut db, "demo", 1).unwrap().unwrap();
+        let row = json!(delivery_history(&mut db, "demo", 1).unwrap().unwrap());
         assert_eq!(row["status"], status);
         assert_eq!(row["history"]["state"], "available");
         assert_eq!(row["history"]["attemptCount"], 1);
@@ -113,7 +114,7 @@ fn ready_since_starts_at_resume_and_preserves_later_availability() {
     let item = &list(&mut db, ready.clone())["items"][0];
     assert_eq!(item["availableAtMs"], 10_000);
     assert!(item["ttlRemainingMs"].is_null());
-    let detail = message(&mut db, 1, false, i64::MAX, None).unwrap().unwrap();
+    let detail = json!(message(&mut db, 1, false, i64::MAX, None).unwrap().unwrap());
     assert_eq!(detail["deliveries"][0]["availableAtMs"], 10_000);
     db.execute(
         "UPDATE deliveries SET available_at_unix_ms=3000,attempt_count=1",
@@ -153,4 +154,39 @@ fn scheduled_listing_skips_completed_history() {
         json!({"namespace":"demo","kind":"queue","name":"jobs","state":"scheduled"}),
     );
     assert_eq!(result["items"][0]["subject"], "later");
+}
+
+#[test]
+fn expired_leases_overlap_ttl_in_counts_and_filters_but_have_one_display_status() {
+    let (_dir, mut db) = database();
+    db.execute_batch(
+        "INSERT INTO messages
+         (namespace,target_kind,target_name,subject,content_type,payload,headers_json,
+          accepted_at_unix_ms,ttl_ms,acceptance_expires_at_unix_ms)
+         VALUES ('demo','queue','jobs','job','text/plain',X'00','[]',1,1000,1001);
+         INSERT INTO deliveries (namespace,message_id,target_kind,target_name,state,attempt_count,
+            available_at_unix_ms,message_expires_at_unix_ms,lease_token,lease_expires_at_unix_ms)
+         VALUES ('demo',1,'queue','jobs','leased',1,1,1001,zeroblob(16),1001);",
+    )
+    .unwrap();
+    let queue = json!({"namespace":"demo","kind":"queue","name":"jobs"});
+    for scope in [queue.clone(), json!({"namespace":"demo"}), json!({})] {
+        let totals = json!(
+            crate::broker::store::projection::scope_counts(
+                &db,
+                now_ms(),
+                &serde_json::from_value(scope).unwrap()
+            )
+            .unwrap()
+        );
+        assert_eq!(totals["expiredLeases"], 1);
+        assert_eq!(totals["ttlDue"], 1);
+        assert_eq!(totals["pending"], 1);
+    }
+    for filter in ["expired_lease", "ttl_due"] {
+        let mut query = queue.clone();
+        query["state"] = json!(filter);
+        let found = list(&mut db, query);
+        assert_eq!(found["items"][0]["status"], "ttl_due");
+    }
 }

@@ -180,24 +180,24 @@ async fn amqp_publish_receipt_commands_enforce_access_and_report_storage_operati
     let message = || message_with_key(target.clone(), Bytes::from_static(b"job"), None);
     assert!(matches!(
         expired
-            .publish_with_amqp_receipt(identity.clone(), message(), receipt_id)
+            .publish_with_receipt(identity.clone(), message(), receipt_id)
             .await,
         Err(StoreError::CredentialInvalid)
     ));
     let published = store
-        .publish_with_amqp_receipt(identity.clone(), message(), receipt_id)
+        .publish_with_receipt(identity.clone(), message(), receipt_id)
         .await
         .unwrap();
     assert!(matches!(published, PublishOutcome::Created(_)));
     assert!(matches!(
         expired
-            .read_amqp_publish_receipt(identity.clone(), receipt_id)
+            .read_publish_receipt(identity.clone(), receipt_id)
             .await,
         Err(StoreError::CredentialInvalid)
     ));
     assert_eq!(
         store
-            .read_amqp_publish_receipt(identity, receipt_id)
+            .read_publish_receipt(identity, receipt_id)
             .await
             .unwrap(),
         Some((target, published))

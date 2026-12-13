@@ -636,7 +636,7 @@ impl Oidc {
             issuer.as_str().to_owned()
         };
         let mut file = std::fs::File::open(secret_file)?;
-        let secret = super::read_bounded(&mut file, 4096)?;
+        let secret = crate::config::read_bounded(&mut file, 4096)?;
         let client_secret = secret.trim_end_matches(['\r', '\n']).to_owned();
         if client_secret.is_empty() || client_id.is_empty() || client_id.len() > 256 {
             return Err("Missing OIDC client credentials".into());
@@ -766,7 +766,7 @@ impl Oidc {
         let now = unix_now();
         if claims.nonce != flow.nonce
             || claims.iat > now.saturating_add(60)
-            || !super::valid_subject(&claims.sub)
+            || !valid_subject(&claims.sub)
             || !audience.contains(&self.client_id)
             || (audience.len() > 1 || claims.azp.is_some())
                 && claims.azp.as_deref() != Some(&self.client_id)
@@ -802,7 +802,7 @@ impl Oidc {
 }
 
 pub(super) fn unix_now() -> u64 {
-    super::now_ms().max(0) as u64 / 1000
+    crate::broker::now_ms().max(0) as u64 / 1000
 }
 
 async fn decode_response<T: serde::de::DeserializeOwned>(
@@ -823,6 +823,10 @@ async fn decode_response<T: serde::de::DeserializeOwned>(
         body.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&body).map_err(|_| AdminError::Unavailable)
+}
+
+pub(super) fn valid_subject(subject: &str) -> bool {
+    (1..=256).contains(&subject.len()) && !subject.chars().any(char::is_control)
 }
 
 #[cfg(test)]

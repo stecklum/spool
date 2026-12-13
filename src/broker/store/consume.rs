@@ -30,7 +30,7 @@ pub(super) mod crash_tests;
 mod tests;
 
 pub(super) const RECOVERY_BUDGET: usize = 32;
-const LEASE_DURATION_MS: i64 = 30_000;
+use crate::broker::limits::LEASE_DURATION_MS;
 const MAX_RECEIVE_BATCH_SIZE: usize = 100;
 const SELECT_AVAILABLE_QUEUE: &str = include_str!("scripts/select_available_queue_delivery.sql");
 const SELECT_AVAILABLE_SUBSCRIPTION: &str =
@@ -323,25 +323,18 @@ impl SqliteMessageStore {
         limit: usize,
         now: impl FnOnce() -> SystemTime,
     ) -> Result<ReceiveBatchResult, StoreError> {
-        self.receive_batch_checked(
-            (access, Transport::Http),
-            namespace,
-            target,
-            limit,
-            now,
-            |_| Ok(()),
-        )
+        self.receive_batch_checked((access, Transport::Http), namespace, target, limit, now, Ok)
     }
 
-    pub(super) fn receive_batch_checked(
+    pub(super) fn receive_batch_checked<T>(
         &mut self,
         (access, transport): (&ConsumerAccess, Transport),
         namespace: &EntityName,
         target: &DeliveryTarget,
         limit: usize,
         now: impl FnOnce() -> SystemTime,
-        check: impl Fn(&LeasedDelivery) -> Result<(), StoreError>,
-    ) -> Result<ReceiveBatchResult, StoreError> {
+        prepare: impl Fn(LeasedDelivery) -> Result<T, StoreError>,
+    ) -> Result<ReceiveBatchResult<T>, StoreError> {
         access
             .authorize(namespace, target)
             .map_err(|_| StoreError::Forbidden)?;
@@ -386,7 +379,7 @@ impl SqliteMessageStore {
                     candidate,
                     clock,
                     (access.lease_owner(), transport),
-                    &check,
+                    &prepare,
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -526,15 +519,15 @@ fn next_wakeup_at(
     .map_err(StoreError::Receive)
 }
 
-fn reserve_delivery(
+fn reserve_delivery<T>(
     tx: &Transaction<'_>,
     namespace: &EntityName,
     target: &DeliveryTarget,
     candidate: ReceiveCandidate,
     clock: TargetClock,
     (owner_application, transport): (Option<&str>, Transport),
-    check: &impl Fn(&LeasedDelivery) -> Result<(), StoreError>,
-) -> Result<LeasedDelivery, StoreError> {
+    prepare: &impl Fn(LeasedDelivery) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
     let id = delivery_id_from_sql(candidate.id)?;
     let message = candidate
         .message
@@ -575,7 +568,9 @@ fn reserve_delivery(
         lease,
         attempt_count,
     );
-    check(&delivery)?;
+    // A rejected candidate consumes neither an attempt nor a lease. The
+    // prepared result is only returned to the adapter after the batch commits.
+    let prepared = prepare(delivery)?;
     let token = lease.token();
     let token_bytes: &[u8] = token.as_bytes();
     let affected = tx
@@ -609,7 +604,7 @@ fn reserve_delivery(
         transport,
     )
     .map_err(StoreError::Receive)?;
-    Ok(delivery)
+    Ok(prepared)
 }
 
 fn delivery_id_to_sql(id: DeliveryId) -> rusqlite::Result<i64> {

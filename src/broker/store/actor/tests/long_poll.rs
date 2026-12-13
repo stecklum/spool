@@ -173,7 +173,9 @@ async fn authenticated_commands_recheck_policy_and_credentials_on_the_worker() {
     ));
     assert!(matches!(
         stale
-            .administer::<()>(|_| panic!("revoked management write reached the store"))
+            .execute_on_worker::<()>("test", |_| panic!(
+                "revoked management write reached the store"
+            ))
             .await,
         Err(StoreError::AccessChanged)
     ));
