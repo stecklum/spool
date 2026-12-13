@@ -34,13 +34,19 @@ updates:
       nuget-shared:
         patterns: ["*"]
         group-by: dependency-name
+    ignore:
+      # Keep Spool.Client compatible with hosts that reference Microsoft.Extensions 10.x.
+      - dependency-name: "Microsoft.Extensions.Hosting.Abstractions"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "Microsoft.Extensions.Http"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: dotnet-sdk
     directory: /
     schedule:
       interval: weekly
     ignore:
-      # Moving to a new .NET major also requires updating the projects and release runtime.
+      # Keep the build SDK on .NET 10 until the next planned toolchain upgrade.
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
 

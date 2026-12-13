@@ -1,4 +1,4 @@
-# Experimental AMQP 1.0
+# AMQP 1.0
 
 SPOOL can expose its queues and subscriptions to AMQP 1.0 clients over a dedicated TLS listener. HTTP and AMQP use the same persistent messages, policies, and delivery state. A worker can consume over AMQP a message published over HTTP, or the other way round.
 
@@ -6,7 +6,7 @@ SPOOL can expose its queues and subscriptions to AMQP 1.0 clients over a dedicat
 
 ## Enable the listener
 
-Use a container image built with AMQP support, or build from source with `cargo build --release --locked --features experimental-amqp`. Set `SPOOL_AUTH_CONFIG` to an [access configuration](auth-profiles.md) and add the optional block below.
+Use a container image built with AMQP support, or build from source with `cargo build --release --locked --features amqp`. Set `SPOOL_AUTH_CONFIG` to an [access configuration](auth-profiles.md) and add the optional block below.
 
 ```toml
 [amqp]
@@ -34,6 +34,8 @@ Provide credentials through client options instead of embedding them in the URL.
 
 Issuing an API key or adding an OAuth2 binding works the same as for HTTP. Changing the access policy closes active AMQP connections. Credential expiry also closes the connection, and the broker checks for API key revocation on every storage operation. For OAuth2, obtain a fresh access token before reconnecting. Management credentials are scoped to the management listener.
 
+SASL `auth` indicates rejected credentials. SASL `sys-temp` indicates a temporary problem such as an unavailable identity provider or storage worker, an unapplied policy, or rate limiting. Spool.Client workers reconnect with backoff after `sys-temp` and fetch credentials for each attempt. Fix rejected or expired credentials before restarting a worker that stopped with an authentication error.
+
 ## .NET client
 
 Install `Spool.Client` for .NET 10 and configure the AMQP transport in the [worker example](dotnet-sdk.md#run-the-example). Use a trusted certificate for the AMQPS origin.
@@ -52,9 +54,10 @@ Install `Spool.Client` for .NET 10 and configure the AMQP transport in the [work
 | String `properties.correlation-id` | Correlation ID |
 | String application properties | SPOOL message headers |
 | String `spool-deduplication-key` application property | Optional publish deduplication key |
-| `header.ttl` | TTL in milliseconds, between 1 second and 7 days. Publishes with `properties.absolute-expiry-time` are rejected. |
+| Symbol `x-opt-spool-scheduled-at` message annotation | Optional UTC Unix timestamp in milliseconds, encoded as an AMQP signed `long`. A new schedule must be within the next 30 days. Invalid schedules return `amqp:invalid-field`. |
+| `header.ttl` | TTL in milliseconds, between 1 second and 7 days. TTL starts at the scheduled time or at acceptance for immediate messages. Publishes with `properties.absolute-expiry-time` are rejected. |
 
-The sender link determines the destination. Receive transfers include the SPOOL message ID as an AMQP unsigned long, the payload, subject, content type, correlation ID, and application headers. The delivery header marks the message as durable and reports prior attempts in `delivery-count`. Use a stable deduplication key and the same publish contents when retrying after an unknown publish outcome.
+The sender link determines the destination. An `Accepted` disposition for a scheduled message confirms storage. The broker supplies the first delivery when its schedule is due. Receive transfers include the SPOOL message ID as an AMQP unsigned long, the payload, subject, content type, correlation ID, and application headers. The delivery header marks the message as durable and reports prior attempts in `delivery-count`. Use a stable deduplication key and the same publish contents when retrying after an unknown publish outcome.
 
 | Consumer disposition | SPOOL action |
 | --- | --- |
@@ -69,9 +72,11 @@ The broker checks the encoded message against the receiver link's advertised siz
 
 With drain credit, the broker sends available messages before returning unused credit. When a drain has credit for several messages, settle each delivery as it arrives to progress the drain.
 
+A paused queue or subscription stops granting new AMQP deliveries. A draining link can return unused credit. A link waiting with credit can receive again after the target resumes. Existing leases can still be settled before their deadlines. [Delivery pause behavior](messaging.md#pause-delivery)
+
 ## Limits and supported scope
 
-The experiment supports static links, transfer format 0, and a single binary data section. It excludes AMQP 0-9-1, AMQP transactions, dynamic nodes, link resumption, client-side filters, AMQP lease renewal, and Azure Service Bus APIs or CBS. Queue and subscription configuration, inspection, and redrive use SPOOL's existing administration surfaces.
+The supported AMQP 1.0 profile uses static links, transfer format 0, and a single binary data section. It excludes AMQP 0-9-1, AMQP transactions, dynamic nodes, link resumption, client-side filters, AMQP lease renewal, and Azure Service Bus APIs or CBS. Queue and subscription configuration, inspection, and redrive use SPOOL's existing administration surfaces.
 
 The listener admits up to 32 simultaneous connections, with eight concurrent handshakes and a ten-second handshake deadline. Each connection supports up to four sessions and eight links. The frame limit is 64 KiB and the reassembly limit is 272 KiB. At most one outbound delivery per link is unsettled. The AMQP listener has a shared budget of 25 storage operations per second with a burst of 25, in addition to the broker's shared global and per-application limits.
 
@@ -79,4 +84,16 @@ An attached AMQP receiver uses one of the application's two consumer slots until
 
 The broker reserves capacity for settlement when it admits a receive. An empty receive returns the unused settlement capacity and waits for storage activity, flow changes, or the next scheduled delivery.
 
-Continue to use the HTTP listener for `/livez` and `/readyz`. The AMQP listener logs startup and uses the existing storage and messaging metrics. Broker diagnostics omit raw protocol frames and credentials.
+Use the HTTP listener for `/livez` and `/readyz`. Check the AMQP application path with an authenticated publish and consume on a dedicated queue, including settlement. For SDK clients this also checks that the AMQP and HTTP data endpoints route to the same broker.
+
+The AMQP listener exports these OpenTelemetry instruments alongside storage and messaging metrics.
+
+| Metric | What it measures |
+| --- | --- |
+| `spool.broker.amqp.connections.current` | Gauge for authenticated connections currently open |
+| `spool.broker.amqp.connections.active` | UpDownCounter for authenticated connections entering and leaving |
+| `spool.broker.amqp.handshakes` | Handshakes grouped by outcome and reason |
+| `spool.broker.amqp.connections.refused` | Incoming sockets closed before negotiation because the connection or handshake limit was reached |
+| `spool.broker.amqp.publish.outcomes` | Publish transfers grouped by accepted, rejected or unknown commit outcome |
+
+Use handshake outcome and refusal metrics to distinguish credential rejections from capacity and transport issues. Operational warnings are grouped by reason. Use `RUST_LOG=spool=info,spool::broker::amqp=debug` to investigate expiry or policy-driven connection closes. Broker diagnostics omit raw protocol frames and credentials.

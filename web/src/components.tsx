@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react'
 import { AlertCircle, ArrowLeft, ArrowRight, CheckCircle2, Radio, RefreshCw, X } from 'lucide-react'
-import { number } from './api'
+import { base } from './api/client'
+import { number } from './formatting'
 
 export function Notice({ message, success = false }: { message?: string; success?: boolean }) {
   return message ? <div role={success ? 'status' : 'alert'} className={`notice ${success ? 'positive' : ''}`}>
@@ -19,11 +20,11 @@ export function Button({ children, onClick, variant = 'secondary', disabled = fa
 export function Refresh({ run, busy = false }: { run: () => void; busy?: boolean }) {
   return <Button onClick={run} disabled={busy}><RefreshCw size={15} aria-hidden /> Refresh</Button>
 }
-export function Next({ cursor, move }: { cursor?: string; move: (cursor: string) => void }) {
+export function Next({ cursor, move }: { cursor?: string | null; move: (cursor: string) => void }) {
   return cursor && <Button onClick={() => move(cursor)}>Next page <ArrowRight size={14} aria-hidden /></Button>
 }
 export function Pager({ cursors, next, update, loading, count }: {
-  cursors: string[]; next?: string; update: (cursors: string[]) => void; loading?: boolean; count?: number
+  cursors: string[]; next?: string | null; update: (cursors: string[]) => void; loading?: boolean; count?: number
 }) {
   return <div className="pager">
     <span className="page-count">Page {cursors.length + 1}{count != null ? ` · ${count} shown` : ''}</span>
@@ -33,8 +34,14 @@ export function Pager({ cursors, next, update, loading, count }: {
     </div>
   </div>
 }
-export function Modal({ title, children, close, drawer = false }: {
-  title: string; children: ReactNode; close: () => void; drawer?: boolean
+export function ReauthenticateLink() {
+  return <a className="button secondary" href={base + '/session/reauthenticate'} target="_blank" rel="noopener">
+    Sign in again for security changes (opens in a new tab)
+  </a>
+}
+
+export function Modal({ title, children, close, drawer = false, busy = false }: {
+  title: string; children: ReactNode; close: () => void; drawer?: boolean; busy?: boolean
 }) {
   const panel = useRef<HTMLDialogElement>(null)
   const titleId = useId()
@@ -44,16 +51,16 @@ export function Modal({ title, children, close, drawer = false }: {
     return () => { dialog?.close() }
   }, [])
   return <dialog ref={panel} className={drawer ? 'drawer' : undefined}
-    onCancel={event => { event.preventDefault(); close() }} aria-labelledby={titleId}>
+    onCancel={event => { event.preventDefault(); if (!busy) close() }} aria-labelledby={titleId} aria-busy={busy || undefined}>
     <div className="modal-head"><h2 id={titleId}>{title}</h2>
-      <button className="icon-button" aria-label="Close" onClick={close}><X size={20} /></button>
+      <button className="icon-button" aria-label="Close" onClick={close} disabled={busy}><X size={20} /></button>
     </div>
     <div className="modal-body">{children}</div>
   </dialog>
 }
-export function Status({ value }: { value: string }) {
+export function Status({ value, label }: { value: string; label?: string }) {
   return <span className={`state ${value.replace(/[^a-z_]/g, '')}`}>
-    <span aria-hidden />{value.replaceAll('_', ' ')}
+    <span aria-hidden />{label ?? value.replaceAll('_', ' ')}
   </span>
 }
 export function Metric({ label, value, unit, icon }: { label: string; value?: number | null; unit?: string; icon: ReactNode }) {

@@ -1,6 +1,6 @@
 # Configuration and deployment
 
-The [quickstart](quickstart.md) shows the standalone container setup. The broker reads environment variables at process start. Apply changes by restarting the process or recreating the container with the same data volume. For separate workload and operator access, set `SPOOL_AUTH_CONFIG` and apply application permissions with `spoolctl`. [Authentication profiles](auth-profiles.md)
+The [quickstart](quickstart.md) shows the default container setup. The broker reads environment variables at process start. Apply changes by restarting the process or recreating the container with the same data volume. For separate workload and operator access, set `SPOOL_AUTH_CONFIG` and apply application permissions with `spoolctl`. [Authentication profiles](auth-profiles.md)
 
 ## Broker settings
 
@@ -8,7 +8,7 @@ The [quickstart](quickstart.md) shows the standalone container setup. The broker
 
 | Setting | Default | Behavior |
 | --- | --- | --- |
-| `SPOOL_BIND_ADDR` | `127.0.0.1:3000` | Numeric IPv4 or IPv6 socket address. Pass `0.0.0.0:3000` inside a container whose port needs to be reachable from outside the container. |
+| `SPOOL_BIND_ADDR` | `127.0.0.1:3000` | Numeric IPv4 or IPv6 socket address. The default container profile listens on `0.0.0.0:3000` inside the container. Publish the port on host loopback for local access. |
 | `SPOOL_ALLOW_REMOTE_BIND` | Unset | Set to `1` to allow a non-loopback listener. Other explicit values prevent startup. |
 | `SPOOL_BROKER_DB` | `spool.db` in the binary, `/var/lib/spool/spool.db` in the image | SQLite file path. Relative paths resolve from the process working directory. |
 | `SPOOL_AUTH_CONFIG` | Required for these profiles | Path to the mounted TOML file for the [standalone or federated profile](auth-profiles.md). |
@@ -16,7 +16,7 @@ The [quickstart](quickstart.md) shows the standalone container setup. The broker
 | `SPOOL_WEBHOOK_NAMESPACE` | Unset | Namespace containing the webhook's delivery target. |
 | `SPOOL_WEBHOOK_TARGET` | Unset | `queue:<name>` or `subscription:<topic>/<name>`. |
 | `SPOOL_WEBHOOK_URL` | Unset | Operator-defined HTTP(S) destination with a host. Set all three webhook variables together. |
-| `SPOOL_TELEMETRY` | `otlp` | Use `off` for local logging or `otlp` to also export OpenTelemetry signals. Console telemetry stays local in both modes. |
+| `SPOOL_TELEMETRY` | `off` in the default container profile, `otlp` otherwise | Use `off` for local logging or `otlp` to also export OpenTelemetry signals. Console telemetry stays local in both modes. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` | OTLP/gRPC endpoint for all signals. The signal-specific OTLP endpoint variables can override it. |
 | `RUST_LOG` | `spool=info,opentelemetry_sdk=warn,opentelemetry_otlp=warn` | Local log filter. Unset or invalid filters use the built-in value. |
 

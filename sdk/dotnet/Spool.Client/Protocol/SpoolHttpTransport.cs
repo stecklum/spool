@@ -22,12 +22,12 @@ internal sealed class SpoolHttpTransport(
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(caller, deadline.Token);
         var token = linked.Token;
 
-        bool earlierUnknown = false;
+        var previousOutcome = SpoolFailureOutcome.NotSubmitted;
         int attempt = 0;
         while (true)
         {
             attempt++;
-            bool submitted = false;
+            var interruptionOutcome = SpoolFailureOutcome.NotSubmitted;
             HttpStatusCode? status = null;
             SpoolException failure;
             try
@@ -46,7 +46,9 @@ internal sealed class SpoolHttpTransport(
                 }
 
                 token.ThrowIfCancellationRequested();
-                submitted = true;
+                interruptionOutcome = operation == BrokerOperation.Read
+                    ? SpoolFailureOutcome.ReadFailed
+                    : SpoolFailureOutcome.Unknown;
                 using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
                     .ConfigureAwait(false);
                 status = response.StatusCode;
@@ -54,7 +56,7 @@ internal sealed class SpoolHttpTransport(
                 var data = await HttpJson.ReadAsync(response.Content, limit, token).ConfigureAwait(false);
 
                 if (!response.IsSuccessStatusCode)
-                    throw BrokerErrorResponse.Translate(response, data, Outcome(), timeProvider);
+                    throw BrokerErrorResponse.Translate(response, data, interruptionOutcome, timeProvider);
                 if (status != HttpStatusCode.NoContent && !HttpJson.IsJson(response.Content))
                     throw new JsonException();
                 var result = parse(response.StatusCode, data);
@@ -63,7 +65,8 @@ internal sealed class SpoolHttpTransport(
             }
             catch (OperationCanceledException) when (caller.IsCancellationRequested)
             {
-                throw new SpoolOperationCanceledException(Outcome(), caller);
+                throw new SpoolOperationCanceledException(
+                    RetryPolicy.OutcomeAfterFailedAttempt(previousOutcome, interruptionOutcome), caller);
             }
             catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException
                 or JsonException or ArgumentException or BodyTooLargeException or SpoolException)
@@ -71,18 +74,19 @@ internal sealed class SpoolHttpTransport(
                 failure = ex switch
                 {
                     SpoolException known => known,
-                    JsonException or ArgumentException => new SpoolProtocolException("The broker returned an invalid response.", Outcome(), status),
-                    BodyTooLargeException => new SpoolProtocolException("The broker response exceeds its size limit.", Outcome(), status),
+                    JsonException or ArgumentException => new SpoolProtocolException(
+                        "The broker returned an invalid response.", interruptionOutcome, status),
+                    BodyTooLargeException => new SpoolProtocolException(
+                        "The broker response exceeds its size limit.", interruptionOutcome, status),
                     HttpRequestException requestError => new SpoolTransportException(deadline.IsCancellationRequested,
-                        Outcome(), requestError.HttpRequestError, status),
+                        interruptionOutcome, requestError.HttpRequestError, status),
                     HttpIOException streamError => new SpoolTransportException(deadline.IsCancellationRequested,
-                        Outcome(), streamError.HttpRequestError, status),
-                    _ => new SpoolTransportException(deadline.IsCancellationRequested, Outcome(), responseStatus: status)
+                        interruptionOutcome, streamError.HttpRequestError, status),
+                    _ => new SpoolTransportException(deadline.IsCancellationRequested, interruptionOutcome, responseStatus: status)
                 };
             }
 
-            if (earlierUnknown)
-                failure.Outcome = SpoolFailureOutcome.Unknown;
+            failure.Outcome = RetryPolicy.OutcomeAfterFailedAttempt(previousOutcome, failure.Outcome);
 
             bool retryRateLimit = failure is SpoolRateLimitedException && operation != BrokerOperation.Consumer;
             bool retryInterruption = operation is BrokerOperation.Read or BrokerOperation.DeduplicatedPublish
@@ -94,23 +98,19 @@ internal sealed class SpoolHttpTransport(
             if (delay >= budget - timeProvider.GetElapsedTime(started))
                 ExceptionDispatchInfo.Throw(failure);
 
-            earlierUnknown |= failure.Outcome == SpoolFailureOutcome.Unknown;
+            previousOutcome = failure.Outcome;
             try
             {
                 await Task.Delay(delay, timeProvider, token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (caller.IsCancellationRequested)
             {
-                throw new SpoolOperationCanceledException(earlierUnknown ? SpoolFailureOutcome.Unknown : failure.Outcome, caller);
+                throw new SpoolOperationCanceledException(previousOutcome, caller);
             }
             catch (OperationCanceledException)
             {
-                throw new SpoolTransportException(true, failure.Outcome);
+                throw new SpoolTransportException(true, previousOutcome);
             }
-
-            SpoolFailureOutcome Outcome() => earlierUnknown || (submitted && operation != BrokerOperation.Read)
-                ? SpoolFailureOutcome.Unknown
-                : submitted ? SpoolFailureOutcome.ReadFailed : SpoolFailureOutcome.NotSubmitted;
         }
     }
 }

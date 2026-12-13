@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { overviewSeries, type OverviewHistory } from '../src/overview-series'
+import { overviewSeries, type OverviewHistory } from '../src/features/overview/overview-series'
 import { deliveryProblems, messageActivity } from '../src/series'
 
 const start = 1_800_000_000_000

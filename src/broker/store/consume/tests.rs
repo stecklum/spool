@@ -22,6 +22,7 @@ use super::super::{
 use super::*;
 
 mod batch;
+mod history;
 mod ownership;
 mod retry;
 
@@ -206,7 +207,7 @@ fn store_migrates_from_v3_preserving_available_deliveries() {
         [delivery_id],
     );
     assert!(
-        matches!(invalid_update, Err(rusqlite::Error::SqliteFailure(error, _)) if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK)
+        matches!(invalid_update, Err(rusqlite::Error::SqliteFailure(error, _)) if error.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK)
     );
 
     let delivery = store

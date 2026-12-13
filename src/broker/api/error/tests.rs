@@ -44,6 +44,7 @@ async fn broker_http_error_responses_match_shared_contract() {
         ApiError::InvalidLeaseToken,
         ApiError::InvalidPayloadEncoding,
         ApiError::InvalidRequest,
+        ApiError::from(StoreError::InvalidSchedule),
         ApiError::LeaseLost,
         ApiError::NamespaceAlreadyExists,
         ApiError::NamespaceNotFound,

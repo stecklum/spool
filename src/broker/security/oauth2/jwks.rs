@@ -6,7 +6,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::DecodingKey;
-use reqwest::{Client, StatusCode, Url};
+use reqwest::{Client, Method, Request, StatusCode, Url};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use tokio::{
@@ -14,7 +14,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 
-use super::{OAuth2Error, valid_key_id};
+use super::{OAuth2Error, safe_https, valid_key_id};
 
 const MAX_JWKS_BYTES: usize = 128 * 1024;
 const MAX_JWKS_KEYS: usize = 32;
@@ -154,22 +154,34 @@ struct Cache {
 
 pub(in crate::broker) struct JwksProvider {
     client: Client,
-    endpoint: Url,
+    request: Request,
     cache: Mutex<Cache>,
 }
 
 impl JwksProvider {
     pub(super) fn new(endpoint: Url) -> Result<Self, OAuth2Error> {
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .no_proxy()
-            .timeout(FETCH_TIMEOUT)
-            .build()
-            .map_err(|_| OAuth2Error::KeysUnavailable)?;
+        let client = match endpoint.scheme() {
+            "https" if safe_https(&endpoint) => Client::builder().https_only(true),
+            #[cfg(test)]
+            "http"
+                if endpoint.host_str() == Some("127.0.0.1")
+                    && endpoint.username().is_empty()
+                    && endpoint.password().is_none()
+                    && endpoint.fragment().is_none() =>
+            {
+                Client::builder()
+            }
+            _ => return Err(OAuth2Error::KeysUnavailable),
+        }
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .no_proxy()
+        .timeout(FETCH_TIMEOUT)
+        .build()
+        .map_err(|_| OAuth2Error::KeysUnavailable)?;
         Ok(Self {
             client,
-            endpoint,
+            request: Request::new(Method::GET, endpoint),
             cache: Mutex::new(Cache::default()),
         })
     }
@@ -238,10 +250,13 @@ impl JwksProvider {
     }
 
     async fn fetch_and_parse(&self) -> Result<Keys, OAuth2Error> {
+        let request = self
+            .request
+            .try_clone()
+            .ok_or(OAuth2Error::KeysUnavailable)?;
         let mut response = self
             .client
-            .get(self.endpoint.clone())
-            .send()
+            .execute(request)
             .await
             .map_err(|_| OAuth2Error::KeysUnavailable)?;
         if response.status() != StatusCode::OK
