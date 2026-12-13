@@ -1,6 +1,12 @@
 import { useState } from 'react'
-import { ApiError, canAccess, number, path, request, timestamp, useLoad, useRefreshInterval, type Auth, type Page } from './api'
-import { Button, Empty, Field, Modal, Notice, Pager, Refresh, Status } from './components'
+import { ApiError } from '../../api/errors'
+import { canAccess } from '../../auth/permissions'
+import { number, timestamp } from '../../formatting'
+import { path, request } from '../../api/client'
+import { useLoad } from '../../hooks/useLoad'
+import { useRefreshInterval } from '../../hooks/useRefreshInterval'
+import type { Auth, Page } from '../../api/contracts'
+import { Button, Empty, Field, Modal, Notice, Pager, Refresh, Status } from '../../components'
 
 type Policy = {
   namespace: string; enabled: boolean; retentionDays: number; revision: number

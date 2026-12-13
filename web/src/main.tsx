@@ -1,11 +1,22 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Activity, ArrowRight, Box, ChartNoAxesCombined, CircleAlert, Database, Eye, EyeOff, GitBranch, Layers3, ListTodo, LogOut, Menu, ScrollText, Settings2, ShieldCheck, Trash2, X } from 'lucide-react'
 import { createRoot } from 'react-dom/client'
-import { ApiError, base, request, useLive, useLoad, type Role, type Session } from './api'
+import { ApiError } from './api/errors'
+import { base, request } from './api/client'
+import { useLive } from './hooks/useLive'
+import { useLoad } from './hooks/useLoad'
+import type { Session } from './api/contracts'
+import { hasRole } from './auth/permissions'
 import { Button, Notice, ReauthenticateLink } from './components'
-import { ConfirmLocalPassword, LocalSignIn, StarterQueue } from './local-setup'
-import { Dashboard, DeadLetters, Resources } from './views'
-import { AccessView, AuditView, ConfigurationView, RetentionView, TelemetryView } from './admin-views'
+import { ConfirmLocalPassword, LocalSignIn, StarterQueue } from './features/setup/LocalSetup'
+import { Dashboard } from './features/overview/Dashboard'
+import { DeadLetters } from './features/messages/DeadLetters'
+import { Resources } from './features/resources/Resources'
+import { AccessView } from './features/settings/AccessView'
+import { AuditView } from './features/settings/AuditView'
+import { ConfigurationView } from './features/settings/ConfigurationView'
+import { RetentionView } from './features/settings/RetentionView'
+import { TelemetryView } from './features/telemetry/TelemetryView'
 import './styles.css'
 
 const sections = [
@@ -25,7 +36,6 @@ const sections = [
     { id: 'audit', name: 'Audit log', icon: ScrollText, brokerRole: 'admin' },
   ] },
 ] as const
-const ranks: Record<Role, number> = { viewer: 0, operator: 1, admin: 2 }
 
 function Brand() {
   return <div className="brand"><div className="brand-mark"><Database size={22} strokeWidth={2} /></div>
@@ -129,9 +139,9 @@ function Console({ session, refresh, sessionError }: {
     ...section,
     links: section.links.filter(link => {
       if ('brokerRole' in link) {
-        return session.brokerRole !== null && ranks[session.brokerRole ?? session.role] >= ranks[link.brokerRole]
+        return hasRole(session.brokerRole, link.brokerRole)
       }
-      return !('role' in link) || ranks[session.role] >= ranks[link.role]
+      return !('role' in link) || hasRole(session.role, link.role)
     }),
   }))
   const [route, search] = location.split('?', 2)

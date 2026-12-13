@@ -1,7 +1,9 @@
 import { useState, type FormEvent } from 'react'
 import { ArrowRight, Copy, Eye, EyeOff } from 'lucide-react'
-import { ApiError, request, type Session } from './api'
-import { Button, Field, Modal, Notice } from './components'
+import { ApiError } from '../../api/errors'
+import { request } from '../../api/client'
+import type { Session } from '../../api/contracts'
+import { Button, Field, Modal, Notice } from '../../components'
 
 function Password({ value, change, creating, id, label = 'Admin password' }: {
   value: string; change: (value: string) => void; creating: boolean; id: string; label?: string

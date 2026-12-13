@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react'
 import { AlertCircle, ArrowLeft, ArrowRight, CheckCircle2, Radio, RefreshCw, X } from 'lucide-react'
-import { base, number } from './api'
+import { base } from './api/client'
+import { number } from './formatting'
 
 export function Notice({ message, success = false }: { message?: string; success?: boolean }) {
   return message ? <div role={success ? 'status' : 'alert'} className={`notice ${success ? 'positive' : ''}`}>
@@ -19,11 +20,11 @@ export function Button({ children, onClick, variant = 'secondary', disabled = fa
 export function Refresh({ run, busy = false }: { run: () => void; busy?: boolean }) {
   return <Button onClick={run} disabled={busy}><RefreshCw size={15} aria-hidden /> Refresh</Button>
 }
-export function Next({ cursor, move }: { cursor?: string; move: (cursor: string) => void }) {
+export function Next({ cursor, move }: { cursor?: string | null; move: (cursor: string) => void }) {
   return cursor && <Button onClick={() => move(cursor)}>Next page <ArrowRight size={14} aria-hidden /></Button>
 }
 export function Pager({ cursors, next, update, loading, count }: {
-  cursors: string[]; next?: string; update: (cursors: string[]) => void; loading?: boolean; count?: number
+  cursors: string[]; next?: string | null; update: (cursors: string[]) => void; loading?: boolean; count?: number
 }) {
   return <div className="pager">
     <span className="page-count">Page {cursors.length + 1}{count != null ? ` · ${count} shown` : ''}</span>

@@ -1,5 +1,5 @@
-import type { Point, Values } from './api'
-import { deliveryProblems, messageActivity } from './series'
+import type { Point, Values } from '../../api/contracts'
+import { deliveryProblems, messageActivity } from '../../series'
 
 type OverviewBucket = Point & { firstSampleAtMs: number; lastSampleAtMs: number; hasGaps: boolean }
 type OverviewPoint = Point & { incomplete: boolean }

@@ -1,7 +1,11 @@
-import { Attempts, describePolicy, duration, type RetrySettings } from './retry-policy'
+import { Attempts, describePolicy, duration } from '../retry/presentation'
+import type { RetrySettings } from '../retry/schedule'
 import { useEffect, useRef } from 'react'
-import { number, useLoad, useRefreshInterval, type Delivery } from './api'
-import { Notice, Refresh } from './components'
+import { number } from '../../formatting'
+import { useLoad } from '../../hooks/useLoad'
+import { useRefreshInterval } from '../../hooks/useRefreshInterval'
+import type { Delivery } from '../../api/contracts'
+import { Notice, Refresh } from '../../components'
 
 type Link = { messageId: string; deliveryId: string }
 type Attempt = {
@@ -14,7 +18,7 @@ type History = Delivery & {
   history: { retryPolicy?: RetrySettings; partial: boolean; attempts: Attempt[]; redrivenFrom: Link | null; redrivenTo: Link | null }
 }
 
-export function useDeliveryHistory(namespace?: string, id?: string) {
+export function useDeliveryHistory(namespace?: string, id?: string | null) {
   const view = useLoad<History>(namespace && id
     ? `/namespaces/${encodeURIComponent(namespace)}/deliveries/${id}/history` : null)
   const active = view.data?.state === 'available' || view.data?.state === 'leased'

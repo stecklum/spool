@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test'
 import {
   createMessageViewState, followsFirstPage, messageViewReducer, summarizeRedrive, type RedriveResult,
-} from '../src/message-view-state'
+} from '../src/features/messages/message-view-state'
 
 type Action = Parameters<typeof messageViewReducer>[1]
 
