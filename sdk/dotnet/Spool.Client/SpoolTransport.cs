@@ -1,4 +1,3 @@
-using Microsoft.Extensions.DependencyInjection;
 using Spool.Client.Protocol;
 
 namespace Spool.Client;
@@ -7,6 +6,14 @@ public enum SpoolTransport
 {
     Http,
     Amqp
+}
+
+public sealed class SpoolOptions
+{
+    public Uri BaseAddress { get; set; } = new("http://127.0.0.1:3000");
+    public string Namespace { get; set; } = "demo";
+    public SpoolTransport Transport { get; set; } = SpoolTransport.Http;
+    public Uri? AmqpControlAddress { get; set; }
 }
 
 internal sealed record SpoolTransportSettings(SpoolTransport Transport, Uri Address, string Namespace, Uri? ControlAddress)
@@ -37,7 +44,29 @@ internal sealed record SpoolTransportSettings(SpoolTransport Transport, Uri Addr
         return address;
     }
 
-    internal SpoolClient HttpClient(IServiceProvider services, ICredentialProvider credential) =>
-        new(ControlAddress ?? Address, Namespace, credential, services.GetRequiredService<IHttpClientFactory>(),
-            services.GetRequiredService<TimeProvider>());
+    internal ConsumerOptions ConfigureConsumer(Action<ConsumerOptions>? configure)
+    {
+        if (Transport == SpoolTransport.Http)
+        {
+            var http = new ConsumerOptions();
+            configure?.Invoke(http);
+            return http.ValidatedCopy();
+        }
+
+        var processingLimit = TimeSpan.FromSeconds(25);
+        var amqp = new ConsumerOptions
+        {
+            MaxConcurrency = 1,
+            MaxProcessingDuration = processingLimit,
+            LeaseRenewalInterval = TimeSpan.Zero
+        };
+        var defaultPollWait = amqp.LongPollWait;
+        configure?.Invoke(amqp);
+        if (amqp.MaxConcurrency != 1 || amqp.MaxProcessingDuration > processingLimit
+            || amqp.LeaseRenewalInterval != TimeSpan.Zero || amqp.LongPollWait != defaultPollWait
+            || amqp.SettlementBuffer > TimeSpan.FromSeconds(4))
+            throw new ArgumentException("AMQP requires one delivery per consumer, at most 25 seconds of processing, "
+                + "a settlement buffer of at most 4 seconds, no lease renewal, and no HTTP poll override.", nameof(configure));
+        return amqp.ValidatedCopy(renewal: false);
+    }
 }

@@ -15,14 +15,8 @@ internal sealed class AmqpConnection
 
     internal AmqpConnection(Uri address, ICredentialProvider credentials, ConnectionFactory factory)
     {
-        ArgumentNullException.ThrowIfNull(address);
+        _address = SpoolTransportSettings.ValidateAmqpOrigin(address);
         ArgumentNullException.ThrowIfNull(credentials);
-        if (!address.IsAbsoluteUri || address.Scheme != "amqps" || string.IsNullOrEmpty(address.Host)
-            || address.UserInfo.Length != 0 || address.AbsolutePath != "/" || address.Query.Length != 0
-            || address.Fragment.Length != 0 || address.Port == 0)
-            throw new ArgumentException("Use an amqps origin without credentials, path, query or fragment.", nameof(address));
-
-        _address = address;
         _credentials = credentials;
         _factory = factory;
     }
