@@ -5,7 +5,7 @@ use axum::http::{HeaderValue, header};
 use axum::response::IntoResponse;
 use axum::response::{Redirect, Response};
 use axum::routing::get;
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -72,10 +72,11 @@ async fn response_headers(
     } else {
         AdminError::Busy.into_response()
     };
+    let cacheable = asset && response.status().is_success();
     let headers = response.headers_mut();
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(if asset {
+        HeaderValue::from_static(if cacheable {
             "public, max-age=31536000, immutable"
         } else {
             "no-store"
@@ -96,7 +97,8 @@ async fn response_headers(
 
 async fn index(State(state): State<Console>) -> Result<Response, AdminError> {
     serve_asset(
-        state.shared.settings.assets.join("index.html"),
+        state.shared.settings.assets.clone(),
+        "index.html".into(),
         "text/html; charset=utf-8",
     )
     .await
@@ -122,21 +124,64 @@ async fn asset(
         Some("txt") => "text/plain; charset=utf-8",
         _ => return Err(AdminError::Missing),
     };
-    serve_asset(state.shared.settings.assets.join("assets").join(name), kind).await
+    serve_asset(state.shared.settings.assets.join("assets"), name, kind).await
 }
 
-async fn serve_asset(path: PathBuf, kind: &'static str) -> Result<Response, AdminError> {
-    let bytes = tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::open(path)?;
-        let mut bytes = Vec::new();
-        file.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > 4 * 1024 * 1024 {
-            return Err(io::Error::other("oversized console asset"));
-        }
-        Ok::<_, io::Error>(bytes)
-    })
-    .await
-    .map_err(|_| AdminError::Unavailable)?
-    .map_err(|_| AdminError::Unavailable)?;
+async fn serve_asset(
+    directory: PathBuf,
+    name: String,
+    kind: &'static str,
+) -> Result<Response, AdminError> {
+    let bytes = tokio::task::spawn_blocking(move || read_asset(&directory, &name))
+        .await
+        .map_err(|_| AdminError::Unavailable)??;
     Ok(([(header::CONTENT_TYPE, kind)], bytes).into_response())
+}
+
+fn read_asset(directory: &std::path::Path, name: &str) -> Result<Vec<u8>, AdminError> {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    // The request selects a bundle entry. Only the installed bundle supplies paths.
+    for entry in std::fs::read_dir(directory).map_err(|_| AdminError::Unavailable)? {
+        let entry = entry.map_err(|_| AdminError::Unavailable)?;
+        if entry.file_name() != std::ffi::OsStr::new(name) {
+            continue;
+        }
+        if !entry
+            .file_type()
+            .map_err(|_| AdminError::Unavailable)?
+            .is_file()
+        {
+            return Err(AdminError::Missing);
+        }
+        let file = std::fs::File::open(entry.path()).map_err(|_| AdminError::Unavailable)?;
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| AdminError::Unavailable)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(AdminError::Unavailable);
+        }
+        return Ok(bytes);
+    }
+    Err(AdminError::Missing)
+}
+
+#[test]
+fn console_serves_only_regular_bundle_entries() {
+    let bundle = tempfile::tempdir().unwrap();
+    let dir = bundle.path();
+    std::fs::write(dir.join("app.js"), b"console").unwrap();
+    std::fs::create_dir(dir.join("subdir.js")).unwrap();
+    assert_eq!(read_asset(dir, "app.js").unwrap(), b"console");
+    for name in ["missing.js", "subdir.js", "./app.js"] {
+        assert!(matches!(read_asset(dir, name), Err(AdminError::Missing)));
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("app.js", dir.join("link.js")).unwrap();
+        assert!(matches!(
+            read_asset(dir, "link.js"),
+            Err(AdminError::Missing)
+        ));
+    }
 }

@@ -18,7 +18,7 @@ use tokio::sync::OnceCell;
 use crate::{
     broker::{
         access::OidcConfig,
-        security::oauth2::{JwksProvider, OAuth2Error},
+        security::oauth2::{JwksProvider, OAuth2Error, safe_https},
     },
     config::ApiToken,
 };
@@ -531,14 +531,6 @@ fn assets_and_outbound() -> Result<(PathBuf, Vec<String>), Box<dyn std::error::E
         .map(|value| public_origin(value).map(|origin| origin.origin().ascii_serialization()))
         .collect::<Result<Vec<_>, _>>()?;
     Ok((assets, outbound))
-}
-
-pub(super) fn safe_https(url: &Url) -> bool {
-    url.scheme() == "https"
-        && url.host_str().is_some()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.fragment().is_none()
 }
 
 fn loopback(url: &Url) -> bool {
