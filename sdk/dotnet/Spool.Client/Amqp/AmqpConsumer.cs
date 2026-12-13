@@ -11,7 +11,7 @@ using global::Amqp.Types;
 namespace Spool.Client.Amqp;
 
 internal sealed class AmqpConsumer(AmqpConnection connection, SpoolTransportSettings settings,
-    SpoolClient control, DeliveryTarget target, ConsumerOptions options, TimeProvider time, ILogger logger)
+    IAmqpControl control, DeliveryTarget target, ConsumerOptions options, TimeProvider time, ILogger logger)
 {
     internal async Task RunAsync<T>(Func<MessageContext<T>, CancellationToken, Task> handler, CancellationToken stopping)
     {

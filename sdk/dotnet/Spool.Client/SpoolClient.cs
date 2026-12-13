@@ -4,19 +4,16 @@ using Spool.Client.Protocol;
 
 namespace Spool.Client;
 
-internal interface ISpoolClient
+internal interface ISpoolClient : ILeaseSettlement
 {
     Task<PublishReceipt> PublishAsync(PublishMessage message, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<LeasedMessage>> ReceiveAsync(DeliveryTarget target, ReceiveOptions options,
         CancellationToken cancellationToken = default);
-    Task CompleteAsync(LeaseHandle lease, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<CompleteResult>> CompleteBatchAsync(IReadOnlyList<LeaseHandle> leases,
         CancellationToken cancellationToken = default);
-    Task<LeaseHandle> RenewAsync(LeaseHandle lease, CancellationToken cancellationToken = default);
-    Task AbandonAsync(LeaseHandle lease, CancellationToken cancellationToken = default);
 }
 
-internal sealed class SpoolClient : ISpoolClient
+internal sealed class SpoolClient : ISpoolClient, IAmqpControl, IAmqpInstanceControl
 {
     private static readonly TimeSpan SettlementBudget = TimeSpan.FromSeconds(5);
     private static readonly SettlementOperation<bool> CompleteSettlement = new("complete", ReadNoContent);
@@ -47,7 +44,7 @@ internal sealed class SpoolClient : ISpoolClient
         _transport = client._transport.ForAmqpInstance(instance);
     }
 
-    internal SpoolClient ForAmqpInstance(Guid instance) => new(this, instance);
+    public IAmqpInstanceControl ForAmqpInstance(Guid instance) => new SpoolClient(this, instance);
 
     public string Namespace { get; }
 
@@ -77,12 +74,12 @@ internal sealed class SpoolClient : ISpoolClient
             SpoolHttpTransport.StandardBudget, (status, body) => HttpJson.Decode<ReceiptDto>(body).ToModel(status), cancellationToken);
     }
 
-    internal Task<AmqpCapabilitiesDto> GetAmqpCapabilitiesAsync(CancellationToken cancellationToken) =>
+    public Task<AmqpCapabilitiesDto> GetAmqpCapabilitiesAsync(CancellationToken cancellationToken) =>
         _transport.ExecuteAsync(HttpMethod.Get, $"{_scope}/amqp-capabilities", null, BrokerOperation.Read,
             SpoolHttpTransport.StandardBudget,
             (status, body) => Expect.Json<AmqpCapabilitiesDto>(status, HttpStatusCode.OK, body), cancellationToken);
 
-    internal async Task<Guid> GetAmqpInstanceAsync(CancellationToken cancellationToken)
+    public async Task<Guid> GetAmqpInstanceAsync(CancellationToken cancellationToken)
     {
         var capability = await GetAmqpCapabilitiesAsync(cancellationToken).ConfigureAwait(false);
         if (capability.Version != 1 || capability.Namespace != Namespace
@@ -92,7 +89,7 @@ internal sealed class SpoolClient : ISpoolClient
         return instance;
     }
 
-    internal Task<PublishReceipt> ReadAmqpReceiptAsync(Guid id, CancellationToken cancellationToken) =>
+    public Task<PublishReceipt> ReadAmqpReceiptAsync(Guid id, CancellationToken cancellationToken) =>
         _transport.ExecuteAsync(HttpMethod.Get, $"{_scope}/publish-receipts/{id:D}", null, BrokerOperation.Read,
             SpoolHttpTransport.StandardBudget, (status, body) =>
             {
