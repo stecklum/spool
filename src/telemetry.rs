@@ -1,9 +1,12 @@
 #[cfg(test)]
 mod tests;
 
-use crate::broker::{
-    access::AccessConfig,
-    admin::telemetry::{INTERVAL, LogTap, MetricTap, TraceTap},
+use crate::{
+    broker::telemetry::{
+        INTERVAL, RuntimeTelemetry,
+        exporters::{LogTap, MetricTap, Signals, TraceTap},
+    },
+    config::startup::{Export, Startup},
 };
 use opentelemetry::{global, trace::TracerProvider};
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
@@ -15,7 +18,8 @@ use opentelemetry_sdk::{
     propagation::TraceContextPropagator,
     trace::SdkTracerProvider,
 };
-use std::{env, io, time::Duration};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 use tracing_subscriber::{
     EnvFilter, Layer, filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt,
 };
@@ -28,10 +32,10 @@ fn local_filter() -> EnvFilter {
     })
 }
 
-#[cfg(all(unix, feature = "experimental-amqp"))]
+#[cfg(all(unix, feature = "amqp"))]
 struct ProtocolLogFilter;
 
-#[cfg(all(unix, feature = "experimental-amqp"))]
+#[cfg(all(unix, feature = "amqp"))]
 impl<S: tracing::Subscriber> Layer<S> for ProtocolLogFilter {
     fn event_enabled(
         &self,
@@ -57,43 +61,50 @@ pub struct Telemetry {
     pub logger_provider: SdkLoggerProvider,
 }
 
+// The split library calls init_telemetry() and run() can discover each other
+// through the active subscriber. The normal startup path passes its capture directly.
+struct InstalledCapture(Weak<Signals>);
+
+impl<S: tracing::Subscriber> Layer<S> for InstalledCapture {}
+
+pub(crate) fn installed(export: Export) -> RuntimeTelemetry {
+    let signals = tracing::dispatcher::get_default(|subscriber| {
+        subscriber
+            .downcast_ref::<InstalledCapture>()
+            .and_then(|capture| capture.0.upgrade())
+            .unwrap_or_default()
+    });
+    RuntimeTelemetry { export, signals }
+}
+
 pub fn init_telemetry(
     service_name: String,
 ) -> Result<Telemetry, Box<dyn std::error::Error + Send + Sync>> {
-    init_for_config(service_name, AccessConfig::from_env()?.as_ref())
+    init_for_config(service_name, &Startup::from_env(false)?).map(|(providers, _)| providers)
 }
 
 pub(crate) fn init_for_config(
     service_name: String,
-    auth: Option<&AccessConfig>,
-) -> Result<Telemetry, Box<dyn std::error::Error + Send + Sync>> {
-    let local = auth.map_or_else(
-        || env::var("SPOOL_ADMIN_ENABLED").as_deref() == Ok("1"),
-        |config| config.management.is_some(),
-    );
-    let otlp = match env::var("SPOOL_TELEMETRY").as_deref() {
-        Ok("off") => false,
-        Ok("otlp") | Err(env::VarError::NotPresent) => true,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "SPOOL_TELEMETRY must be otlp or off",
-            )
-            .into());
-        }
+    settings: &Startup,
+) -> Result<(Telemetry, RuntimeTelemetry), Box<dyn std::error::Error + Send + Sync>> {
+    let runtime = RuntimeTelemetry {
+        export: settings.export,
+        signals: Arc::default(),
     };
+    let local = settings.capture_local;
+    let otlp = matches!(settings.export, Export::Otlp);
     let resource = Resource::builder().with_service_name(service_name).build();
     let mut meter = SdkMeterProvider::builder().with_resource(resource.clone());
     let mut trace = SdkTracerProvider::builder().with_resource(resource.clone());
     let mut logger = SdkLoggerProvider::builder().with_resource(resource);
     if local {
         meter = meter.with_reader(
-            PeriodicReader::builder(MetricTap)
+            PeriodicReader::builder(MetricTap(runtime.signals.clone()))
                 .with_interval(INTERVAL)
                 .build(),
         );
-        trace = trace.with_batch_exporter(TraceTap);
-        logger = logger.with_batch_exporter(LogTap);
+        trace = trace.with_batch_exporter(TraceTap(runtime.signals.clone()));
+        logger = logger.with_batch_exporter(LogTap(runtime.signals.clone()));
     }
     if otlp {
         meter = meter.with_periodic_exporter(
@@ -129,7 +140,7 @@ pub(crate) fn init_for_config(
                 !metadata.target().starts_with("opentelemetry")
             }));
     let subscriber = tracing_subscriber::registry().with(local_filter());
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     let subscriber = subscriber.with(ProtocolLogFilter);
     subscriber
         .with(tracing_subscriber::fmt::layer())
@@ -139,10 +150,14 @@ pub(crate) fn init_for_config(
             }),
         )
         .with(signals.then_some(log_layer))
+        .with(local.then(|| InstalledCapture(Arc::downgrade(&runtime.signals))))
         .try_init()?;
-    Ok(Telemetry {
-        trace_provider,
-        meter_provider,
-        logger_provider,
-    })
+    Ok((
+        Telemetry {
+            trace_provider,
+            meter_provider,
+            logger_provider,
+        },
+        runtime,
+    ))
 }

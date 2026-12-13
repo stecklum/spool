@@ -1,4 +1,5 @@
-SELECT id, attempt_count, lease_token, lease_expires_at_unix_ms
+SELECT id, attempt_count, lease_token, lease_expires_at_unix_ms,
+       retry_initial_delay_ms, retry_multiplier_tenths, retry_max_delay_ms, retry_max_attempts, target_kind
 FROM deliveries
 WHERE namespace = ?1
   AND target_kind = 'queue'

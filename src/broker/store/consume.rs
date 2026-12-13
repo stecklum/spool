@@ -11,12 +11,13 @@ use crate::broker::{
         LeaseToken, LeasedDelivery,
     },
     message::EntityName,
-    retry::MAX_ATTEMPTS,
     security::authorization::ConsumerAccess,
 };
 
+use super::history::{self, Transport};
 use super::{
     RawStoredMessage, ReceiveBatchResult, SqliteMessageStore, StoreError, delivery_id_from_sql,
+    delivery_pause::{TargetClock, target_clock},
     delivery_target_params, message_id_from_sql,
     recovery::{abandon_on, dead_letter_exhausted_on, expire_deliveries_on, recover_expired_on},
     resources::require_delivery_target,
@@ -29,7 +30,7 @@ pub(super) mod crash_tests;
 mod tests;
 
 pub(super) const RECOVERY_BUDGET: usize = 32;
-const LEASE_DURATION_MS: i64 = 30_000;
+use crate::broker::limits::LEASE_DURATION_MS;
 const MAX_RECEIVE_BATCH_SIZE: usize = 100;
 const SELECT_AVAILABLE_QUEUE: &str = include_str!("scripts/select_available_queue_delivery.sql");
 const SELECT_AVAILABLE_SUBSCRIPTION: &str =
@@ -134,7 +135,7 @@ impl SqliteMessageStore {
         result
     }
 
-    fn renew_with_clock(
+    pub(super) fn renew_with_clock(
         &mut self,
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
@@ -145,6 +146,7 @@ impl SqliteMessageStore {
             .checked_add(LEASE_DURATION_MS)
             .ok_or(StoreError::TimestampOutOfRange)?;
         let id = authorized_settlement_id(&tx, settlement, now_ms, access, StoreError::Renew)?;
+        let clock = leased_delivery_clock(&tx, settlement, id, now_ms, StoreError::Renew)?;
 
         let expires_at_ms = tx
             .query_row(
@@ -154,7 +156,8 @@ impl SqliteMessageStore {
                     settlement.namespace.as_str(),
                     id,
                     settlement.token.as_bytes().as_slice(),
-                    now_ms
+                    now_ms,
+                    clock.offset_ms,
                 ],
                 |row| row.get(0),
             )
@@ -162,6 +165,7 @@ impl SqliteMessageStore {
             .map_err(StoreError::Renew)?
             .ok_or(StoreError::LeaseLost)?;
 
+        history::renew(&tx, id, expires_at_ms).map_err(StoreError::Renew)?;
         let lease = Lease::new(settlement.token, unix_ms_to_system_time(expires_at_ms)?);
 
         tx.commit().map_err(StoreError::Renew)?;
@@ -178,7 +182,7 @@ impl SqliteMessageStore {
         result
     }
 
-    fn abandon_with_clock(
+    pub(super) fn abandon_with_clock(
         &mut self,
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
@@ -186,13 +190,14 @@ impl SqliteMessageStore {
     ) -> Result<(), StoreError> {
         let (tx, now_ms) = self.begin_settlement(now, StoreError::Abandon)?;
         let id = authorized_settlement_id(&tx, settlement, now_ms, access, StoreError::Abandon)?;
-        let delta = abandon_on(&tx, &settlement.namespace, id, settlement.token, now_ms)?;
+        let clock = leased_delivery_clock(&tx, settlement, id, now_ms, StoreError::Abandon)?;
+        let delta = abandon_on(&tx, &settlement.namespace, id, settlement.token, clock)?;
         tx.commit().map_err(StoreError::Abandon)?;
         delta.emit(&self.metrics);
         Ok(())
     }
 
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     pub(crate) fn release(
         &mut self,
         access: &ConsumerAccess,
@@ -205,7 +210,7 @@ impl SqliteMessageStore {
         result
     }
 
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     fn release_with_clock(
         &mut self,
         access: &ConsumerAccess,
@@ -214,6 +219,7 @@ impl SqliteMessageStore {
     ) -> Result<(), StoreError> {
         let (tx, now_ms) = self.begin_settlement(now, StoreError::Release)?;
         let id = authorized_settlement_id(&tx, settlement, now_ms, access, StoreError::Release)?;
+        let clock = leased_delivery_clock(&tx, settlement, id, now_ms, StoreError::Release)?;
         let changed = tx
             .execute(
                 include_str!("scripts/release_delivery.sql"),
@@ -222,12 +228,14 @@ impl SqliteMessageStore {
                     settlement.namespace.as_str(),
                     id,
                     settlement.token.as_bytes().as_slice(),
+                    clock.logical_ms(),
                 ],
             )
             .map_err(StoreError::Release)?;
         if changed != 1 {
             return Err(StoreError::LeaseLost);
         }
+        history::release(&tx, id, now_ms).map_err(StoreError::Release)?;
         tx.commit().map_err(StoreError::Release)
     }
 
@@ -315,18 +323,18 @@ impl SqliteMessageStore {
         limit: usize,
         now: impl FnOnce() -> SystemTime,
     ) -> Result<ReceiveBatchResult, StoreError> {
-        self.receive_batch_checked(access, namespace, target, limit, now, |_| Ok(()))
+        self.receive_batch_checked((access, Transport::Http), namespace, target, limit, now, Ok)
     }
 
-    pub(super) fn receive_batch_checked(
+    pub(super) fn receive_batch_checked<T>(
         &mut self,
-        access: &ConsumerAccess,
+        (access, transport): (&ConsumerAccess, Transport),
         namespace: &EntityName,
         target: &DeliveryTarget,
         limit: usize,
         now: impl FnOnce() -> SystemTime,
-        check: impl Fn(&LeasedDelivery) -> Result<(), StoreError>,
-    ) -> Result<ReceiveBatchResult, StoreError> {
+        prepare: impl Fn(LeasedDelivery) -> Result<T, StoreError>,
+    ) -> Result<ReceiveBatchResult<T>, StoreError> {
         access
             .authorize(namespace, target)
             .map_err(|_| StoreError::Forbidden)?;
@@ -337,11 +345,12 @@ impl SqliteMessageStore {
             .map_err(StoreError::Receive)?;
         let now_ms = system_time_to_unix_ms(now())?;
         require_delivery_target(&tx, namespace, target)?;
-        let ttl_expired = expire_deliveries_on(&tx, namespace, target, now_ms, RECOVERY_BUDGET)?;
+        let clock = target_clock(&tx, namespace, target, now_ms)?;
+        let ttl_expired = expire_deliveries_on(&tx, namespace, target, clock, RECOVERY_BUDGET)?;
         let remaining = RECOVERY_BUDGET - ttl_expired;
         let mut delta = recover_expired_on(&tx, namespace, target, now_ms, remaining)?;
         delta.ttl_expired = ttl_expired;
-        let remaining = remaining - delta.max_attempts - delta.retries_scheduled;
+        let remaining = remaining - delta.max_attempts - delta.retry_count();
         let exhausted = dead_letter_exhausted_on(&tx, namespace, target, now_ms, remaining)?;
         delta.max_attempts += exhausted;
         // Finish the due transitions before choosing deliveries in retry-time order.
@@ -355,7 +364,12 @@ impl SqliteMessageStore {
                 continue_recovery: true,
             });
         }
-        let deliveries = available_candidates(&tx, namespace, target, now_ms, limit as i64)?
+        let candidates = if clock.paused {
+            Vec::new()
+        } else {
+            available_candidates(&tx, namespace, target, clock.logical_ms(), limit as i64)?
+        };
+        let deliveries = candidates
             .into_iter()
             .map(|candidate| {
                 reserve_delivery(
@@ -363,14 +377,14 @@ impl SqliteMessageStore {
                     namespace,
                     target,
                     candidate,
-                    now_ms,
-                    access.lease_owner(),
-                    &check,
+                    clock,
+                    (access.lease_owner(), transport),
+                    &prepare,
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
         let next_wakeup_at_unix_ms = if deliveries.is_empty() {
-            next_wakeup_at(&tx, namespace, target, now_ms)?
+            next_wakeup_at(&tx, namespace, target, clock)?
         } else {
             None
         };
@@ -402,8 +416,9 @@ pub(super) fn validate_receive_limit(limit: usize) -> Result<(), StoreError> {
 struct ReceiveCandidate {
     id: i64,
     attempt_count: i64,
+    max_attempts: i64,
     message: Option<Result<RawStoredMessage, StoreError>>,
-    message_expires_at_unix_ms: Option<i64>,
+    logical_expiration_ms: Option<i64>,
 }
 
 impl ReceiveCandidate {
@@ -419,8 +434,9 @@ impl ReceiveCandidate {
         Ok(Self {
             id: row.get("delivery_id")?,
             attempt_count: row.get("attempt_count")?,
+            max_attempts: row.get("retry_max_attempts")?,
             message,
-            message_expires_at_unix_ms: row.get("expires_at_unix_ms")?,
+            logical_expiration_ms: row.get("delivery_expiration_ms")?,
         })
     }
 }
@@ -462,8 +478,30 @@ fn next_wakeup_at(
     tx: &Transaction<'_>,
     namespace: &EntityName,
     target: &DeliveryTarget,
-    now_ms: i64,
+    clock: TargetClock,
 ) -> Result<Option<i64>, StoreError> {
+    if clock.paused {
+        // Only wall-clock lease expiry can wake a paused target before a resume.
+        // Match the existing partial lease indexes even when its backlog is large.
+        let (sql, bindings) = match target {
+            DeliveryTarget::Queue(queue) => (
+                "SELECT min(lease_expires_at_unix_ms) FROM deliveries
+                 WHERE namespace=?1 AND target_kind='queue' AND target_name=?2
+                 AND state='leased' AND lease_expires_at_unix_ms>?3",
+                params![namespace.as_str(), queue.as_str(), clock.wall_ms],
+            ),
+            DeliveryTarget::Subscription { topic, subscription } => (
+                "SELECT min(lease_expires_at_unix_ms) FROM deliveries
+                 WHERE namespace=?1 AND target_kind='topic' AND target_name=?2 AND subscription_name=?3
+                 AND state='leased' AND lease_expires_at_unix_ms>?4",
+                params![namespace.as_str(), topic.as_str(), subscription.as_str(), clock.wall_ms],
+            ),
+        };
+        return tx
+            .prepare_cached(sql)
+            .and_then(|mut statement| statement.query_row(bindings, |row| row.get(0)))
+            .map_err(StoreError::Receive);
+    }
     let (kind, name, subscription) = delivery_target_params(target);
     tx.query_row(
         NEXT_WAKEUP_AT,
@@ -472,29 +510,30 @@ fn next_wakeup_at(
             kind,
             name,
             subscription,
-            now_ms,
-            MAX_ATTEMPTS as i64
+            clock.wall_ms,
+            clock.logical_ms(),
+            clock.offset_ms,
         ],
         |row| row.get(0),
     )
     .map_err(StoreError::Receive)
 }
 
-fn reserve_delivery(
+fn reserve_delivery<T>(
     tx: &Transaction<'_>,
     namespace: &EntityName,
     target: &DeliveryTarget,
     candidate: ReceiveCandidate,
-    now_ms: i64,
-    owner_application: Option<&str>,
-    check: &impl Fn(&LeasedDelivery) -> Result<(), StoreError>,
-) -> Result<LeasedDelivery, StoreError> {
+    clock: TargetClock,
+    (owner_application, transport): (Option<&str>, Transport),
+    prepare: &impl Fn(LeasedDelivery) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
     let id = delivery_id_from_sql(candidate.id)?;
     let message = candidate
         .message
         .ok_or_else(|| StoreError::invalid_stored_data("deliveries.message_id", None))?;
     let invalid_attempt = || StoreError::invalid_stored_data("deliveries.attempt_count", None);
-    if !(0..MAX_ATTEMPTS as i64).contains(&candidate.attempt_count) {
+    if !(0..candidate.max_attempts).contains(&candidate.attempt_count) {
         return Err(invalid_attempt());
     }
     let next_attempt = candidate
@@ -505,15 +544,16 @@ fn reserve_delivery(
         .ok()
         .and_then(NonZeroU64::new)
         .ok_or_else(invalid_attempt)?;
-    let normal_expiration = now_ms
+    let normal_expiration = clock
+        .wall_ms
         .checked_add(LEASE_DURATION_MS)
         .ok_or(StoreError::TimestampOutOfRange)?;
     let expires_at_ms = candidate
-        .message_expires_at_unix_ms
+        .logical_expiration_ms
         .map_or(normal_expiration, |message_expiration| {
-            normal_expiration.min(message_expiration)
+            normal_expiration.min(clock.to_wall(message_expiration))
         });
-    if expires_at_ms <= now_ms {
+    if expires_at_ms <= clock.wall_ms {
         return Err(StoreError::invalid_stored_data("expires_at_unix_ms", None));
     }
     let lease = Lease::new(
@@ -528,7 +568,9 @@ fn reserve_delivery(
         lease,
         attempt_count,
     );
-    check(&delivery)?;
+    // A rejected candidate consumes neither an attempt nor a lease. The
+    // prepared result is only returned to the adapter after the batch commits.
+    let prepared = prepare(delivery)?;
     let token = lease.token();
     let token_bytes: &[u8] = token.as_bytes();
     let affected = tx
@@ -540,7 +582,7 @@ fn reserve_delivery(
                 next_attempt,
                 namespace.as_str(),
                 candidate.id,
-                now_ms,
+                clock.logical_ms(),
                 owner_application
             ],
         )
@@ -552,7 +594,17 @@ fn reserve_delivery(
         ));
     }
 
-    Ok(delivery)
+    history::reserve(
+        tx,
+        candidate.id,
+        next_attempt,
+        clock.wall_ms,
+        expires_at_ms,
+        owner_application,
+        transport,
+    )
+    .map_err(StoreError::Receive)?;
+    Ok(prepared)
 }
 
 fn delivery_id_to_sql(id: DeliveryId) -> rusqlite::Result<i64> {
@@ -611,6 +663,18 @@ fn authorized_settlement_id(
         .optional()
         .map_err(StoreError::ReadLeaseScope)?
         .ok_or(StoreError::LeaseLost)?;
+    let target = stored_target(kind, name, subscription)?;
+    access
+        .authorize(namespace, &target)
+        .map_err(|_| StoreError::LeaseLost)?;
+    Ok(id)
+}
+
+fn stored_target(
+    kind: String,
+    name: String,
+    subscription: Option<String>,
+) -> Result<DeliveryTarget, StoreError> {
     let name: EntityName = name
         .parse()
         .map_err(|error| StoreError::invalid_stored_data("deliveries.target_name", Some(error)))?;
@@ -624,8 +688,36 @@ fn authorized_settlement_id(
         },
         _ => return Err(StoreError::invalid_stored_data("deliveries.target", None)),
     };
-    access
-        .authorize(namespace, &target)
-        .map_err(|_| StoreError::LeaseLost)?;
-    Ok(id)
+    Ok(target)
+}
+
+fn leased_delivery_clock(
+    tx: &Transaction<'_>,
+    settlement: &LeaseSettlement,
+    id: i64,
+    now_ms: i64,
+    map_error: fn(rusqlite::Error) -> StoreError,
+) -> Result<TargetClock, StoreError> {
+    let (kind, name, subscription) = tx
+        .query_row(
+            "SELECT target_kind,target_name,subscription_name FROM deliveries
+             WHERE namespace=?1 AND id=?2 AND state='leased' AND lease_token=?3
+               AND lease_expires_at_unix_ms>?4",
+            params![
+                settlement.namespace.as_str(),
+                id,
+                settlement.token.as_bytes().as_slice(),
+                now_ms
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(map_error)?
+        .ok_or(StoreError::LeaseLost)?;
+    target_clock(
+        tx,
+        &settlement.namespace,
+        &stored_target(kind, name, subscription)?,
+        now_ms,
+    )
 }

@@ -154,6 +154,7 @@ async fn actor_group_commit_preserves_command_order() {
         sender
             .try_send(QueuedCommand::new(
                 ReceiveBatchRequest {
+                    transport: Transport::Http,
                     access: ConsumerAccess::Trusted,
                     namespace: namespace.clone(),
                     target: DeliveryTarget::Queue("jobs".parse().unwrap()),

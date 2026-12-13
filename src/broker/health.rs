@@ -38,7 +38,7 @@ impl Health {
         self.not_ready_reason(shutdown).is_none()
     }
 
-    fn not_ready_reason(&self, shutdown: &CancellationToken) -> Option<&'static str> {
+    pub(super) fn not_ready_reason(&self, shutdown: &CancellationToken) -> Option<&'static str> {
         if shutdown.is_cancelled() {
             return Some("shutdown");
         }
@@ -113,6 +113,7 @@ impl Health {
                 _ = shutdown.cancelled() => return,
                 _ = ticks.tick() => {}
             }
+            super::diagnostics::flush();
             let reason = self.not_ready_reason(shutdown);
             match (was_ready, reason) {
                 (false, None) => tracing::info!("Broker is ready"),

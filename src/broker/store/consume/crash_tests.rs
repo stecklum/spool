@@ -127,7 +127,7 @@ fn publish_job(store: &mut SqliteMessageStore, accepted: i64, ttl: Option<i64>) 
     store
         .connection
         .execute(
-            "UPDATE messages SET accepted_at_unix_ms=?1, expires_at_unix_ms=?1+ttl_ms WHERE id=?2",
+            "UPDATE messages SET accepted_at_unix_ms=?1, acceptance_expires_at_unix_ms=?1+ttl_ms WHERE id=?2",
             params![accepted, id],
         )
         .unwrap();
@@ -301,6 +301,14 @@ fn crash_parent_preserves_batch_complete_atomicity() {
             let recovered = rows(&db);
             assert_eq!(recovered.len(), 3);
             for (index, (before, after)) in original.iter().zip(&recovered).enumerate() {
+                let outcome: String = db
+                    .query_row(
+                        "SELECT outcome FROM delivery_attempts WHERE delivery_id=?1 AND attempt=?2",
+                        params![delivery_id_to_sql(after.id).unwrap(), after.attempt],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(outcome, after.state);
                 if point == CrashPoint::AfterFirstBatchComplete || (mixed && index == 1) {
                     assert_eq!(after, before);
                 } else {

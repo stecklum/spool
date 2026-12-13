@@ -79,8 +79,8 @@ impl SubscriptionDefinition {
             return Err(ResourceError::TooManyFilters);
         }
 
-        let mut seen = HashSet::with_capacity(patterns.len());
-        let mut parsed = Vec::with_capacity(patterns.len());
+        let mut seen = HashSet::new();
+        let mut parsed = Vec::new();
         for pattern in &patterns {
             if pattern.len() > MAX_FILTER_BYTES {
                 return Err(ResourceError::FilterTooLong);

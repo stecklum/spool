@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM node:26-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS console
+FROM --platform=$BUILDPLATFORM node:26-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS console
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -46,7 +46,7 @@ RUN --mount=type=secret,id=build_ca \
         export CARGO_HTTP_SSL_CAINFO=/run/secrets/build_ca \
             CARGO_HTTP_PROXY_CAINFO=/run/secrets/build_ca SSL_CERT_FILE=/run/secrets/build_ca; \
     fi; \
-    cargo build --release --locked --features experimental-amqp; \
+    cargo build --release --locked --features amqp; \
     install -m 0755 target/release/spool target/release/spoolctl /usr/local/bin/
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
@@ -69,5 +69,6 @@ ENV SPOOL_BROKER_DB=/var/lib/spool/spool.db \
     SPOOL_ADMIN_ASSETS=/usr/local/share/spool/admin
 USER 10001:10001
 WORKDIR /var/lib/spool
-EXPOSE 3000
+EXPOSE 3000 3001
 ENTRYPOINT ["/usr/local/bin/spool"]
+CMD ["--container-defaults"]

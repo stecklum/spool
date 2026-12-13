@@ -5,7 +5,7 @@ use rusqlite::{Row, Transaction, TransactionBehavior, params};
 use crate::broker::{
     delivery::{DeadLetter, DeliveryTarget},
     message::EntityName,
-    retry::{DeadLetterReason, MAX_ATTEMPTS},
+    retry::DeadLetterReason,
 };
 
 use super::{
@@ -59,6 +59,7 @@ struct DeadLetterRow {
     message_id: i64,
     attempt_count: i64,
     reason: Option<String>,
+    max_attempts: u8,
     dead_lettered_at_unix_ms: Option<i64>,
 }
 
@@ -69,6 +70,7 @@ impl DeadLetterRow {
             message_id: row.get(1)?,
             attempt_count: row.get(2)?,
             reason: row.get(3)?,
+            max_attempts: row.get(5)?,
             dead_lettered_at_unix_ms: row.get(4)?,
         })
     }
@@ -97,7 +99,9 @@ impl DeadLetterRow {
         let message = get_delivery_message_on(tx, namespace, target, self.message_id)?;
 
         match reason {
-            DeadLetterReason::MaxAttemptsExceeded if attempt_count < MAX_ATTEMPTS => {
+            DeadLetterReason::MaxAttemptsExceeded
+                if attempt_count < u64::from(self.max_attempts) =>
+            {
                 return Err(StoreError::invalid_stored_data(
                     "deliveries.attempt_count",
                     None,

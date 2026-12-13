@@ -1,4 +1,6 @@
+use std::io::Read;
 mod broker;
+pub(crate) mod startup;
 pub(crate) use broker::{BrokerConfig, TargetNetwork};
 
 use std::{error::Error, fmt::Display, net::SocketAddr, str::FromStr};
@@ -88,4 +90,15 @@ impl FromStr for ApiToken {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::parse_named(value, "SPOOL_API_TOKEN")
     }
+}
+
+pub(crate) fn read_bounded(reader: &mut impl Read, limit: u64) -> std::io::Result<String> {
+    let mut contents = String::new();
+    reader.take(limit + 1).read_to_string(&mut contents)?;
+    if contents.len() as u64 > limit {
+        return Err(std::io::Error::other(
+            "Administrative input exceeds its size limit.",
+        ));
+    }
+    Ok(contents)
 }
