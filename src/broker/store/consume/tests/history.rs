@@ -300,3 +300,62 @@ fn history_pages_topic_deliveries_in_isolation() {
     let response = serde_json::json!({"result":"history","page":page});
     assert!(serde_json::to_vec(&response).unwrap().len() < 64 * 1024);
 }
+
+#[test]
+fn consumer_rejection_ends_only_the_current_attempt_and_survives_redrive() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    let ns = "demo".parse().unwrap();
+    store.create_namespace(&ns).unwrap();
+    let (target, queue) = create_queue(&mut store, &ns, "jobs");
+    publish_queue_at(&mut store, &ns, &target, b"job", 100);
+    let access = ConsumerAccess::Trusted;
+    let first = store
+        .receive_with_clock(&ns, &queue, || time(100))
+        .unwrap()
+        .unwrap();
+    let lease = LeaseSettlement::new(ns.clone(), first.id(), first.lease().token());
+    store
+        .abandon_with_clock(&access, &lease, || time(200))
+        .unwrap();
+    let second = store
+        .receive_with_clock(&ns, &queue, || time(1200))
+        .unwrap()
+        .unwrap();
+    let current = LeaseSettlement::new(ns.clone(), second.id(), second.lease().token());
+    assert!(matches!(
+        store.dead_letter_with_clock(&access, &lease, || time(1250)),
+        Err(StoreError::LeaseLost)
+    ));
+    store
+        .dead_letter_with_clock(&access, &current, || time(1300))
+        .unwrap();
+    assert!(matches!(
+        store.complete_with_clock(&access, &current, || time(1301)),
+        Err(StoreError::LeaseLost)
+    ));
+    drop(store);
+
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    assert!(store.receive(&ns, &queue).unwrap().is_none());
+    let row = inspect(&mut store, 1);
+    assert_eq!(row["deadLetterReason"], "consumer_rejected");
+    assert_eq!(row["deadLetteredAtMs"], 1300);
+    assert_eq!(row["attemptCount"], 2);
+    let attempts = row["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["outcome"], "dead_lettered");
+    assert_eq!(attempts[0]["failure"], "consumer_rejected");
+    assert_eq!(attempts[0]["finishedAtMs"], 1300);
+    assert!(attempts[0]["retryDelayMs"].is_null());
+    assert_eq!(attempts[1]["failure"], "abandoned");
+    assert_eq!(attempts[1]["retryDelayMs"], 1000);
+
+    store.redrive(&[1], true, "operator", None).unwrap();
+    assert!(store.list_dead_letters(&ns, &queue, 10).unwrap().is_empty());
+    let copy = store.receive(&ns, &queue).unwrap().unwrap();
+    assert_ne!(copy.id(), first.id());
+    assert_eq!(inspect(&mut store, 2)["attemptCount"], 1);
+    assert_eq!(inspect(&mut store, 1)["redrivenTo"]["deliveryId"], "2");
+}

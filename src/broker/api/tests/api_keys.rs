@@ -211,7 +211,7 @@ async fn broker_api_restricts_api_keys_to_operational_namespace_access() {
             let response = key_post(&broker, &key.value, &format!("{prefix}/{route}"), body).await;
             assert_api_error(response, StatusCode::FORBIDDEN, "forbidden").await;
         }
-        for operation in ["complete", "renew", "abandon"] {
+        for operation in ["complete", "renew", "abandon", "dead-letter"] {
             let path = settlement_path(namespace, foreign_id, operation);
             let response = key_post(&broker, &key.value, &path, foreign_settlement.clone()).await;
             assert_api_error(response, StatusCode::FORBIDDEN, "forbidden").await;
@@ -255,7 +255,7 @@ async fn broker_api_restricts_api_keys_to_operational_namespace_access() {
     assert_api_error(response, StatusCode::FORBIDDEN, "forbidden").await;
     assert_eq!(snapshot(), before);
 
-    for operation in ["abandon", "complete"] {
+    for operation in ["abandon", "complete", "dead-letter"] {
         assert_eq!(
             key_post(&broker, &key.value, DEMO_PUBLISH, valid_publish())
                 .await

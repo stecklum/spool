@@ -56,7 +56,7 @@ Pause a queue or a single subscription to stop new delivery leases. HTTP receive
 
 Schedule, retry and TTL timers measure active time for each target. They freeze during a pause, even for leased deliveries. Publishing a scheduled message to a paused target preserves the interval from acceptance to the requested schedule. TTL begins when the delivery first becomes available. The original message timestamps and deduplication receipt still describe the publish.
 
-Existing leases keep their wall-clock deadline. A consumer can complete, renew or abandon a lease while it remains valid. An expired lease can return to the backlog while paused. A failure during the pause starts its full retry wait after resume. Exhausted attempts still dead-letter, and TTL already due when the target paused remains due. Resume preserves the remaining times and works across broker restarts.
+Existing leases keep their wall-clock deadline. A consumer can complete, renew, abandon or explicitly dead-letter a delivery while its lease remains valid. An expired lease can return to the backlog while paused. A retryable failure during the pause starts its full retry wait after resume. Exhausted attempts still dead-letter, and TTL already due when the target paused remains due. Resume preserves the remaining times and works across broker restarts.
 
 ## Delivery lifecycle
 
@@ -70,13 +70,14 @@ stateDiagram-v2
     Leased --> Completed: complete
     Leased --> Available: abandon or expiry with retry delay
     Available --> DeadLettered: TTL or exhausted attempts
-    Leased --> DeadLettered: TTL or final failed attempt
+    Leased --> DeadLettered: explicit rejection, TTL or final failed attempt
 ```
 
 - **Receive** reserves up to the requested number of available deliveries and increments each attempt counter. The broker issues a new lease token per reservation. A lease is up to 30 seconds and is clipped by message expiry. The long poll can return an empty batch.
 - **Complete** confirms processing and clears the token and owner. Completed deliveries cannot be received again. Batch complete commits the valid entries together and reports individual lost leases in the input order.
 - **Renew** retains the token and extends eligibility to settle, subject to the 30-second window measured from renewal and to the message's expiry.
 - **Abandon** ends the current lease and schedules retry or terminal failure. When a lease expires, the retry delay is measured from the lease expiry. For explicit abandon it is measured from the failure operation.
+- **Dead-letter** ends the current attempt immediately with reason `consumer_rejected`, even on the first attempt. Only the leased delivery moves to dead letters. Other subscriptions to the same topic keep their independent state. An operator can [redrive the delivery](admin.md#delivery-history) after fixing the underlying problem.
 - **Retry** follows the [policy saved with the delivery](#retry-policies). Failure on the last allowed attempt sends the delivery to dead letters with reason `max_attempts`. TTL wins when it is reached during recovery and produces `ttl_expired`.
 
 Recovery is scoped to the target and happens as part of the store's receive path. An expired lease can therefore still appear in the persisted leased count before recovery. Within a target, available deliveries are selected by availability time and then delivery ID. Retry and competing workers can change completion order.

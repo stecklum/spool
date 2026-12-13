@@ -11,6 +11,159 @@ namespace Spool.Client.Tests;
 public sealed class ConsumerTests
 {
     [Fact]
+    public async Task Dead_letter_waits_for_renewal_and_confirmation_and_settles_only_once()
+    {
+        var time = new TestClock();
+        var renewing = Signal();
+        var renewed = Signal();
+        var requested = Signal();
+        var submitting = Signal();
+        var commit = Signal();
+        var confirmed = Signal();
+        var latest = Lease(time, 40);
+        int calls = 0;
+        var client = new ConsumerClient
+        {
+            Renew = async (_, ct) =>
+            {
+                renewing.SetResult();
+                await renewed.Task.WaitAsync(ct);
+                return latest;
+            },
+            DeadLetter = (lease, ct) =>
+            {
+                Assert.Same(latest, lease);
+                Interlocked.Increment(ref calls);
+                submitting.TrySetResult();
+                return commit.Task.WaitAsync(ct);
+            }
+        };
+        var coordinator = new LeaseCoordinator(client, new ConsumerOptions(), time, NullLogger.Instance);
+        var process = coordinator.ProcessAsync<Job>(Delivery(time), async (context, ct) =>
+        {
+            await renewing.Task.WaitAsync(ct);
+            var first = context.DeadLetterAsync(ct);
+            var second = context.DeadLetterAsync(ct);
+            requested.SetResult();
+            await Task.WhenAll(first, second);
+            await context.DeadLetterAsync(ct);
+            confirmed.SetResult();
+            throw new InvalidOperationException("The handler failed after the broker committed.");
+        }, default);
+        await time.WaitForTimerAsync(delay => delay == TimeSpan.FromSeconds(10));
+        time.Advance(10);
+        await Await(requested.Task);
+        Assert.Equal(0, calls);
+        renewed.SetResult();
+        await Await(submitting.Task);
+        Assert.False(confirmed.Task.IsCompleted);
+        commit.SetResult();
+        Assert.True(await Await(process));
+        Assert.True(confirmed.Task.IsCompletedSuccessfully);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task Unconfirmed_dead_letter_never_falls_back_to_complete_or_abandon()
+    {
+        var time = new TestClock();
+        int calls = 0;
+        var client = new ConsumerClient
+        {
+            DeadLetter = (_, _) =>
+            {
+                calls++;
+                throw new SpoolTransportException(false, SpoolFailureOutcome.Unknown);
+            }
+        };
+        var coordinator = new LeaseCoordinator(client, new ConsumerOptions(), time, NullLogger.Instance);
+        var failures = new List<SpoolFailureOutcome>();
+        var confirmed = await Await(coordinator.ProcessAsync<Job>(Delivery(time), async (context, ct) =>
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                try { await context.DeadLetterAsync(ct); }
+                catch (SpoolTransportException error) { failures.Add(error.Outcome); }
+            }
+        }, default));
+        Assert.False(confirmed);
+        Assert.Equal([SpoolFailureOutcome.Unknown, SpoolFailureOutcome.Unknown], failures);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task Canceling_a_submitted_dead_letter_preserves_the_unknown_outcome()
+    {
+        var time = new TestClock();
+        using var cancel = new CancellationTokenSource();
+        int calls = 0;
+        var factory = new Factory((_, request, token) =>
+        {
+            Assert.EndsWith("/dead-letter", request.RequestUri!.AbsolutePath);
+            calls++;
+            cancel.Cancel();
+            return Task.FromCanceled<HttpResponseMessage>(token);
+        });
+        var client = new SpoolClient(Address, "demo", new ApiKeyCredentialProvider(ApiKey), factory, time);
+        var coordinator = new LeaseCoordinator(client, new ConsumerOptions(), time, NullLogger.Instance);
+        SpoolFailureOutcome? observed = null;
+        var confirmed = await Await(coordinator.ProcessAsync<Job>(Delivery(time), async (context, _) =>
+        {
+            try { await context.DeadLetterAsync(cancel.Token); }
+            catch (SpoolOperationCanceledException error) { observed = error.Outcome; }
+        }, default));
+        Assert.False(confirmed);
+        Assert.Equal(SpoolFailureOutcome.Unknown, observed);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task Lost_renewal_unblocks_a_pending_dead_letter_without_submitting_it()
+    {
+        var time = new TestClock();
+        var renewing = Signal();
+        var requested = Signal();
+        var canceled = Signal();
+        var client = new ConsumerClient
+        {
+            Renew = async (_, ct) =>
+            {
+                renewing.SetResult();
+                await requested.Task.WaitAsync(ct);
+                throw new SpoolLeaseLostException();
+            }
+        };
+        var coordinator = new LeaseCoordinator(client, new ConsumerOptions(), time, NullLogger.Instance);
+        var process = coordinator.ProcessAsync<Job>(Delivery(time), async (context, ct) =>
+        {
+            await renewing.Task.WaitAsync(ct);
+            var rejection = context.DeadLetterAsync(ct);
+            requested.SetResult();
+            try { await rejection; }
+            catch (OperationCanceledException) { canceled.SetResult(); }
+        }, default);
+        await time.WaitForTimerAsync(delay => delay == TimeSpan.FromSeconds(10));
+        time.Advance(10);
+        Assert.False(await Await(process));
+        Assert.True(canceled.Task.IsCompletedSuccessfully);
+    }
+
+    [Fact]
+    public async Task Dead_letter_cannot_start_after_automatic_settlement()
+    {
+        var time = new TestClock();
+        MessageContext<Job>? saved = null;
+        var client = new ConsumerClient { Complete = (_, _) => Task.CompletedTask };
+        var coordinator = new LeaseCoordinator(client, new ConsumerOptions(), time, NullLogger.Instance);
+        Assert.True(await coordinator.ProcessAsync<Job>(Delivery(time), (context, _) =>
+        {
+            saved = context;
+            return Task.CompletedTask;
+        }, default));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => saved!.DeadLetterAsync());
+    }
+
+    [Fact]
     public async Task Consumer_retries_after_policy_replacement()
     {
         var time = new TestClock();
@@ -406,7 +559,8 @@ public sealed class ConsumerTests
 
     private static Task Coordinate(ConsumerClient client, TimeProvider time, LeasedMessage delivery,
         Func<CancellationToken, Task> handler) =>
-        new LeaseCoordinator(client, new ConsumerOptions(), time, NullLogger.Instance).ProcessAsync(delivery, handler, default);
+        new LeaseCoordinator(client, new ConsumerOptions(), time, NullLogger.Instance)
+            .ProcessAsync<ReadOnlyMemory<byte>>(delivery, (_, ct) => handler(ct), default);
 
     private static Func<CancellationToken, Task> WaitForCancellation(TaskCompletionSource canceled) => async token =>
     {
@@ -428,6 +582,7 @@ public sealed class ConsumerTests
         public Func<LeaseHandle, CancellationToken, Task<LeaseHandle>>? Renew { get; init; }
         public Func<LeaseHandle, CancellationToken, Task>? Complete { get; init; }
         public Func<LeaseHandle, CancellationToken, Task>? Abandon { get; init; }
+        public Func<LeaseHandle, CancellationToken, Task>? DeadLetter { get; init; }
 
         public Task<PublishReceipt> PublishAsync(PublishMessage message, CancellationToken cancellationToken = default) =>
             throw new InvalidOperationException("Unexpected Publish");
@@ -441,6 +596,8 @@ public sealed class ConsumerTests
             CancellationToken cancellationToken = default) => throw new InvalidOperationException("Unexpected CompleteBatch");
         public Task AbandonAsync(LeaseHandle lease, CancellationToken cancellationToken = default) =>
             Abandon?.Invoke(lease, cancellationToken) ?? throw new InvalidOperationException("Unexpected Abandon");
+        public Task DeadLetterAsync(LeaseHandle lease, CancellationToken cancellationToken = default) =>
+            DeadLetter?.Invoke(lease, cancellationToken) ?? throw new InvalidOperationException("Unexpected DeadLetter");
     }
 
     private sealed class ScopeTracker

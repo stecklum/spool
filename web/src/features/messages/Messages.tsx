@@ -17,7 +17,7 @@ import { useRefreshInterval } from '../../hooks/useRefreshInterval'
 import { path } from '../../api/client'
 import { timestamp } from '../../formatting'
 import { MessageDialog } from './MessageDialog'
-import { DeliveryState, FrozenWait, MessageTime } from './presentation'
+import { deadLetterReason, DeliveryState, FrozenWait, MessageTime } from './presentation'
 import { Redrive } from './Redrive'
 
 const deliveryStates: Record<string, string> = {
@@ -148,7 +148,7 @@ export function Messages({ scope, auth, view, dead = false }: {
         <td>{timestamp(dead ? item.deadLetteredAtMs : item.acceptedAtMs)}
           {topic && item.scheduledAtMs != null &&
             <small>Original schedule <MessageTime value={item.scheduledAtMs} /></small>}</td>
-        {dead && <><td>{item.reason?.replaceAll('_', ' ')}</td>
+        {dead && <><td>{deadLetterReason(item.reason)}</td>
           <td>{item.redriveMessageId ? <button className="table-link" onClick={() => showMessage({ messageId: item.redriveMessageId!,
             deliveryId: item.redriveDeliveryId })}>Delivery #{item.redriveDeliveryId}</button> : '—'}</td></>}
         <td><div className="row-actions">

@@ -775,6 +775,41 @@ test('dead-letter dates and cursors order failures and the drawer honors payload
   }
 })
 
+test('consumer rejection appears in the dead-letter list, details and attempt history', async ({ page, request }) => {
+  const { broker, recovery, stop } = await startConsoleBroker(request)
+  const headers = { Authorization: 'Bearer ' + token }
+  const namespaces = broker + '/v1/namespaces'
+  const demo = namespaces + '/demo'
+  const target = { kind: 'queue', name: 'jobs' }
+  try {
+    expect((await request.post(namespaces, { headers, data: { name: 'demo' } })).status()).toBe(201)
+    expect((await request.post(demo + '/queues', { headers, data: { name: 'jobs' } })).status()).toBe(201)
+    expect((await request.post(demo + '/publish', { headers, data: {
+      target, subject: 'job.invalid', contentType: 'text/plain', payloadBase64: 'aGVsbG8=',
+    } })).status()).toBe(201)
+    const response = await request.post(demo + '/receive', { headers, data: { target } })
+    const [lease] = (await response.json()).deliveries
+    expect((await request.post(demo + '/deliveries/' + lease.deliveryId + '/dead-letter',
+      { headers, data: { leaseToken: lease.lease.token } })).status()).toBe(204)
+
+    const login = await page.request.post(recovery + '/admin/api/v1/session/bootstrap',
+      { headers: { Origin: recovery }, data: { token } })
+    expect(login.status()).toBe(204)
+    await page.goto(recovery + '/admin/#dead-letters?namespace=demo')
+    await expect(page.getByRole('cell', { name: 'Consumer rejected' })).toBeVisible()
+    await page.getByRole('button', { name: 'job.invalid' }).click()
+    const dialog = page.getByRole('dialog')
+    await expect(dialog.getByText('Consumer rejected', { exact: true })).toBeVisible()
+    await dialog.getByRole('button', { name: 'History for delivery #' + lease.deliveryId }).click()
+    const history = dialog.getByRole('region', { name: 'History of delivery #' + lease.deliveryId })
+    await expect(history).toContainText('Explicitly rejected by consumer')
+    await expect(history).not.toContainText('Attempt limit reached')
+  } finally {
+    await page.goto('about:blank').catch(() => undefined)
+    await stop()
+  }
+})
+
 test('redrive history links to the selected subscription beyond the first 100 destinations', async ({ page, request }) => {
   const { recovery, database, stop } = await startConsoleBroker(request)
   const admin = recovery + '/admin/api/v1'

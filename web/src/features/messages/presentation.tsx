@@ -10,6 +10,15 @@ export function duration(ms: number) {
   return ms < 60_000 ? `${number.format(ms / 1000)} s` : `${number.format(ms / 60_000)} min`
 }
 
+export function deadLetterReason(reason?: string | null) {
+  switch (reason) {
+    case 'consumer_rejected': return 'Consumer rejected'
+    case 'ttl_expired': return 'TTL expired'
+    case 'max_attempts': return 'Attempt limit reached'
+    default: return reason?.replaceAll('_', ' ') || 'Unknown reason'
+  }
+}
+
 export function FrozenWait({ ms }: { ms: number }) {
   return <>{duration(ms)} after resume</>
 }

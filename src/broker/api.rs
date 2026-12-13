@@ -241,6 +241,10 @@ fn operational_routes() -> Router<BrokerApiState> {
             "/namespaces/{namespace}/deliveries/{id}/abandon",
             post(abandon),
         )
+        .route(
+            "/namespaces/{namespace}/deliveries/{id}/dead-letter",
+            post(dead_letter),
+        )
 }
 
 async fn prune(
@@ -863,6 +867,23 @@ async fn abandon(
         .store
         .with_access_guard(request_access.access_guard)
         .abandon(access, settlement)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn dead_letter(
+    State(state): State<BrokerApiState>,
+    Extension(principal): Extension<Principal>,
+    Extension(request_access): Extension<RequestAccess>,
+    ApiPath(path): ApiPath<(String, String)>,
+    ApiJson(request): ApiJson<SettlementRequest>,
+) -> Result<StatusCode, ApiError> {
+    let (access, settlement) =
+        authorize_settlement(&request_access.authorization, &principal, path, request)?;
+    state
+        .store
+        .with_access_guard(request_access.access_guard)
+        .dead_letter(access, settlement)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

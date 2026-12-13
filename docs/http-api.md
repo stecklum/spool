@@ -23,9 +23,12 @@ The paths below are relative to `/v1/namespaces/{namespace}`. Use a credential a
 | `POST /deliveries/{id}/complete` | `{"leaseToken":"<token>"}` | 204 |
 | `POST /deliveries/{id}/renew` | Same lease token body. | 200 with `token` and `expiresAtUnixMs`. |
 | `POST /deliveries/{id}/abandon` | Same lease token body. | 204 |
+| `POST /deliveries/{id}/dead-letter` | Same lease token body. Reject only this delivery and skip the remaining retries. | 204 |
 | `POST /deliveries/complete-batch` | `{"settlements":[{"deliveryId":"42","leaseToken":"<token>"}]}`. Supply 1–16 unique delivery IDs. | 200 with `results` in input order. Each item contains `deliveryId` and status `completed` or `lease_lost`. |
 
 A lost lease is a 409 for individual settlement. In a valid batch it is a per-item outcome, so a lost lease does not prevent other valid leases from committing. A storage error can abort the entire batch. [Lease and retry semantics](messaging.md#delivery-lifecycle)
+
+Use `dead-letter` for a permanent error. The caller needs consume permission on the target and the current lease for that application. The broker records the fixed reason `consumer_rejected` and the settlement time on the current attempt. Send only the lease token. A second request after a successful settlement returns 409 `lease_lost`. If the response was lost, inspect the delivery history to determine the outcome.
 
 Set `scheduledAtUnixMs` to an integer UTC Unix timestamp in milliseconds to delay the first reservation. New scheduled messages must be in the next 30 days according to the broker clock. Out-of-range timestamps return HTTP 400 with `invalid_schedule`. `ttlMs` starts at the scheduled time. Keep `scheduledAtUnixMs` unchanged when retrying a deduplicated publish.
 
@@ -104,7 +107,7 @@ Use a management access token with `history:read` for the specified namespace. F
 
 Message pages list the highest delivery IDs first. Pass `nextBefore` as `?before=...` until it is null. Each delivery includes its ID, subscription, stored state, terminal timestamps and reason, optional redrive links, `partial` flag and newest-first `attempts`. A missing or pruned record returns HTTP 404 with `history_not_found`. Missing permissions return HTTP 403.
 
-Each attempt reports `attempt`, `application`, `transport` (http, amqp or webhook), `startedAtMs`, `leaseExpiresAtMs`, `renewals`, `releases`, `lastReleaseMs`, `finishedAtMs`, `outcome`, `failure` and `retryDelayMs`. Outcomes are `leased`, `released`, `completed`, `retry` and `dead_lettered`. Failure causes are `abandoned`, `lease_expired` and `ttl_expired`. Fields without an applicable or known value are null. [Interpreting attempts](admin.md#delivery-history)
+Each attempt reports `attempt`, `application`, `transport` (http, amqp or webhook), `startedAtMs`, `leaseExpiresAtMs`, `renewals`, `releases`, `lastReleaseMs`, `finishedAtMs`, `outcome`, `failure` and `retryDelayMs`. Outcomes are `leased`, `released`, `completed`, `retry` and `dead_lettered`. Failure causes are `abandoned`, `lease_expired`, `ttl_expired` and `consumer_rejected`. Fields without an applicable or known value are null. [Interpreting attempts](admin.md#delivery-history)
 
 ## Errors
 

@@ -354,6 +354,33 @@ fn broker_metrics_record_committed_transitions_only() {
     store.renew(&access, &valid).unwrap();
     store.abandon(&access, &valid).unwrap();
 
+    store
+        .publish(&namespace, message(b"permanent", None))
+        .unwrap();
+    let delivery = store
+        .receive(&namespace, &delivery_target)
+        .unwrap()
+        .unwrap();
+    let lease = LeaseSettlement::new(namespace.clone(), delivery.id(), delivery.lease().token());
+    store.connection.execute_batch(
+        "CREATE TEMP TRIGGER fail_rejection BEFORE UPDATE ON delivery_attempts
+         WHEN NEW.failure='consumer_rejected' BEGIN SELECT RAISE(ABORT, 'history write failure'); END;"
+    ).unwrap();
+    assert!(matches!(
+        store.dead_letter(&access, &lease),
+        Err(StoreError::DeadLetter(_))
+    ));
+    store
+        .connection
+        .execute_batch("DROP TRIGGER fail_rejection")
+        .unwrap();
+    // The failed history write must also roll back the lease transition.
+    store.dead_letter(&access, &lease).unwrap();
+    assert!(matches!(
+        store.dead_letter(&access, &lease),
+        Err(StoreError::LeaseLost)
+    ));
+
     let (sender, receiver) = mpsc::channel(1);
     let (response, result) = oneshot::channel();
     drop(result);
@@ -374,15 +401,15 @@ fn broker_metrics_record_committed_transitions_only() {
     provider.force_flush().unwrap();
     let exported = exporter.get_finished_metrics().unwrap();
     for (suffix, expected) in [
-        ("messages.created", 5),
+        ("messages.created", 6),
         ("messages.deduplicated", 1),
-        ("deliveries.created", 5),
-        ("deliveries.received", 3),
+        ("deliveries.created", 6),
+        ("deliveries.received", 4),
         ("deliveries.completed", 2),
-        ("deliveries.lease_lost", 1),
+        ("deliveries.lease_lost", 2),
         ("deliveries.renewed", 1),
         ("deliveries.abandoned", 1),
-        ("deliveries.dead_lettered", 1),
+        ("deliveries.dead_lettered", 2),
         ("deliveries.retries_scheduled", 1),
         ("storage.command.failures", 1),
     ] {
@@ -397,6 +424,22 @@ fn broker_metrics_record_committed_transitions_only() {
             panic!("expected counter {name}")
         };
         let points: Vec<_> = sum.data_points().collect();
+        if suffix == "deliveries.dead_lettered" {
+            assert_eq!(points.len(), 2);
+            assert_eq!(
+                points.iter().map(|point| point.value()).sum::<u64>(),
+                expected
+            );
+            for reason in ["ttl_expired", "consumer_rejected"] {
+                let attribute = opentelemetry::KeyValue::new("reason", reason);
+                assert!(
+                    points
+                        .iter()
+                        .any(|point| point.value() == 1 && point.attributes().eq([&attribute]))
+                );
+            }
+            continue;
+        }
         assert_eq!(points.len(), 1, "{name}");
         assert_eq!(points[0].value(), expected, "{name}");
         let keys: Vec<_> = points[0]
@@ -412,7 +455,6 @@ fn broker_metrics_record_committed_transitions_only() {
                 assert_eq!(attributes["operation"], "publish");
                 assert_eq!(attributes["reason"], "sqlite");
             }
-            "deliveries.dead_lettered" => assert_eq!(keys, ["reason"]),
             _ => assert!(keys.is_empty(), "{name}: {keys:?}"),
         }
     }

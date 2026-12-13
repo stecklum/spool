@@ -770,6 +770,17 @@ impl MessageStoreHandle {
         .await
     }
 
+    pub(crate) async fn dead_letter(
+        &self,
+        access: ConsumerAccess,
+        settlement: LeaseSettlement,
+    ) -> Result<(), StoreError> {
+        self.execute_on_worker("dead_letter", move |store| {
+            store.dead_letter(&access, &settlement)
+        })
+        .await
+    }
+
     pub(crate) async fn abandon(
         &self,
         access: ConsumerAccess,

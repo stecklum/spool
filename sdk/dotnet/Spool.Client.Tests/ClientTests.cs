@@ -107,7 +107,7 @@ public sealed class ClientTests
         Assert.DoesNotContain(LeaseToken, delivery.Lease.ToString());
         Assert.DoesNotContain(LeaseToken, JsonSerializer.Serialize(delivery.Lease));
 
-        foreach (var action in new[] { "renew", "complete", "abandon" })
+        foreach (var action in new[] { "renew", "complete", "abandon", "dead-letter" })
             calls.Enqueue((HttpMethod.Post, $"{demo}/deliveries/101/{action}", body =>
             {
                 Assert.Equal(LeaseToken, body.GetProperty("leaseToken").GetString());
@@ -119,6 +119,7 @@ public sealed class ClientTests
         Assert.Equal(expires.AddSeconds(3), renewed.ExpiresAt);
         await client.CompleteAsync(renewed);
         await client.AbandonAsync(renewed);
+        await client.DeadLetterAsync(renewed);
         var other = new SpoolClient(Address, "other", new ApiKeyCredentialProvider(ApiKey), factory, time);
         await Assert.ThrowsAsync<ArgumentException>(() => other.CompleteAsync(renewed));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => client.ReceiveAsync(queue, new ReceiveOptions { Wait = TimeSpan.FromTicks(1) }));
@@ -526,6 +527,7 @@ public sealed class ClientTests
         {
             () => client.PublishAsync(Publication()), () => client.ReceiveAsync(Queue, new()),
             () => client.CompleteAsync(lease), () => client.AbandonAsync(lease), () => client.RenewAsync(lease),
+            () => client.DeadLetterAsync(lease),
             () => admin.CreateApiKeyAsync("demo", "worker"), () => admin.RevokeApiKeyAsync("demo", KeyId),
             () => admin.CreateQueueAsync("demo", "delayed")
         })

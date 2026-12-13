@@ -48,6 +48,8 @@ The attempt column shows attempts used and the limit for that delivery. In **His
 
 Open a message in a queue, topic, subscription or dead-letter list. In **Delivery details**, choose **History** under the delivery ID. Each subscription has its own timeline. The newest attempt appears first. Active histories refresh every five seconds while visible. Use **Refresh** to retry a failed read.
 
+**Consumer rejected** means the worker deliberately ended this delivery early. The attempt shows **Explicitly rejected by consumer**, the application, transport and settlement time. Check the worker's validation rules before redriving. The broker records the fixed code `consumer_rejected` without storing exception text.
+
 A retry tells you whether a consumer returned the delivery or its lease expired. The displayed delay is the planned active wait. Pausing a target freezes the retry timer. A lease keeps its wall-clock deadline, and an expired lease can await recovery. When the broker discovers expiry later, the lease end and the time it recorded the dead letter are shown separately. A TTL can expire before the first reservation, leaving no attempts. A redrive starts a new history and links the original and copy while both exist. Following a link opens the exact delivery, even if its subscription is on another page.
 
 AMQP releases return the attempt number for reuse. The timeline shows the latest reservation's application, transport and timestamps, together with the total renewals, release count and latest release time for that attempt. A partial history means the delivery predates history recording. Missing details cannot be reconstructed.

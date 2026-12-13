@@ -117,7 +117,13 @@ impl DeadLetterRow {
                     return Err(invalid_time());
                 }
             }
-            DeadLetterReason::MaxAttemptsExceeded => {}
+            DeadLetterReason::ConsumerRejected if attempt_count == 0 => {
+                return Err(StoreError::invalid_stored_data(
+                    "deliveries.attempt_count",
+                    None,
+                ));
+            }
+            DeadLetterReason::MaxAttemptsExceeded | DeadLetterReason::ConsumerRejected => {}
         }
         Ok(DeadLetter::new(
             id,

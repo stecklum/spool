@@ -75,6 +75,8 @@ Replace `--queue jobs` with `--topic orders --subscription audit` to set or rese
 
 The `spool.broker.deliveries.retry_delay` histogram records scheduled delays in seconds after commit, grouped by `reason` (`abandoned` or `lease_expired`) and `target_kind`. Compare it with retry and dead-letter counts. Actual time until the next receive also depends on pauses, consumer availability and expiry.
 
+Group `spool.broker.deliveries.dead_lettered` by `reason` to distinguish explicit consumer rejection (`consumer_rejected`), exhausted retries (`max_attempts`) and expiry (`ttl_expired`). A committed explicit rejection adds one dead letter and schedules no retry.
+
 ## Telemetry and metrics
 
 [`telemetry`](../src/telemetry.rs) owns log filtering, trace propagation and provider initialization. `SPOOL_TELEMETRY=off` keeps local structured logs. To enable OpenTelemetry, set `SPOOL_TELEMETRY=otlp` and direct `OTEL_EXPORTER_OTLP_ENDPOINT` at a reachable OTLP/gRPC backend. Inside a container, `localhost` refers to that container. Exports have a two-second timeout per signal. The binary allows three seconds per provider during shutdown. Export failures are logged separately from the broker's result.

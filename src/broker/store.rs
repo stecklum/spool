@@ -107,6 +107,7 @@ pub(crate) enum StoreError {
     Complete(Error),
     Renew(Error),
     Abandon(Error),
+    DeadLetter(Error),
     #[cfg(all(unix, feature = "amqp"))]
     Release(Error),
     Retry(RetryError),
@@ -242,6 +243,9 @@ impl Display for StoreError {
             Self::Abandon(error) => {
                 write!(f, "failed to abandon delivery lease in SQLite: {error}")
             }
+            Self::DeadLetter(error) => {
+                write!(f, "failed to dead-letter delivery in SQLite: {error}")
+            }
             Self::Retry(error) => write!(f, "failed to schedule delivery retry: {error}"),
             Self::ReadDeadLetters(error) => write!(f, "failed to read dead letters: {error}"),
             Self::InvalidDeadLetterLimit => f.write_str("dead-letter limit must be in 1..=100"),
@@ -286,7 +290,10 @@ impl std::error::Error for StoreError {
             Self::Publish(error) | Self::Receive(error) | Self::Complete(error) => Some(error),
             #[cfg(all(unix, feature = "amqp"))]
             Self::Release(error) => Some(error),
-            Self::Renew(error) | Self::Abandon(error) | Self::ReadDeadLetters(error) => Some(error),
+            Self::Renew(error)
+            | Self::Abandon(error)
+            | Self::DeadLetter(error)
+            | Self::ReadDeadLetters(error) => Some(error),
             Self::Retry(error) => Some(error),
             Self::Resource(error) => Some(error),
             Self::SystemTime(error) => Some(error),
@@ -541,7 +548,7 @@ impl SqliteMessageStore {
         migrations::migrate(&mut connection, local_defaults)?;
 
         let metrics = super::metrics::BrokerMetrics::new(&super::metrics::meter());
-        for reason in ["ttl_expired", "max_attempts"] {
+        for reason in ["ttl_expired", "max_attempts", "consumer_rejected"] {
             metrics
                 .dead_lettered
                 .add(0, &[opentelemetry::KeyValue::new("reason", reason)]);

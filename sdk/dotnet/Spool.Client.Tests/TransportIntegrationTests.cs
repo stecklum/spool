@@ -75,6 +75,54 @@ public sealed partial class BrokerIntegrationTests
 
     [AmqpFact]
     [Trait("Category", "Integration")]
+    public async Task Dead_letter_confirms_the_same_durable_outcome_over_http_and_amqps()
+    {
+        await using var environment = await StartAmqpBrokerAsync();
+        var (broker, scratch, certificate, port, _, _) = environment;
+        var (producer, worker, _, factory) = await ConfigureAmqpBrokerAsync(scratch, environment.Control, certificate);
+        var db = Path.Combine(scratch.Path, "broker.db");
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+        var ct = deadline.Token;
+        foreach (var transport in new[] { "Http", "Amqp" })
+        {
+            var amqp = transport == "Amqp";
+            await using var app = BuildApplication(transport, amqp ? new Uri($"amqps://127.0.0.1:{port}") : broker.Address,
+                amqp ? broker.Address : null, factory, producer.Secret, worker.Secret, includeSubscription: false);
+            var publisher = app.GetRequiredService<MessagePublisher>();
+            var seen = app.GetRequiredService<Observations>();
+            var target = PublishTarget.Queue("jobs");
+            var rejected = await publisher.PublishJsonAsync(target, "job.invalid", new TestJob(-1), cancellationToken: ct);
+            var consumer = Assert.Single(app.GetServices<IHostedService>());
+            await consumer.StartAsync(ct);
+            try
+            {
+                // The handler records the invalid job only after DeadLetterAsync returns.
+                var delivery = await ReadJobAsync(seen, -1, 1, ct);
+                Assert.Equal(rejected.MessageId, delivery.MessageId);
+                var result = await RunCommandAsync("sqlite3", "-readonly", db, $"""
+                    SELECT d.state,d.dead_letter_reason,d.attempt_count,a.outcome,a.failure,a.transport,
+                           a.finished_at_ms=d.dead_lettered_at_unix_ms,a.retry_delay_ms IS NULL,
+                           d.lease_token IS NULL AND d.lease_owner_application IS NULL
+                    FROM deliveries d JOIN delivery_attempts a ON a.delivery_id=d.id
+                    WHERE d.id={long.Parse(delivery.DeliveryId)}
+                    """);
+                Assert.Equal($"dead_lettered|consumer_rejected|1|dead_lettered|consumer_rejected|{transport.ToLowerInvariant()}|1|1|1",
+                    result.Trim());
+
+                var next = await publisher.PublishJsonAsync(target, "job.valid", new TestJob(71), cancellationToken: ct);
+                var handled = await ReadJobAsync(seen, 71, 1, ct);
+                Assert.Equal(next.MessageId, handled.MessageId);
+                await WaitForCompletionAsync(db, handled.DeliveryId, ct);
+            }
+            finally
+            {
+                await consumer.StopAsync(ct);
+            }
+        }
+    }
+
+    [AmqpFact]
+    [Trait("Category", "Integration")]
     public async Task Scheduled_publishes_use_the_same_sdk_contract_over_http_and_amqps()
     {
         await using var environment = await StartAmqpBrokerAsync();
@@ -596,6 +644,8 @@ public sealed partial class BrokerIntegrationTests
     {
         public async Task HandleAsync(MessageContext<TestJob> context, CancellationToken cancellationToken)
         {
+            if (context.Payload.Id < 0)
+                await context.DeadLetterAsync(cancellationToken);
             await observations.Deliveries.Writer.WriteAsync(context, cancellationToken);
             if (context.Payload.Id == 1 && context.AttemptCount == 1)
                 throw new InvalidOperationException("Exercise broker retry.");

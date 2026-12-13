@@ -3,13 +3,20 @@ using Spool.Client.Protocol;
 
 namespace Spool.Client;
 
+internal sealed class DeadLetterRequest(CancellationToken cancellationToken)
+{
+    internal CancellationToken CancellationToken { get; } = cancellationToken;
+    internal TaskCompletionSource Confirmation { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+}
+
 internal sealed class LeaseCoordinator(ILeaseSettlement client, ConsumerOptions options, TimeProvider time, ILogger logger)
 {
     private static readonly TimeSpan MinRenewDelay = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan MaxRenewDelay = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan OperationBudget = TimeSpan.FromSeconds(5);
 
-    internal async Task<bool> ProcessAsync(LeasedMessage delivery, Func<CancellationToken, Task> handler, CancellationToken abort)
+    internal async Task<bool> ProcessAsync<T>(LeasedMessage delivery,
+        Func<MessageContext<T>, CancellationToken, Task> handler, CancellationToken abort)
     {
         var lease = delivery.Lease;
         if (UsableTime(lease) <= TimeSpan.Zero || abort.IsCancellationRequested)
@@ -18,11 +25,14 @@ internal sealed class LeaseCoordinator(ILeaseSettlement client, ConsumerOptions 
         using var maxProcessing = new CancellationTokenSource(options.MaxProcessingDuration, time);
         using var processing = CancellationTokenSource.CreateLinkedTokenSource(abort, maxProcessing.Token);
         var token = processing.Token;
-        Task work = InvokeAsync(handler, token);
+        // The handler either requests rejection while running or exits and leaves
+        // settlement to us. Only this loop talks to the broker, including renewals.
+        var decision = new TaskCompletionSource<DeadLetterRequest?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task work = InvokeAsync(delivery, handler, decision, token);
         try
         {
             bool renewable = options.LeaseRenewalInterval > TimeSpan.Zero;
-            while (!work.IsCompleted)
+            while (!decision.Task.IsCompleted)
             {
                 var remaining = UsableTime(lease);
                 if (remaining <= TimeSpan.Zero)
@@ -30,7 +40,7 @@ internal sealed class LeaseCoordinator(ILeaseSettlement client, ConsumerOptions 
 
                 var renewIn = Min(Min(MaxRenewDelay, options.LeaseRenewalInterval), remaining / 2);
                 bool shouldRenew = renewable && renewIn >= MinRenewDelay;
-                if (await HandlerFinishedAsync(work, shouldRenew ? renewIn : remaining, token).ConfigureAwait(false))
+                if (await DecisionReadyAsync(decision.Task, shouldRenew ? renewIn : remaining, token).ConfigureAwait(false))
                     break;
                 if (!shouldRenew || UsableTime(lease) <= TimeSpan.Zero)
                     return false;
@@ -39,6 +49,14 @@ internal sealed class LeaseCoordinator(ILeaseSettlement client, ConsumerOptions 
                 var renewed = await WithinLeaseAsync(ct => client.RenewAsync(lease, ct), lease, token).ConfigureAwait(false);
                 renewable = renewed.ExpiresAt > lease.ExpiresAt;
                 lease = renewed;
+            }
+
+            if (await decision.Task.ConfigureAwait(false) is { } rejection)
+            {
+                await RejectAsync(lease, rejection, token).ConfigureAwait(false);
+                // A later handler exception cannot undo a confirmed rejection.
+                await ObserveHandlerAsync(work).ConfigureAwait(false);
+                return true;
             }
 
             bool succeeded = await ObserveHandlerAsync(work).ConfigureAwait(false);
@@ -66,6 +84,9 @@ internal sealed class LeaseCoordinator(ILeaseSettlement client, ConsumerOptions 
         }
         finally
         {
+            // Renewal failure or shutdown may race with a handler awaiting rejection.
+            decision.TrySetResult(null);
+            (await decision.Task.ConfigureAwait(false))?.Confirmation.TrySetCanceled();
             if (!work.IsCompleted)
             {
                 try
@@ -79,6 +100,26 @@ internal sealed class LeaseCoordinator(ILeaseSettlement client, ConsumerOptions 
             }
             // A canceled handler remains owned by this delivery until it exits.
             await work.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    private async Task RejectAsync(LeaseHandle lease, DeadLetterRequest request, CancellationToken processing)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(processing, request.CancellationToken);
+        try
+        {
+            await WithinLeaseAsync(async ct =>
+            {
+                await client.DeadLetterAsync(lease, ct).ConfigureAwait(false);
+                return true;
+            }, lease, linked.Token).ConfigureAwait(false);
+            request.Confirmation.SetResult();
+        }
+        catch (Exception error)
+        {
+            // Preserve SpoolOperationCanceledException.Outcome for a submitted request.
+            request.Confirmation.SetException(error);
+            throw;
         }
     }
 
@@ -113,18 +154,18 @@ internal sealed class LeaseCoordinator(ILeaseSettlement client, ConsumerOptions 
         }
     }
 
-    private async Task<bool> HandlerFinishedAsync(Task handler, TimeSpan delay, CancellationToken abort)
+    private async Task<bool> DecisionReadyAsync(Task decision, TimeSpan delay, CancellationToken abort)
     {
         using var wake = CancellationTokenSource.CreateLinkedTokenSource(abort);
         Task timer = Task.Delay(delay, time, wake.Token);
-        if (await Task.WhenAny(handler, timer).ConfigureAwait(false) == handler)
+        if (await Task.WhenAny(decision, timer).ConfigureAwait(false) == decision)
         {
             wake.Cancel();
             await timer.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             return true;
         }
         await timer.ConfigureAwait(false);
-        return false;
+        return decision.IsCompleted;
     }
 
     private async Task<bool> ObserveHandlerAsync(Task handler)
@@ -141,10 +182,18 @@ internal sealed class LeaseCoordinator(ILeaseSettlement client, ConsumerOptions 
         }
     }
 
-    private static async Task InvokeAsync(Func<CancellationToken, Task> handler, CancellationToken token)
+    private static async Task InvokeAsync<T>(LeasedMessage delivery, Func<MessageContext<T>, CancellationToken, Task> handler,
+        TaskCompletionSource<DeadLetterRequest?> decision, CancellationToken token)
     {
-        token.ThrowIfCancellationRequested();
-        await handler(token).ConfigureAwait(false);
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            await handler(MessageContext<T>.Decode(delivery, decision), token).ConfigureAwait(false);
+        }
+        finally
+        {
+            decision.TrySetResult(null);
+        }
     }
 
     private static TimeSpan Min(TimeSpan left, TimeSpan right) => left < right ? left : right;
