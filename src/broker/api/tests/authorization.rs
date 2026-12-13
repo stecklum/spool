@@ -201,7 +201,7 @@ async fn broker_api_binds_leases_to_application_identity() {
     let body = json!({"leaseToken": delivery["lease"]["token"]});
     let before = delivery_snapshot(&db);
     for other in [&b, &jwt_b] {
-        for op in ["complete", "renew", "abandon"] {
+        for op in ["complete", "renew", "abandon", "dead-letter"] {
             assert_api_error(
                 oauth2::post(&broker, other, &format!("{base}/{op}"), body.clone()).await,
                 StatusCode::CONFLICT,

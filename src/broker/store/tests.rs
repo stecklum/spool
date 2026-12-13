@@ -1512,3 +1512,63 @@ fn migration_023_preserves_retries_and_seeds_both_target_kinds() {
     assert_eq!(row["attempts"][0]["releases"], 2);
     assert_eq!(row["attempts"][0]["retryDelayMs"], 1000);
 }
+
+#[test]
+fn migration_024_preserves_dead_letters_redrives_and_active_leases() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let db = database_at_version(&path, 23);
+    db.execute_batch(
+        "INSERT INTO namespaces(name) VALUES ('demo');
+         INSERT INTO queues(namespace,name) VALUES ('demo','jobs');
+         INSERT INTO messages(namespace,target_kind,target_name,subject,content_type,payload,headers_json,accepted_at_unix_ms)
+         VALUES ('demo','queue','jobs','jobs.test','text/plain',X'00','[]',1),
+                ('demo','queue','jobs','jobs.test','text/plain',X'00','[]',1),
+                ('demo','queue','jobs','jobs.test','text/plain',X'00','[]',1);
+         INSERT INTO deliveries(namespace,message_id,target_kind,target_name,state,attempt_count,
+            available_at_unix_ms,dead_letter_reason,dead_lettered_at_unix_ms,retry_max_attempts)
+         VALUES ('demo',1,'queue','jobs','dead_lettered',1,1,'max_attempts',200,1),
+                ('demo',2,'queue','jobs','dead_lettered',0,1,'ttl_expired',1001,5);
+         UPDATE messages SET ttl_ms=1000,acceptance_expires_at_unix_ms=1001 WHERE id=2;
+         INSERT INTO deliveries(namespace,message_id,target_kind,target_name,state,attempt_count,
+            available_at_unix_ms,lease_token,lease_owner_application,lease_expires_at_unix_ms)
+         VALUES ('demo',3,'queue','jobs','leased',1,300,zeroblob(16),'worker',30300);
+         INSERT INTO delivery_attempts VALUES
+            (1,1,100,'worker','http',30100,0,0,NULL,200,'dead_lettered','abandoned',NULL),
+            (3,1,300,'worker','amqp',30300,1,2,290,NULL,'leased',NULL,NULL);
+         INSERT INTO admin_redrives VALUES (1,3,3,250);
+         UPDATE sqlite_sequence SET seq=70 WHERE name='deliveries';"
+    ).unwrap();
+    let snapshot = |db: &Connection| {
+        [
+            HISTORICAL_DELIVERIES,
+            "SELECT lease_owner_application,message_expires_at_unix_ms,retry_max_attempts FROM deliveries ORDER BY id",
+            "SELECT * FROM delivery_attempts ORDER BY delivery_id,attempt",
+            "SELECT * FROM admin_redrives",
+            "SELECT seq FROM sqlite_sequence WHERE name='deliveries'",
+        ].map(|sql| snapshot_rows(db, sql))
+    };
+    let before = snapshot(&db);
+    drop(db);
+    let store = SqliteMessageStore::open(&path).unwrap();
+    assert_eq!(snapshot(&store.connection), before);
+    crate::broker::crash_support::assert_database_integrity(
+        &store.connection,
+        LATEST_SCHEMA_VERSION,
+    );
+    for (id, invalid) in [
+        (1, None),
+        (1, Some("unknown")),
+        (2, Some("consumer_rejected")),
+    ] {
+        assert!(
+            store
+                .connection
+                .execute(
+                    "UPDATE deliveries SET dead_letter_reason=?1 WHERE id=?2",
+                    rusqlite::params![invalid, id]
+                )
+                .is_err()
+        );
+    }
+}

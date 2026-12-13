@@ -736,6 +736,81 @@ async fn broker_api_receives_renews_and_completes_delivery() {
 }
 
 #[tokio::test]
+async fn consumer_dead_letter_is_terminal_only_for_the_leased_subscription() {
+    let dir = tempfile::tempdir().unwrap();
+    let broker = HttpBroker::start(&dir.path().join("store.db")).await;
+    broker.namespace("demo").await;
+    let topics = "/v1/namespaces/demo/topics";
+    assert_eq!(
+        broker.post(topics, json!({"name":"work"})).await.status(),
+        StatusCode::CREATED
+    );
+    for name in ["audit", "mail"] {
+        let response = broker
+            .post(
+                &format!("{topics}/work/subscriptions"),
+                json!({"name":name, "filters":["jobs.*"]}),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+    let mut publication = valid_publish();
+    publication["target"] = json!({"kind":"topic","name":"work"});
+    let receipt = ok_json(
+        broker.post(DEMO_PUBLISH, publication).await,
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(receipt["deliveryCount"], 2);
+    let query = |name| json!({"target":{"kind":"subscription","topic":"work","subscription":name}});
+    let first = ok_json(
+        broker.post(DEMO_RECEIVE, query("audit")).await,
+        StatusCode::OK,
+    )
+    .await;
+    let delivery = &first["deliveries"][0];
+    let id = delivery["deliveryId"].as_str().unwrap();
+    let token = json!({"leaseToken":delivery["lease"]["token"]});
+    let path = settlement_path("demo", id, "dead-letter");
+    let rejected = broker.post(&path, token.clone()).await;
+    assert_eq!(rejected.status(), StatusCode::NO_CONTENT);
+    assert_eq!(rejected.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(rejected.bytes().await.unwrap().is_empty());
+    for action in ["dead-letter", "renew", "abandon", "complete"] {
+        assert_api_error(
+            broker
+                .post(&settlement_path("demo", id, action), token.clone())
+                .await,
+            StatusCode::CONFLICT,
+            "lease_lost",
+        )
+        .await;
+    }
+    let letters = ok_json(broker.post(DEMO_DLQ, query("audit")).await, StatusCode::OK).await;
+    let letter = &letters["deadLetters"][0];
+    assert_eq!(letter["deliveryId"], id);
+    assert_eq!(letter["attemptCount"], 1);
+    assert_eq!(letter["reason"], "consumer_rejected");
+    let audit = ok_json(
+        broker.post(DEMO_RECEIVE, query("audit")).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(audit["deliveries"], json!([]));
+    let mail = ok_json(
+        broker.post(DEMO_RECEIVE, query("mail")).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        mail["deliveries"][0]["message"]["messageId"],
+        receipt["messageId"]
+    );
+    assert_eq!(mail["deliveries"][0]["attemptCount"], 1);
+    broker.stop().await;
+}
+
+#[tokio::test]
 async fn broker_api_abandons_deliveries_and_lists_dead_letters() {
     use rusqlite::{Connection, params};
     use std::time::SystemTime;

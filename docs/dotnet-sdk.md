@@ -68,7 +68,26 @@ The broker accepts the job now and can deliver it at or after `sendAt`. The 30-m
 
 ## Handler processing and settlement
 
-Implement `IMessageHandler<T>` with a JSON payload type or use `IMessageHandler<ReadOnlyMemory<byte>>` to receive original bytes through the same registration. A successful handler completes its lease. An exception abandons the lease when time remains, and the broker applies its retry and dead-letter policy. An unconfirmed settlement leaves any unresolved work to broker recovery. Design side effects to tolerate redelivery.
+Implement `IMessageHandler<T>` with a JSON payload type or use `IMessageHandler<ReadOnlyMemory<byte>>` to receive original bytes through the same registration. By default, a successful handler completes its lease. An exception abandons the lease when time remains, and the broker applies its retry and dead-letter policy. JSON decoding failures follow this same policy before the handler runs.
+
+For a permanent error, reject the delivery while the handler owns the lease. For example, a job with an empty ID will still be invalid on the next attempt.
+
+```csharp
+public async Task HandleAsync(MessageContext<Job> context, CancellationToken ct)
+{
+    if (context.Payload.Id == Guid.Empty)
+    {
+        await context.DeadLetterAsync(ct);
+        return;
+    }
+
+    await ProcessJobAsync(context.Payload, ct);
+}
+```
+
+Use an SDK build that exposes `DeadLetterAsync` and upgrade the broker to support the [dead-letter endpoint](http-api.md) before enabling this path. HTTP and AMQPS use the same handler. The call waits for the broker to commit `consumer_rejected` for this queue or subscription. Other subscriptions continue independently.
+
+Return after confirmation. Repeated or concurrent calls share the first call's cancellation token and result. Once rejection is requested, the SDK skips automatic completion and abandonment, even if the handler throws. If confirmation is lost, the call fails and the broker recovers any remaining lease. Design side effects to tolerate redelivery.
 
 | `ConsumerOptions` | HTTP default | AMQP |
 | --- | --- | --- |

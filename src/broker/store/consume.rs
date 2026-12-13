@@ -11,6 +11,7 @@ use crate::broker::{
         LeaseToken, LeasedDelivery,
     },
     message::EntityName,
+    retry::DeadLetterReason,
     security::authorization::ConsumerAccess,
 };
 
@@ -37,6 +38,7 @@ const SELECT_AVAILABLE_SUBSCRIPTION: &str =
     include_str!("scripts/select_available_subscription_delivery.sql");
 const RESERVE_DELIVERY: &str = include_str!("scripts/reserve_delivery.sql");
 const COMPLETE_DELIVERY: &str = include_str!("scripts/complete_delivery.sql");
+const DEAD_LETTER_DELIVERY: &str = include_str!("scripts/dead_letter_delivery.sql");
 const RENEW_DELIVERY: &str = include_str!("scripts/renew_delivery.sql");
 const NEXT_WAKEUP_AT: &str = include_str!("scripts/next_receive_wakeup.sql");
 
@@ -47,7 +49,7 @@ impl SqliteMessageStore {
         settlement: &LeaseSettlement,
     ) -> Result<(), StoreError> {
         let result = self.complete_with_clock(access, settlement, SystemTime::now);
-        self.record_settlement(&result, &self.metrics.completed);
+        self.record_settlement(&result, &self.metrics.completed, &[]);
         result
     }
 
@@ -131,7 +133,7 @@ impl SqliteMessageStore {
         settlement: &LeaseSettlement,
     ) -> Result<Lease, StoreError> {
         let result = self.renew_with_clock(access, settlement, SystemTime::now);
-        self.record_settlement(&result, &self.metrics.renewed);
+        self.record_settlement(&result, &self.metrics.renewed, &[]);
         result
     }
 
@@ -172,13 +174,55 @@ impl SqliteMessageStore {
         Ok(lease)
     }
 
+    pub(crate) fn dead_letter(
+        &mut self,
+        access: &ConsumerAccess,
+        settlement: &LeaseSettlement,
+    ) -> Result<(), StoreError> {
+        let result = self.dead_letter_with_clock(access, settlement, SystemTime::now);
+        self.record_settlement(
+            &result,
+            &self.metrics.dead_lettered,
+            &[opentelemetry::KeyValue::new(
+                "reason",
+                DeadLetterReason::ConsumerRejected.as_str(),
+            )],
+        );
+        result
+    }
+
+    fn dead_letter_with_clock(
+        &mut self,
+        access: &ConsumerAccess,
+        settlement: &LeaseSettlement,
+        now: impl FnOnce() -> SystemTime,
+    ) -> Result<(), StoreError> {
+        let (tx, now_ms) = self.begin_settlement(now, StoreError::DeadLetter)?;
+        let id = authorized_settlement_id(&tx, settlement, now_ms, access, StoreError::DeadLetter)?;
+        let changed = tx
+            .execute(
+                DEAD_LETTER_DELIVERY,
+                params![
+                    now_ms,
+                    settlement.namespace.as_str(),
+                    id,
+                    settlement.token.as_bytes().as_slice()
+                ],
+            )
+            .map_err(StoreError::DeadLetter)?;
+        if changed != 1 {
+            return Err(StoreError::LeaseLost);
+        }
+        tx.commit().map_err(StoreError::DeadLetter)
+    }
+
     pub(crate) fn abandon(
         &mut self,
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
     ) -> Result<(), StoreError> {
         let result = self.abandon_with_clock(access, settlement, SystemTime::now);
-        self.record_settlement(&result, &self.metrics.abandoned);
+        self.record_settlement(&result, &self.metrics.abandoned, &[]);
         result
     }
 
@@ -243,9 +287,10 @@ impl SqliteMessageStore {
         &self,
         result: &Result<T, StoreError>,
         success: &opentelemetry::metrics::Counter<u64>,
+        attributes: &[opentelemetry::KeyValue],
     ) {
         match result {
-            Ok(_) => success.add(1, &[]),
+            Ok(_) => success.add(1, attributes),
             Err(StoreError::LeaseLost) => self.metrics.lease_lost.add(1, &[]),
             Err(_) => {}
         }

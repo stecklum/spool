@@ -39,8 +39,7 @@ internal sealed class AmqpConsumer(AmqpConnection connection, SpoolTransportSett
                     using var packet = await ReceiveAsync(receiver, stopping).ConfigureAwait(false);
                     var delivery = Decode(packet);
                     failures = 0;
-                    var confirmed = await coordinator!.ProcessAsync(delivery,
-                        ct => handler(MessageContext<T>.Decode(delivery), ct), processing.Token).ConfigureAwait(false);
+                    var confirmed = await coordinator!.ProcessAsync(delivery, handler, processing.Token).ConfigureAwait(false);
 
                     if (confirmed)
                     {

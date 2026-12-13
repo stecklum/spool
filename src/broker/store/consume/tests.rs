@@ -1037,7 +1037,7 @@ fn concurrent_settlement_preserves_valid_lease_transitions() {
         .enable_time()
         .build()
         .unwrap();
-    let ((abandon_id, expected, renew_id), shutdown) = runtime.block_on(async {
+    let ((states, renew_id), shutdown) = runtime.block_on(async {
         let (handle, worker) = timeout(deadline, start_message_store(path.clone()))
             .await
             .expect("storage startup timed out")
@@ -1092,7 +1092,9 @@ fn concurrent_settlement_preserves_valid_lease_transitions() {
             let expected = match (abandon.unwrap(), complete.unwrap()) {
                 (Ok(()), Err(StoreError::LeaseLost)) => "available",
                 (Err(StoreError::LeaseLost), Ok(())) => "completed",
-                results => panic!("expected exactly one successful settlement, got {results:?}"),
+                results => {
+                    panic!("expected exactly one successful settlement, got {results:?}")
+                }
             };
 
             let second = reserve("renew-race").await;
@@ -1128,7 +1130,24 @@ fn concurrent_settlement_preserves_valid_lease_transitions() {
                 Err(StoreError::LeaseLost) => {}
                 Err(error) => panic!("unexpected renew failure: {error}"),
             }
-            (abandon_id, expected, renew_id)
+            let third = reserve("reject-race").await;
+            let settlement =
+                || LeaseSettlement::new(namespace.clone(), third.id(), third.lease().token());
+            let (reject, complete) = tokio::join!(
+                handle.dead_letter(ConsumerAccess::Trusted, settlement()),
+                handle.complete(ConsumerAccess::Trusted, settlement()),
+            );
+            let reject_state = match (reject, complete) {
+                (Ok(()), Err(StoreError::LeaseLost)) => "dead_lettered",
+                (Err(StoreError::LeaseLost), Ok(())) => "completed",
+                results => {
+                    panic!("expected exactly one successful settlement, got {results:?}")
+                }
+            };
+            (
+                [(abandon_id, expected), (third.id(), reject_state)],
+                renew_id,
+            )
         })
         .await
         .expect("settlement commands timed out");
@@ -1139,12 +1158,14 @@ fn concurrent_settlement_preserves_valid_lease_transitions() {
     shutdown.expect("storage shutdown timed out").unwrap();
 
     let store = SqliteMessageStore::open(&path).unwrap();
-    let first = delivery_state(&store.connection, abandon_id).unwrap();
-    assert_eq!(first.state, expected);
-    assert_eq!(first.attempt_count, 1);
-    assert!(first.token.is_none());
-    assert_eq!(first.expires_at, None);
-    assert_eq!(first.completed_at.is_some(), expected == "completed");
+    for (id, expected) in states {
+        let delivery = delivery_state(&store.connection, id).unwrap();
+        assert_eq!(delivery.state, expected);
+        assert_eq!(delivery.attempt_count, 1);
+        assert!(delivery.token.is_none());
+        assert_eq!(delivery.expires_at, None);
+        assert_eq!(delivery.completed_at.is_some(), expected == "completed");
+    }
     assert_completed(&store.connection, renew_id, 1);
 }
 

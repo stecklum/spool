@@ -145,6 +145,11 @@ fn delivery_ownership_is_preserved_and_cleared_across_transitions() {
     );
     assert_eq!(owner(&store.connection, jobs[4].0), None);
 
+    let ttl_due = LeaseSettlement::new(ns.clone(), jobs[3].0, token(3));
+    assert!(matches!(
+        store.dead_letter_with_clock(&a, &ttl_due, || time(105_000)),
+        Err(StoreError::LeaseLost)
+    ));
     let retry = store
         .receive_batch_with_clock(&b, &ns, &queue, 1, || time(105_000))
         .unwrap();

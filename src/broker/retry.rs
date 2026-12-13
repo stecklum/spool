@@ -106,6 +106,7 @@ pub(crate) enum FailureDecision {
 pub(crate) enum DeadLetterReason {
     MaxAttemptsExceeded,
     TtlExpired,
+    ConsumerRejected,
 }
 
 impl DeadLetterReason {
@@ -113,6 +114,7 @@ impl DeadLetterReason {
         match self {
             Self::MaxAttemptsExceeded => "max_attempts",
             Self::TtlExpired => "ttl_expired",
+            Self::ConsumerRejected => "consumer_rejected",
         }
     }
 }
@@ -124,6 +126,7 @@ impl FromStr for DeadLetterReason {
         match value {
             "max_attempts" => Ok(Self::MaxAttemptsExceeded),
             "ttl_expired" => Ok(Self::TtlExpired),
+            "consumer_rejected" => Ok(Self::ConsumerRejected),
             _ => Err(InvalidDeadLetterReason),
         }
     }

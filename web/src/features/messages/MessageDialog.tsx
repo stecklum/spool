@@ -9,7 +9,7 @@ import { canAccess } from '../../auth/permissions'
 import { useLoad } from '../../hooks/useLoad'
 import { path } from '../../api/client'
 import { timestamp } from '../../formatting'
-import { duration, DeliveryState, FrozenWait, MessageTime } from './presentation'
+import { deadLetterReason, duration, DeliveryState, FrozenWait, MessageTime } from './presentation'
 
 function decodePayload(message: Message): { bytes: Uint8Array<ArrayBuffer>; text?: string; mode: string } | null {
   if (message.payloadBase64 == null) return null
@@ -120,7 +120,7 @@ export function MessageDialog({ item, auth, close, open }: { item: MessageRefere
             return <Fragment key={delivery.id}><tr>
             <td><span className="mono">#{delivery.id}</span><br />{toggle(delivery.id)}</td><td>{delivery.target}{delivery.subscription ? '/' + delivery.subscription : ''}</td>
             <td><DeliveryState state={delivery.state} status={delivery.removedAtMs ? 'removed_after_redrive' : delivery.status} />
-              {delivery.reason && <small>{delivery.reason.replaceAll('_', ' ')}</small>}</td><td><Attempts count={delivery.attempt} limit={delivery.maxAttempts} /></td>
+              {delivery.reason && <small>{deadLetterReason(delivery.reason)}</small>}</td><td><Attempts count={delivery.attempt} limit={delivery.maxAttempts} /></td>
             <td>{(delivery.status === 'scheduled' || delivery.status === 'delayed') && delivery.availableInMs != null
               && <div><FrozenWait ms={delivery.availableInMs} /></div>}
               {delivery.availableAtMs != null && ['scheduled', 'delayed', 'ready'].includes(delivery.status) &&

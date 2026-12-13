@@ -47,7 +47,7 @@ For a new publication the store resolves the queue or matching subscriptions, in
 
 A receive validates the target and permissions, obtains an immediate transaction, and samples the broker's wall clock after taking the SQLite writer lock. It runs target-scoped recovery, selects eligible rows in availability-time and ID order, and reserves them with new lease tokens. Each successful reservation increments the attempt counter. Reconstructed messages and leases are returned after commit.
 
-Settlement checks ownership and resource authorization for application principals before the token-based transition. Renew retains the token and is bounded by the message TTL. Complete clears the token and owner. Abandon delegates to the same failure transition policy as lease recovery.
+Settlement checks ownership and resource authorization for application principals before the token-based transition. Renew retains the token and is bounded by the message TTL. Complete clears the token and owner. Abandon delegates to the same failure transition policy as lease recovery. Explicit rejection clears the lease and records `consumer_rejected` on the delivery and current attempt in one transaction.
 
 Complete batch validates distinct delivery IDs in one namespace before opening an immediate transaction. Every entry is evaluated at the same transaction timestamp. Individual invalid leases produce `lease_lost`. A technical error aborts the transaction and rolls back earlier writes. The store supports up to 100 entries internally. HTTP limits the batch to 16.
 
@@ -69,7 +69,7 @@ The active TTL index covers only available and leased deliveries with an expiry.
 
 ## Schema migrations
 
-The broker supports schema version **23**. All pending scripts, including the `PRAGMA user_version` update, run in one immediate transaction at startup. A version newer than the binary supports causes startup to fail.
+The broker supports schema version **24**. All pending scripts, including the `PRAGMA user_version` update, run in one immediate transaction at startup. A version newer than the binary supports causes startup to fail.
 
 | Migration | Schema change |
 | --- | --- |
@@ -96,10 +96,15 @@ The broker supports schema version **23**. All pending scripts, including the `P
 | 021 | Per-namespace automatic retention policies, scan checkpoints and due-time index |
 | 022 | Per-delivery attempts, upgrade boundary and reverse redrive lookup |
 | 023 | Queue and subscription retry policies, delivery snapshots and up to ten attempts |
+| 024 | Explicit consumer rejection on deliveries and their attempt histories |
 
 SDK publishes over AMQP write their short-lived receipt in the same SQLite transaction as the publish. Receipts retain the original result, delivery count and publishing identity without storing payloads or credentials. Subsequent AMQP publishes through the SDK remove expired rows in bounded batches.
 
 Keep verified backups for upgrades. Restore from a compatible backup when reverting to a binary that cannot open the upgraded schema. [Upgrade procedure](operations.md#upgrade)
+
+### Upgrading from schema 23
+
+Migration 024 updates the allowed dead-letter reasons and rebuilds the attempts table. Allow temporary space and startup time for the delivery and history data. Existing leases, dead letters, redrive links and delivery IDs are preserved. Take a verified backup before the upgrade to allow a rollback to schema 23.
 
 ### Upgrading from schema 22
 

@@ -73,8 +73,7 @@ internal sealed class MessageConsumer
                     continue;
                 }
 
-                await Task.WhenAll(batch.Select(delivery => coordinator.ProcessAsync(delivery,
-                    ct => handler(MessageContext<T>.Decode(delivery), ct), token)))
+                await Task.WhenAll(batch.Select(delivery => coordinator.ProcessAsync(delivery, handler, token)))
                     .ConfigureAwait(false);
             }
         }

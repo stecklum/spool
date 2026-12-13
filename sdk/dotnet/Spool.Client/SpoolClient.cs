@@ -18,6 +18,7 @@ internal sealed class SpoolClient : ISpoolClient, IAmqpControl, IAmqpInstanceCon
     private static readonly TimeSpan SettlementBudget = TimeSpan.FromSeconds(5);
     private static readonly SettlementOperation<bool> CompleteSettlement = new("complete", ReadNoContent);
     private static readonly SettlementOperation<bool> AbandonSettlement = new("abandon", ReadNoContent);
+    private static readonly SettlementOperation<bool> DeadLetterSettlement = new("dead-letter", ReadNoContent);
     private static readonly SettlementOperation<LeaseHandle> RenewSettlement = new("renew", ReadRenewedLease);
 
     private readonly Uri _address;
@@ -150,6 +151,9 @@ internal sealed class SpoolClient : ISpoolClient, IAmqpControl, IAmqpInstanceCon
 
     public Task AbandonAsync(LeaseHandle lease, CancellationToken cancellationToken = default) =>
         SettleAsync(lease, AbandonSettlement, cancellationToken);
+
+    public Task DeadLetterAsync(LeaseHandle lease, CancellationToken cancellationToken = default) =>
+        SettleAsync(lease, DeadLetterSettlement, cancellationToken);
 
     public Task<LeaseHandle> RenewAsync(LeaseHandle lease, CancellationToken cancellationToken = default) =>
         SettleAsync(lease, RenewSettlement, cancellationToken);

@@ -20,7 +20,7 @@ var receipt = await publisher.PublishJsonAsync(PublishTarget.Queue("jobs"), "job
     job, new PublishOptions { DeduplicationKey = job.Id });
 ```
 
-A publish receipt includes the confirmed message ID and delivery count. The hosted consumer completes the delivery when the handler returns successfully. Handler failures follow the broker's retry and dead-letter policy.
+A publish receipt includes the confirmed message ID and delivery count. By default the hosted consumer completes successful work and handler failures follow the broker's retry policy. With a broker and SDK that support explicit rejection, use `await context.DeadLetterAsync(ct);` and return from the handler to skip retries for a permanently invalid delivery. The call waits for broker confirmation over either transport.
 
 Set `Spool:Transport` to `Amqp` to use an AMQPS origin and configure `Spool:AmqpControlAddress` with the same broker's HTTP data origin. The SDK uses the control endpoint for confirmed receipts and settlements. AMQP requires an enabled TLS listener and supports one in-flight delivery per consumer with a maximum processing duration of 25 seconds.
 

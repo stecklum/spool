@@ -36,9 +36,12 @@ public interface IMessageHandler<T>
 
 public sealed class MessageContext<T>
 {
-    internal MessageContext(string @namespace, LeasedMessage delivery, T payload)
+    private readonly TaskCompletionSource<DeadLetterRequest?> _decision;
+
+    private MessageContext(LeasedMessage delivery, T payload, TaskCompletionSource<DeadLetterRequest?> decision)
     {
-        Namespace = @namespace;
+        _decision = decision;
+        Namespace = delivery.Lease.Namespace;
         MessageId = delivery.Message.MessageId;
         DeliveryId = delivery.DeliveryId;
         Target = delivery.Target;
@@ -53,12 +56,23 @@ public sealed class MessageContext<T>
         AcceptedAt = delivery.Message.AcceptedAt;
     }
 
-    internal static MessageContext<T> Decode(LeasedMessage delivery)
+    internal static MessageContext<T> Decode(LeasedMessage delivery, TaskCompletionSource<DeadLetterRequest?> decision)
     {
         var payload = typeof(T) == typeof(ReadOnlyMemory<byte>)
             ? (T)(object)delivery.Message.Payload
             : JsonSerializer.Deserialize<T>(delivery.Message.Payload.Span, MessageJson.Options) ?? throw new JsonException();
-        return new(delivery.Lease.Namespace, delivery, payload);
+        return new(delivery, payload, decision);
+    }
+
+    /// <summary>Ends this delivery without further retries and waits for broker confirmation.</summary>
+    /// <remarks>Return from the handler after awaiting this call. The first call owns cancellation.
+    /// Repeated calls share its outcome. An unconfirmed request is left to broker recovery.</remarks>
+    public async Task DeadLetterAsync(CancellationToken cancellationToken = default)
+    {
+        _decision.TrySetResult(new DeadLetterRequest(cancellationToken));
+        var request = await _decision.Task.ConfigureAwait(false)
+            ?? throw new InvalidOperationException("The handler has already finished processing this delivery.");
+        await request.Confirmation.Task.ConfigureAwait(false);
     }
 
     public string Namespace { get; }

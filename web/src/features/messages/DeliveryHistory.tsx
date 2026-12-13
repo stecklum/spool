@@ -1,4 +1,5 @@
 import { Attempts, describePolicy, duration } from '../retry/presentation'
+import { deadLetterReason } from './presentation'
 import type { RetrySettings } from '../retry/schedule'
 import { useEffect, useRef } from 'react'
 import { number } from '../../formatting'
@@ -12,7 +13,7 @@ type Attempt = {
   attempt: number; startedAtMs: number | null; application: string | null; transport: string | null
   leaseExpiresAtMs: number; renewals: number; releases: number; lastReleaseMs: number | null
   finishedAtMs: number | null; outcome: 'leased' | 'released' | 'completed' | 'retry' | 'dead_lettered'
-  failure: 'abandoned' | 'lease_expired' | 'ttl_expired' | null; retryDelayMs: number | null
+  failure: 'abandoned' | 'lease_expired' | 'ttl_expired' | 'consumer_rejected' | null; retryDelayMs: number | null
 }
 type History = Delivery & {
   history: { retryPolicy?: RetrySettings; partial: boolean; attempts: Attempt[]; redrivenFrom: Link | null; redrivenTo: Link | null }
@@ -28,7 +29,8 @@ export function useDeliveryHistory(namespace?: string, id?: string | null) {
 
 const outcomes = { leased: 'Lease granted', released: 'Released', retry: 'Retry scheduled',
   completed: 'Completed', dead_lettered: 'Dead-lettered' }
-const failures = { abandoned: 'Consumer returned the delivery', lease_expired: 'Lease expired', ttl_expired: 'TTL expired' }
+const failures = { abandoned: 'Consumer returned the delivery', lease_expired: 'Lease expired', ttl_expired: 'TTL expired',
+  consumer_rejected: 'Explicitly rejected by consumer' }
 const dateTime = new Intl.DateTimeFormat(undefined, {
   year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3,
 })
@@ -83,7 +85,7 @@ export function DeliveryHistory({ id, acceptedAtMs, view, open, focus }: {
       {!latest && <p>{row.partial ? 'No attempts recorded since upgrade.' : 'No delivery attempts yet.'}</p>}
       <ol aria-label="Delivery events, newest first">
         {delivery.deadLetteredAtMs != null && <li data-outcome="dead_lettered">
-          <strong>{delivery.reason === 'ttl_expired' ? 'TTL expired' : 'Attempt limit reached'}</strong>
+          <strong>{deadLetterReason(delivery.reason)}</strong>
           <p>Dead-lettered <When ms={delivery.deadLetteredAtMs} /></p></li>}
         {delivery.completedAtMs != null && !latest && <li><strong>Completed</strong> <When ms={delivery.completedAtMs} /></li>}
         {row.attempts.map(a => <AttemptRow key={a.attempt} attempt={a} status={delivery.status} />)}

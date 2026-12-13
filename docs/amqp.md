@@ -68,6 +68,8 @@ The sender link determines the destination. An `Accepted` disposition for a sche
 
 AMQP uses receiver settlement mode `First`. A local consumer acknowledgement can still be followed by redelivery if the connection drops before settlement commits. The standard SPOOL lease duration is 30 seconds.
 
+The [.NET handler](dotnet-sdk.md#handler-processing-and-settlement) can skip retries with `await context.DeadLetterAsync(ct)`. The SDK sends this settlement through the paired authenticated HTTP endpoint and waits for confirmation. A native AMQP `Rejected` disposition continues to use the target's retry policy.
+
 The broker checks the encoded message against the receiver link's advertised size limit before reserving it. Use a receiver with a larger limit if the broker closes a link with `amqp:link:message-size-exceeded`. Another receiver can still consume the message on its original attempt.
 
 With drain credit, the broker sends available messages before returning unused credit. When a drain has credit for several messages, settle each delivery as it arrives to progress the drain.
