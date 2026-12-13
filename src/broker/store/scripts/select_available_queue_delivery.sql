@@ -1,6 +1,6 @@
 SELECT
     d.id AS delivery_id,
-    d.attempt_count,
+    d.attempt_count, d.retry_max_attempts,
     m.id,
     m.target_kind,
     m.target_name,
@@ -12,7 +12,9 @@ SELECT
     m.deduplication_key,
     m.accepted_at_unix_ms,
     m.ttl_ms,
-    m.expires_at_unix_ms
+    m.expires_at_unix_ms,
+    d.message_expires_at_unix_ms AS delivery_expiration_ms,
+    m.scheduled_at_unix_ms
 FROM deliveries AS d
 LEFT JOIN messages AS m
     ON m.id = d.message_id
@@ -23,7 +25,7 @@ WHERE d.namespace = ?1
   AND d.target_kind = 'queue'
   AND d.target_name = ?2
   AND d.state = 'available'
-  AND d.attempt_count < 5
+  AND d.attempt_count < d.retry_max_attempts
   AND (d.message_expires_at_unix_ms IS NULL OR d.message_expires_at_unix_ms > ?3)
   AND d.available_at_unix_ms <= ?3
 ORDER BY d.available_at_unix_ms ASC, d.id ASC

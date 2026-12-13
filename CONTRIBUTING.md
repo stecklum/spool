@@ -20,7 +20,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-For AMQP changes, also run the Rust tests and Clippy with `--features experimental-amqp`. See [testing and release verification](docs/testing.md) for crash, backup, and protocol integration checks.
+For AMQP changes, also run the Rust tests and Clippy with `--features amqp`. See [testing and release verification](docs/testing.md) for crash, backup, and protocol integration checks.
 
 ### .NET SDK
 

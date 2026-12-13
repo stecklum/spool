@@ -163,21 +163,16 @@ async fn policy_publication_matches_the_committed_audited_revision() {
         topic: None,
     };
     store
-        .administer(move |store| {
-            store
-                .resource(
-                    resource,
-                    vec![],
-                    false,
-                    false,
-                    &Audit {
-                        actor: "local:20001".into(),
-                        action: "queue.create",
-                        target: "demo/jobs".into(),
-                    },
-                )
-                .map(|()| ((), false))
-        })
+        .write_resource(
+            resource,
+            vec![],
+            false,
+            Audit {
+                actor: "local:20001".into(),
+                action: "queue.create",
+                target: "demo/jobs".into(),
+            },
+        )
         .await
         .unwrap();
 

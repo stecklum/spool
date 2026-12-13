@@ -13,6 +13,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
+    access::local::LocalAdmin,
     access::{Access, AccessError},
     message::EntityName,
     security::ApiKeyId,
@@ -26,6 +27,7 @@ use super::{
 #[path = "../control_protocol.rs"]
 mod protocol;
 
+pub(super) use protocol::default_socket;
 use protocol::{Command, KeyInfo, Response};
 
 const MAX_CONNECTIONS: usize = 8;
@@ -97,6 +99,7 @@ impl Listener {
         store: MessageStoreHandle,
         access: Access,
         max_key_ttl: Option<Duration>,
+        local: Option<LocalAdmin>,
         shutdown: CancellationToken,
     ) -> io::Result<()> {
         let mut connections = JoinSet::new();
@@ -117,7 +120,7 @@ impl Listener {
                     };
                     let store = store.clone();
                     let access = access.clone();
-                    connections.spawn(handle_connection(stream, uid, store, access, max_key_ttl));
+                    connections.spawn(handle_connection(stream, uid, store, access, max_key_ttl, local.clone()));
                 }
             }
         }
@@ -189,6 +192,7 @@ async fn handle_connection(
     store: MessageStoreHandle,
     access: Access,
     max_key_ttl: Option<Duration>,
+    local: Option<LocalAdmin>,
 ) {
     let mut issued_namespace = None;
     let response = match protocol::read(&mut stream, protocol::MAX_REQUEST_BYTES).await {
@@ -196,7 +200,7 @@ async fn handle_connection(
             if let Command::IssueKey { namespace, .. } = &command {
                 issued_namespace = Some(namespace.clone());
             }
-            execute(command, uid, &store, &access, max_key_ttl)
+            execute(command, uid, &store, &access, max_key_ttl, local.as_ref())
                 .await
                 .unwrap_or_else(|message| Response::Error {
                     message: message.to_owned(),
@@ -228,9 +232,16 @@ async fn execute(
     store: &MessageStoreHandle,
     access: &Access,
     max_key_ttl: Option<Duration>,
+    local: Option<&LocalAdmin>,
 ) -> Result<Response, &'static str> {
     let actor = format!("local:uid:{uid}");
     match command {
+        Command::LocalAdminCode { reset } => {
+            let code = local
+                .ok_or("Local admin is not enabled.")?
+                .issue_code(reset)?;
+            Ok(Response::LocalAdminCode { code })
+        }
         Command::CreateNamespace { namespace } => {
             create_resource(
                 store,
@@ -277,6 +288,118 @@ async fn execute(
             )
             .await
         }
+        Command::MessageHistory {
+            namespace,
+            id,
+            before,
+        } => {
+            history(
+                store,
+                namespace,
+                super::store::history::Lookup::Message { id, before },
+            )
+            .await
+        }
+        Command::DeliveryHistory { namespace, id } => {
+            history(
+                store,
+                namespace,
+                super::store::history::Lookup::Delivery(id),
+            )
+            .await
+        }
+        Command::RetentionStatus { ref namespace }
+        | Command::RetentionEnable { ref namespace, .. }
+        | Command::RetentionDisable { ref namespace } => {
+            use super::store::retention::RetentionUpdate;
+            let namespace = entity(namespace)?;
+            let current = store
+                .retention_policy(namespace.clone())
+                .await
+                .map_err(store_error)?;
+            let policy = if matches!(command, Command::RetentionStatus { .. }) {
+                current
+            } else {
+                let days = match command {
+                    Command::RetentionEnable { days, .. } => Some(days),
+                    _ => None,
+                };
+                store
+                    .configure_retention(
+                        namespace,
+                        RetentionUpdate {
+                            enabled: days.is_some(),
+                            retention_days: days.unwrap_or(current.retention_days),
+                            expected_revision: current.revision,
+                        },
+                        actor,
+                    )
+                    .await
+                    .map_err(retention_error)?
+            };
+            Ok(Response::Retention {
+                policy: serde_json::to_value(policy)
+                    .map_err(|_| "Could not encode retention status.")?,
+            })
+        }
+        Command::RetryPolicy {
+            namespace,
+            name,
+            topic,
+            action,
+        } => {
+            use protocol::RetryAction;
+            let namespace = entity(&namespace)?;
+            let target = control_target(&name, topic)?;
+            let change = match action {
+                RetryAction::Show => None,
+                RetryAction::Reset { expected_revision } => Some((None, expected_revision)),
+                RetryAction::Set(input) => Some((Some(input.policy()?), input.expected_revision)),
+            };
+            let view = match change {
+                None => store.retry_policy(namespace, target).await,
+                Some((_, revision)) if revision <= 0 => {
+                    return Err("Expected a positive revision.");
+                }
+                Some((policy, revision)) => {
+                    store
+                        .configure_retry(namespace, target, policy, revision, actor)
+                        .await
+                }
+            }
+            .map_err(|err| match err {
+                StoreError::AdminConflict => {
+                    "The retry policy changed. Review the current revision and retry."
+                }
+                other => store_error(other),
+            })?;
+            Ok(Response::RetryPolicy {
+                policy: serde_json::to_value(view)
+                    .map_err(|_| "Could not encode the retry policy.")?,
+            })
+        }
+        Command::DeliveryState {
+            namespace,
+            name,
+            topic,
+            paused,
+        } => {
+            let namespace = entity(&namespace)?;
+            let target = control_target(&name, topic)?;
+            let state = match paused {
+                Some(paused) => {
+                    store
+                        .set_delivery_state(namespace, target, paused, actor)
+                        .await
+                }
+                None => store.delivery_state(namespace, target).await,
+            }
+            .map_err(store_error)?;
+            Ok(Response::DeliveryState {
+                paused: state.paused,
+                paused_since_ms: state.paused_since_ms,
+            })
+        }
         Command::ApplyPolicy {
             document,
             expected_revision,
@@ -320,26 +443,11 @@ async fn execute(
                 action: "key.issue",
                 target: format!("{}/{}", namespace.as_str(), application.as_str()),
             };
-            let access = access.clone();
             let issued = store
-                .administer(move |store| {
-                    let allowed = access
-                        .snapshot()
-                        .authorization
-                        .identities()
-                        .any(|identity| {
-                            identity.namespace() == &namespace
-                                && identity.application() == &application
-                        });
-                    if !allowed {
-                        return Err(StoreError::Forbidden);
-                    }
-                    store
-                        .issue_api_key(&namespace, application, ttl, &audit)
-                        .map(|issued| (issued, false))
-                })
+                .issue_authorized_key(access.subscribe(), namespace, application, ttl, audit)
                 .await
-                .map_err(store_error)?;
+                .map_err(store_error)?
+                .ok_or_else(|| store_error(StoreError::Forbidden))?;
             Ok(Response::KeyIssued {
                 id: issued.info.id.to_wire_string(),
                 credential: issued.credential.to_wire_string(),
@@ -372,13 +480,10 @@ async fn list_keys(
         target: namespace.as_str().to_owned(),
     };
     let (keys, next) = store
-        .administer(move |store| {
-            let page = store.list_api_keys(&namespace, after, KEY_PAGE_SIZE)?;
-            store.audit(&audit)?;
-            Ok((page.into_parts(), false))
-        })
+        .list_api_keys_audited(namespace, after, KEY_PAGE_SIZE, audit)
         .await
-        .map_err(store_error)?;
+        .map_err(store_error)?
+        .into_parts();
     let items = keys
         .into_iter()
         .map(|key| KeyInfo {
@@ -461,22 +566,61 @@ async fn create_resource(
         ),
     };
     store
-        .administer(move |store| {
-            store
-                .resource(resource, filters, false, false, &audit)
-                .map(|()| ((), false))
-        })
+        .write_resource(resource, filters, false, audit)
         .await
         .map_err(store_error)?;
     Ok(Response::Done)
 }
 
+async fn history(
+    store: &MessageStoreHandle,
+    namespace: String,
+    lookup: super::store::history::Lookup,
+) -> Result<Response, &'static str> {
+    if !lookup.valid() {
+        return Err("Expected a positive history ID or cursor.");
+    }
+    let page = store
+        .history(entity(&namespace)?, lookup)
+        .await
+        .map_err(store_error)?
+        .ok_or("The message or delivery does not exist in this namespace.")?;
+    Ok(Response::History {
+        page: serde_json::to_value(page).map_err(|_| "Cannot encode history.")?,
+    })
+}
+
+fn retention_error(error: StoreError) -> &'static str {
+    match error {
+        StoreError::AdminConflict => "Retention changed. Check the current policy and retry.",
+        StoreError::InvalidPrune => "Retention requires at least seven whole days.",
+        error => store_error(error),
+    }
+}
+
+fn control_target(
+    name: &str,
+    topic: Option<String>,
+) -> Result<super::delivery::DeliveryTarget, &'static str> {
+    use super::delivery::DeliveryTarget;
+    let name = entity(name)?;
+    Ok(match topic {
+        Some(topic) => DeliveryTarget::Subscription {
+            topic: entity(&topic)?,
+            subscription: name,
+        },
+        None => DeliveryTarget::Queue(name),
+    })
+}
+
 fn store_error(error: StoreError) -> &'static str {
     match error {
+        StoreError::AdminConflict => "The resource is in use or its state changed.",
         StoreError::ResourceAlreadyExists | StoreError::NamespaceAlreadyExists => {
             "The resource already exists."
         }
         StoreError::NamespaceNotFound => "The namespace does not exist.",
+        StoreError::TargetNotFound => "The queue or subscription does not exist in this namespace.",
         StoreError::TopicNotFound => "The topic does not exist in this namespace.",
         StoreError::Resource(_) => "Invalid subscription filter.",
         StoreError::ApiKeyNotFound => "The key does not exist in this namespace.",
@@ -492,6 +636,12 @@ mod tests {
     use std::sync::Arc;
 
     use crate::broker::{access::AccessConfig, store::actor::start_message_store};
+
+    #[test]
+    fn only_retention_conflicts_suggest_reviewing_retention() {
+        assert!(!store_error(StoreError::AdminConflict).contains("Retention"));
+        assert!(retention_error(StoreError::AdminConflict).contains("Retention"));
+    }
 
     fn private_tempdir() -> tempfile::TempDir {
         tempfile::Builder::new()
@@ -538,6 +688,7 @@ allowed_uids = [{uid}]
             store.clone(),
             access.clone(),
             Some(Duration::from_secs(3600)),
+            None,
             shutdown.clone(),
         ));
         let namespace = Command::CreateNamespace {
@@ -557,6 +708,7 @@ allowed_uids = [{uid}]
             store.clone(),
             access,
             Some(Duration::from_secs(3600)),
+            None,
             shutdown.clone(),
         ));
         assert!(matches!(

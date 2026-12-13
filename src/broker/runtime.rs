@@ -3,6 +3,7 @@ use std::{
     sync::Arc,
 };
 
+use opentelemetry::metrics::ObservableGauge;
 use tokio::{
     net::TcpListener,
     sync::watch,
@@ -10,14 +11,13 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::config::BrokerConfig;
+use super::telemetry::RuntimeTelemetry;
+use crate::config::{BrokerConfig, startup::Profile};
 
 use super::{
-    admin::{
-        AdminSettings, Console, Deployment,
-        configuration::{self, Active, Configuration, Document},
-    },
+    admin::{AdminSettings, Console, Deployment},
     api,
+    configuration::{self, Active, Configuration, Document},
     health::Health,
     operations::Statistics,
     security::oauth2::OAuth2Verifier,
@@ -32,10 +32,13 @@ type ComponentError = Box<dyn Error + Send + Sync>;
 type ComponentResult = (&'static str, Result<(), ComponentError>);
 
 pub(crate) async fn run_broker(
-    auth: Option<super::access::AccessConfig>,
+    profile: Profile,
+    telemetry: RuntimeTelemetry,
 ) -> Result<(), ComponentError> {
-    if let Some(auth) = auth {
-        return run_target_deployment(auth).await;
+    match profile {
+        Profile::Container => return run_local_default(telemetry).await,
+        Profile::Managed(auth) => return run_target_deployment(*auth, telemetry).await,
+        Profile::Configured => {}
     }
     let admin = AdminSettings::from_env()?;
     let database =
@@ -44,28 +47,70 @@ pub(crate) async fn run_broker(
     let config = BrokerConfig::from_env(admin.is_some() || persisted.is_some())?;
     let signal = shutdown_signal()?;
     let listener = TcpListener::bind(config.bind_addr).await?;
-    let shutdown = CancellationToken::new();
-    let runtime = run_configured(listener, config, shutdown.clone(), admin, persisted);
-    tokio::pin!(runtime);
-    tokio::select! {
-        biased;
-        signal = signal => {
-            shutdown.cancel();
-            let result = runtime.await;
-            signal?;
-            result
-        },
-        result = &mut runtime => result,
+    run_until_shutdown(signal, |shutdown| {
+        run_configured(listener, config, shutdown, admin, persisted, telemetry)
+    })
+    .await
+}
+
+#[cfg(unix)]
+async fn run_local_default(telemetry: RuntimeTelemetry) -> Result<(), ComponentError> {
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
+    };
+
+    use tokio::net::UnixStream;
+
+    let network = crate::config::TargetNetwork::from_profile(true)?;
+    let socket = super::control::default_socket(&std::path::absolute(&network.database_path)?);
+    let parent = socket.parent().expect("default socket has a directory");
+    match fs::DirBuilder::new().mode(0o700).create(parent) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
     }
+    let directory = fs::symlink_metadata(parent)?;
+    if !directory.is_dir() || directory.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::other("local control directory must be private (mode 0700)").into());
+    }
+    let (peer, _other) = UnixStream::pair()?;
+    let auth = Arc::new(super::access::AccessConfig::local(
+        socket,
+        peer.peer_cred()?.uid(),
+    )?);
+    run_until_shutdown(shutdown_signal()?, |shutdown| {
+        run_target(
+            network,
+            auth,
+            shutdown,
+            TargetOptions {
+                local_defaults: true,
+                telemetry,
+            },
+        )
+    })
+    .await
 }
 
 #[cfg(not(unix))]
-async fn run_target_deployment(_auth: super::access::AccessConfig) -> Result<(), ComponentError> {
+async fn run_local_default(_telemetry: RuntimeTelemetry) -> Result<(), ComponentError> {
+    Err(io::Error::other("container defaults require Unix control socket support").into())
+}
+
+#[cfg(not(unix))]
+async fn run_target_deployment(
+    _auth: super::access::AccessConfig,
+    _telemetry: RuntimeTelemetry,
+) -> Result<(), ComponentError> {
     Err(io::Error::other("SPOOL_AUTH_CONFIG requires Unix control socket support").into())
 }
 
 #[cfg(unix)]
-async fn run_target_deployment(auth: super::access::AccessConfig) -> Result<(), ComponentError> {
+async fn run_target_deployment(
+    auth: super::access::AccessConfig,
+    telemetry: RuntimeTelemetry,
+) -> Result<(), ComponentError> {
     use crate::config::TargetNetwork;
 
     let auth = Arc::new(auth);
@@ -76,9 +121,29 @@ async fn run_target_deployment(auth: super::access::AccessConfig) -> Result<(), 
     if let Some(amqp) = &auth.amqp {
         network.validate_listener(amqp.bind_addr)?;
     }
-    let signal = shutdown_signal()?;
+    run_until_shutdown(shutdown_signal()?, |shutdown| {
+        run_target(
+            network,
+            auth,
+            shutdown,
+            TargetOptions {
+                local_defaults: false,
+                telemetry,
+            },
+        )
+    })
+    .await
+}
+
+async fn run_until_shutdown<F>(
+    signal: impl Future<Output = io::Result<()>>,
+    start: impl FnOnce(CancellationToken) -> F,
+) -> Result<(), ComponentError>
+where
+    F: Future<Output = Result<(), ComponentError>>,
+{
     let shutdown = CancellationToken::new();
-    let runtime = run_target(network, auth, shutdown.clone());
+    let runtime = start(shutdown.clone());
     tokio::pin!(runtime);
     tokio::select! {
         biased;
@@ -93,16 +158,28 @@ async fn run_target_deployment(auth: super::access::AccessConfig) -> Result<(), 
 }
 
 #[cfg(unix)]
+struct TargetOptions {
+    local_defaults: bool,
+    telemetry: RuntimeTelemetry,
+}
+
+#[cfg(unix)]
 async fn run_target(
     network: crate::config::TargetNetwork,
     auth: Arc<super::access::AccessConfig>,
     shutdown: CancellationToken,
+    options: TargetOptions,
 ) -> Result<(), ComponentError> {
+    // The control socket lock serializes startup for the same installation.
+    let control =
+        super::control::Listener::bind(&auth.control.socket, &auth.control.allowed_uids).await?;
     let persisted = configuration::stored(&network.database_path)?;
-    let (store, worker) = start_message_store(network.database_path.clone()).await?;
-    let result = serve_target(network, auth, store, shutdown, persisted).await;
-    let joined = worker.join().await.map_err(ComponentError::from);
-    result.and(joined)
+    with_message_store(
+        network.database_path.clone(),
+        options.local_defaults,
+        |store| serve_target(network, auth, store, shutdown, persisted, control, options),
+    )
+    .await
 }
 
 #[cfg(unix)]
@@ -112,22 +189,38 @@ async fn serve_target(
     store: MessageStoreHandle,
     shutdown: CancellationToken,
     persisted: Option<(i64, Document)>,
+    control: super::control::Listener,
+    options: TargetOptions,
 ) -> Result<(), ComponentError> {
-    use super::{access::Access, control};
+    use super::{access::Access, access::local::LocalAdmin};
 
+    let TargetOptions {
+        local_defaults,
+        telemetry,
+    } = options;
     let access = Access::start(store.clone(), auth.clone()).await?;
     if access.snapshot().revision == 0 {
         tracing::info!("Broker is waiting for its first access policy");
     }
-    let control = control::Listener::bind(&auth.control.socket, &auth.control.allowed_uids).await?;
-    let settings = auth
-        .management
+    let local = if local_defaults {
+        Some(LocalAdmin::load(&store).await?)
+    } else {
+        None
+    };
+    let management = if local_defaults {
+        Some((AdminSettings::for_local()?, "0.0.0.0:3001".parse()?))
+    } else {
+        auth.management
+            .as_ref()
+            .map(|management| {
+                AdminSettings::for_target(&management.origin, &management.oidc)
+                    .map(|settings| (settings, management.bind_addr))
+            })
+            .transpose()?
+    };
+    let outbound = management
         .as_ref()
-        .map(|management| AdminSettings::for_target(&management.origin, &management.oidc))
-        .transpose()?;
-    let outbound = settings
-        .as_ref()
-        .map(|settings| settings.outbound.clone())
+        .map(|(settings, _)| settings.outbound.clone())
         .unwrap_or_else(|| {
             std::env::var("SPOOL_ADMIN_OUTBOUND_ORIGINS")
                 .unwrap_or_default()
@@ -139,91 +232,72 @@ async fn serve_target(
 
     let data_listener = TcpListener::bind(network.bind_addr).await?;
     let health = Health::with_policy(access.subscribe());
-    let meter = super::metrics::meter();
-    let _channel_gauge = store.observe_channel(&meter);
-    let _ready_gauge = health.observe(&meter, shutdown.clone());
     let statistics = Statistics::enabled();
-    statistics.set_enabled(configuration.active.borrow().monitoring.is_some());
-    let _statistics_gauges = statistics.observe(&meter);
-    let authentication = api::target::DataAccess::new(access.clone(), &auth.data)?;
+    statistics.set_enabled(configuration.current().monitoring.is_some());
+    let mut tasks = RuntimeTasks::new(&store, &health, &statistics, shutdown.clone());
+    let authentication =
+        super::access::authentication::DataAccess::new(access.clone(), &auth.data)?;
     let data_router = api::target::data(
         store.clone(),
         authentication.clone(),
         health.clone(),
         shutdown.clone(),
     );
-    let management = match (&auth.management, settings) {
-        (Some(management), Some(settings)) => {
-            let listener = TcpListener::bind(management.bind_addr).await?;
+    let management = match management {
+        Some((settings, bind_addr)) => {
+            let listener = TcpListener::bind(bind_addr).await?;
             let console = Console::new_target(
                 settings,
                 store.clone(),
                 configuration.clone(),
                 access.clone(),
+                local.clone(),
                 health.clone(),
                 shutdown.clone(),
                 Deployment {
                     bind_address: listener.local_addr()?.to_string(),
                     database: network.database_path.clone(),
-                    telemetry: std::env::var("SPOOL_TELEMETRY").unwrap_or_else(|_| "otlp".into()),
+                    telemetry,
                     version: env!("CARGO_PKG_VERSION"),
+                    amqp_enabled: auth.amqp.is_some(),
                 },
             )
             .await?
             .with_statistics(statistics.clone());
-            let router = api::target::management(
-                store.clone(),
-                access.clone(),
-                &management.oauth2,
-                health.clone(),
-                shutdown.clone(),
-            )?
-            .merge(console.clone().router());
+            let mut router = console.clone().router();
+            if let Some(management) = &auth.management {
+                router = api::target::management(
+                    store.clone(),
+                    access.clone(),
+                    &management.oauth2,
+                    health.clone(),
+                    shutdown.clone(),
+                )?
+                .merge(router);
+            }
             Some((listener, router, console))
         }
         _ => None,
     };
 
-    let mut components = JoinSet::new();
-    #[cfg(feature = "experimental-amqp")]
+    #[cfg(feature = "amqp")]
     if let Some(config) = &auth.amqp {
         let amqp = super::amqp::Listener::bind(config, authentication)?;
         let access = access.clone();
         let store = store.clone();
         let stop = shutdown.clone();
-        components.spawn(async move {
-            (
-                "AMQP listener",
-                amqp.serve(access, store, stop).await.map_err(Into::into),
-            )
+        tasks.spawn("AMQP listener", async move {
+            amqp.serve(access, store, stop).await.map_err(Into::into)
         });
     }
-    let stop = shutdown.clone();
-    let poll = health.clone();
-    let health_store = store.clone();
-    components.spawn(async move {
-        poll.monitor(health_store, stop).await;
-        ("health monitor", Ok(()))
-    });
-
-    let stop = shutdown.clone();
-    let active = configuration.active.subscribe();
-    components.spawn(async move {
-        (
-            "statistics sampler",
-            run_managed_statistics(statistics, network.database_path, active, stop).await,
-        )
-    });
-
-    let stop = shutdown.clone();
-    let active = configuration.active.subscribe();
-    let worker = store.clone();
-    components.spawn(async move {
-        (
-            "webhook adapter",
-            run_managed_webhook(worker, active, stop, true).await,
-        )
-    });
+    tasks.start_background_monitors(store.clone(), health);
+    tasks.start_managed_services(
+        statistics,
+        network.database_path,
+        store.clone(),
+        &configuration,
+        true,
+    );
 
     let stop = shutdown.clone();
     let max_key_ttl = auth
@@ -231,44 +305,29 @@ async fn serve_target(
         .api_keys
         .enabled
         .then_some(auth.data.api_keys.max_ttl);
-    components.spawn(async move {
-        (
-            "local control",
-            control
-                .serve(store, access, max_key_ttl, stop)
-                .await
-                .map_err(ComponentError::from),
-        )
+    tasks.spawn("local control", async move {
+        control
+            .serve(store, access, max_key_ttl, local, stop)
+            .await
+            .map_err(ComponentError::from)
     });
 
-    let stop = shutdown.clone();
-    components
-        .spawn(async move { serve_http("data listener", data_listener, data_router, stop).await });
+    tracing::info!(
+        component = "data listener",
+        bind_addr = ?data_listener.local_addr().ok(),
+        "broker listening"
+    );
+    tasks.serve_http("data listener", data_listener, data_router);
     if let Some((listener, router, console)) = management {
-        components.spawn(async move {
-            console.sample().await;
-            ("console telemetry", Ok(()))
-        });
-        let stop = shutdown.clone();
-        components
-            .spawn(async move { serve_http("management listener", listener, router, stop).await });
+        tasks.start_console_telemetry(console);
+        tracing::info!(
+            component = "management listener",
+            bind_addr = ?listener.local_addr().ok(),
+            "broker listening"
+        );
+        tasks.serve_http("management listener", listener, router);
     }
-    supervise(components, shutdown).await
-}
-
-#[cfg(unix)]
-async fn serve_http(
-    name: &'static str,
-    listener: TcpListener,
-    router: axum::Router,
-    stop: CancellationToken,
-) -> ComponentResult {
-    tracing::info!(component = name, bind_addr = ?listener.local_addr().ok(), "broker listening");
-    let result = axum::serve(listener, router)
-        .with_graceful_shutdown(stop.cancelled_owned())
-        .await
-        .map_err(ComponentError::from);
-    (name, result)
+    tasks.run().await
 }
 
 #[cfg(unix)]
@@ -297,7 +356,15 @@ pub(crate) async fn run_broker_on(
     config: BrokerConfig,
     shutdown: CancellationToken,
 ) -> Result<(), ComponentError> {
-    run_configured(listener, config, shutdown, None, None).await
+    run_configured(
+        listener,
+        config,
+        shutdown,
+        None,
+        None,
+        RuntimeTelemetry::default(),
+    )
+    .await
 }
 
 async fn run_configured(
@@ -306,23 +373,43 @@ async fn run_configured(
     shutdown: CancellationToken,
     settings: Option<AdminSettings>,
     persisted: Option<(i64, Document)>,
+    telemetry: RuntimeTelemetry,
 ) -> Result<(), ComponentError> {
     config.validate_listener(listener.local_addr()?)?;
-    let (store, worker) = start_message_store(config.database_path.clone()).await?;
-    let result = serve_broker(listener, &store, config, shutdown, settings, persisted).await;
+    with_message_store(config.database_path.clone(), false, |store| {
+        serve_broker(
+            listener, store, config, shutdown, settings, persisted, telemetry,
+        )
+    })
+    .await
+}
 
-    drop(store);
+async fn with_message_store<F>(
+    database: PathBuf,
+    local_defaults: bool,
+    serve: impl FnOnce(MessageStoreHandle) -> F,
+) -> Result<(), ComponentError>
+where
+    F: Future<Output = Result<(), ComponentError>>,
+{
+    let (store, worker) = if local_defaults {
+        super::store::actor::start_local_message_store(database).await?
+    } else {
+        start_message_store(database).await?
+    };
+    let result = serve(store).await;
     let joined = worker.join().await.map_err(ComponentError::from);
     result.and(joined)
 }
 
 async fn serve_broker(
     listener: TcpListener,
-    store: &MessageStoreHandle,
+    store: MessageStoreHandle,
     config: BrokerConfig,
     shutdown: CancellationToken,
     settings: Option<AdminSettings>,
     persisted: Option<(i64, Document)>,
+    telemetry: RuntimeTelemetry,
 ) -> Result<(), ComponentError> {
     let configured = if settings.is_some() || persisted.is_some() {
         let outbound = settings
@@ -366,28 +453,27 @@ async fn serve_broker(
         None => None,
     };
     let adapter = match webhook {
-        Some(binding) => Some(prepare_webhook(store, binding).await?),
+        Some(binding) => Some(prepare_webhook(&store, binding).await?),
         None => None,
     };
     let health = Health::default();
-    let meter = super::metrics::meter();
-    let _channel_gauge = store.observe_channel(&meter);
-    let _ready_gauge = health.observe(&meter, shutdown.clone());
     let statistics = if monitoring.is_some() || configured.is_some() {
         Statistics::enabled()
     } else {
         Statistics::default()
     };
-    let _statistics_gauges = statistics.observe(&meter);
+    if let Some(settings) = &configured {
+        statistics.set_enabled(settings.current().monitoring.is_some());
+    }
+    let mut tasks = RuntimeTasks::new(&store, &health, &statistics, shutdown.clone());
     let mut router = if let Some(settings) = &configured {
-        statistics.set_enabled(settings.active.borrow().monitoring.is_some());
         api::with_managed_access(
             store.clone(),
             api_token.clone(),
             shutdown.clone(),
             health.clone(),
             statistics.clone(),
-            settings.active.subscribe(),
+            settings.subscribe(),
         )
     } else {
         api::router(
@@ -412,8 +498,9 @@ async fn serve_broker(
                 Deployment {
                     bind_address: listener.local_addr()?.to_string(),
                     database: database_path.clone(),
-                    telemetry: std::env::var("SPOOL_TELEMETRY").unwrap_or_else(|_| "otlp".into()),
+                    telemetry,
                     version: env!("CARGO_PKG_VERSION"),
+                    amqp_enabled: false,
                 },
             )
             .await?
@@ -436,84 +523,188 @@ async fn serve_broker(
         "broker listening"
     );
 
-    let mut components = JoinSet::new();
     if let Some(settings) = configured {
-        let active = settings.active.subscribe();
-        let stats = statistics.clone();
-        let path = database_path.clone();
-        let stop = shutdown.clone();
-        components.spawn(async move {
-            (
-                "statistics sampler",
-                run_managed_statistics(stats, path, active, stop).await,
-            )
-        });
-        let active = settings.active.subscribe();
-        let worker = store.clone();
-        let stop = shutdown.clone();
-        components.spawn(async move {
-            (
-                "webhook adapter",
-                run_managed_webhook(worker, active, stop, false).await,
-            )
-        });
+        tasks.start_managed_services(
+            statistics.clone(),
+            database_path.clone(),
+            store.clone(),
+            &settings,
+            false,
+        );
     }
     if let Some(console) = console {
-        let telemetry = console.clone();
-        components.spawn(async move {
-            telemetry.sample().await;
-            ("console telemetry", Ok(()))
-        });
+        tasks.start_console_telemetry(console.clone());
         if let Some(listener) = recovery_listener {
-            let stop = shutdown.clone();
-            components.spawn(async move {
-                let result = axum::serve(listener, console.for_recovery().router())
-                    .with_graceful_shutdown(stop.cancelled_owned())
-                    .await
-                    .map_err(ComponentError::from);
-                ("console recovery listener", result)
-            });
+            tasks.serve_http(
+                "console recovery listener",
+                listener,
+                console.for_recovery().router(),
+            );
         }
     }
     if let Some(targets) = monitoring {
-        let statistics_shutdown = shutdown.clone();
-        components.spawn(async move {
-            (
-                "statistics sampler",
-                statistics
-                    .run(database_path, targets, statistics_shutdown)
-                    .await
-                    .map_err(ComponentError::from),
-            )
+        let stop = shutdown.clone();
+        tasks.spawn("statistics sampler", async move {
+            statistics
+                .run(database_path, targets, stop)
+                .await
+                .map_err(Into::into)
         });
     }
-    let health_shutdown = shutdown.clone();
-    let health_store = store.clone();
-    components.spawn(async move {
-        health.monitor(health_store, health_shutdown).await;
-        ("health monitor", Ok(()))
-    });
-    let server_shutdown = shutdown.clone();
-    components.spawn(async move {
-        let result = axum::serve(listener, router)
-            .with_graceful_shutdown(server_shutdown.cancelled_owned())
-            .await
-            .map_err(ComponentError::from);
-        ("HTTP server", result)
-    });
+    tasks.start_background_monitors(store, health);
+    tasks.serve_http("HTTP server", listener, router);
     if let Some(adapter) = adapter {
-        let adapter_shutdown = shutdown.clone();
-        components.spawn(async move {
-            (
-                "webhook adapter",
-                adapter
-                    .run(adapter_shutdown)
-                    .await
-                    .map_err(ComponentError::from),
-            )
+        tasks.spawn("webhook adapter", async move {
+            adapter.run(shutdown).await.map_err(Into::into)
         });
     }
-    supervise(components, shutdown).await
+    tasks.run().await
+}
+
+pub(super) async fn retention_worker(store: MessageStoreHandle, shutdown: CancellationToken) {
+    use std::{sync::atomic::Ordering, time::Duration};
+    let enabled = store.retention_enabled.clone();
+    let _gauge = super::metrics::meter()
+        .u64_observable_gauge("spool.broker.retention.enabled_namespaces")
+        .with_callback(move |observer| observer.observe(enabled.load(Ordering::Relaxed), &[]))
+        .build();
+    let mut seconds = 1;
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_secs(seconds)) => {}
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            result = store.retention_tick() => {
+                // Namespace failures have their own durable retry deadline. Only
+                // back off globally when even scheduling or recording one fails.
+                // Skipped ticks give no evidence of recovery.
+                let Some(result) = result else { continue };
+                if result.is_err() {
+                    tracing::warn!("broker retention scheduler failed");
+                    seconds = (seconds * 2).min(300);
+                } else {
+                    if seconds > 1 { tracing::info!("broker retention scheduler recovered"); }
+                    seconds = 1;
+                }
+            }
+        }
+    }
+}
+
+struct RuntimeTasks {
+    components: JoinSet<ComponentResult>,
+    shutdown: CancellationToken,
+    _channel_gauge: ObservableGauge<u64>,
+    _ready_gauge: ObservableGauge<u64>,
+    _statistics_gauges: (
+        ObservableGauge<u64>,
+        ObservableGauge<u64>,
+        [ObservableGauge<f64>; 2],
+    ),
+}
+
+impl RuntimeTasks {
+    fn new(
+        store: &MessageStoreHandle,
+        health: &Health,
+        statistics: &Statistics,
+        shutdown: CancellationToken,
+    ) -> Self {
+        let meter = super::metrics::meter();
+        Self {
+            components: JoinSet::new(),
+            _channel_gauge: store.observe_channel(&meter),
+            _ready_gauge: health.observe(&meter, shutdown.clone()),
+            _statistics_gauges: statistics.observe(&meter),
+            shutdown,
+        }
+    }
+
+    fn spawn(
+        &mut self,
+        name: &'static str,
+        task: impl Future<Output = Result<(), ComponentError>> + Send + 'static,
+    ) {
+        self.components.spawn(async move { (name, task.await) });
+    }
+
+    fn start_background_monitors(&mut self, store: MessageStoreHandle, health: Health) {
+        let retention = store.clone();
+        let stop = self.shutdown.clone();
+        self.spawn("automatic retention", async move {
+            retention_worker(retention, stop).await;
+            Ok(())
+        });
+        let stop = self.shutdown.clone();
+        self.spawn("health monitor", async move {
+            health.monitor(store, stop).await;
+            Ok(())
+        });
+    }
+
+    fn start_managed_services(
+        &mut self,
+        statistics: Statistics,
+        database: PathBuf,
+        store: MessageStoreHandle,
+        configuration: &Configuration,
+        scoped_webhook: bool,
+    ) {
+        let active = configuration.subscribe();
+        let stop = self.shutdown.clone();
+        self.spawn(
+            "statistics sampler",
+            run_managed_statistics(statistics, database, active, stop),
+        );
+
+        let active = configuration.subscribe();
+        let stop = self.shutdown.clone();
+        self.spawn(
+            "webhook adapter",
+            run_managed_webhook(store, active, stop, scoped_webhook),
+        );
+    }
+
+    fn start_console_telemetry(&mut self, console: Console) {
+        self.spawn("console telemetry", async move {
+            console.sample().await;
+            Ok(())
+        });
+    }
+
+    fn serve_http(&mut self, name: &'static str, listener: TcpListener, router: axum::Router) {
+        let stop = self.shutdown.clone();
+        self.spawn(name, async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(stop.cancelled_owned())
+                .await
+                .map_err(Into::into)
+        });
+    }
+
+    async fn run(mut self) -> Result<(), ComponentError> {
+        let mut first_error = tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => None,
+            result = self.components.join_next() => result.and_then(|result| component_error(result, !self.shutdown.is_cancelled())),
+        };
+        let reason = if first_error.is_some() {
+            "component_failure"
+        } else {
+            "shutdown_requested"
+        };
+        tracing::info!(reason, "Broker shutdown started");
+        self.shutdown.cancel();
+        while let Some(result) = self.components.join_next().await {
+            let failure = component_error(result, false);
+            first_error = first_error.or(failure);
+        }
+        first_error.map_or(Ok(()), Err)
+    }
 }
 
 async fn run_managed_statistics(
@@ -643,29 +834,6 @@ async fn prepare_webhook(
         binding,
         WebhookSettings::default(),
     )?)
-}
-
-async fn supervise(
-    mut components: JoinSet<ComponentResult>,
-    shutdown: CancellationToken,
-) -> Result<(), ComponentError> {
-    let mut first_error = tokio::select! {
-        biased;
-        _ = shutdown.cancelled() => None,
-        result = components.join_next() => result.and_then(|result| component_error(result, !shutdown.is_cancelled())),
-    };
-    let reason = if first_error.is_some() {
-        "component_failure"
-    } else {
-        "shutdown_requested"
-    };
-    tracing::info!(reason, "Broker shutdown started");
-    shutdown.cancel();
-    while let Some(result) = components.join_next().await {
-        let failure = component_error(result, false);
-        first_error = first_error.or(failure);
-    }
-    first_error.map_or(Ok(()), Err)
 }
 
 fn component_error(

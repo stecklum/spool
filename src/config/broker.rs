@@ -52,8 +52,21 @@ pub(crate) struct TargetNetwork {
 
 impl TargetNetwork {
     pub(crate) fn from_env() -> Result<Self, ConfigError> {
-        let bind_addr = parse_bind_addr(read_env("SPOOL_BIND_ADDR")?.as_deref())?;
-        let allow_remote_bind = allow_remote_bind(read_env("SPOOL_ALLOW_REMOTE_BIND")?.as_deref())?;
+        Self::from_profile(false)
+    }
+
+    pub(crate) fn from_profile(local_defaults: bool) -> Result<Self, ConfigError> {
+        let explicit_bind = read_env("SPOOL_BIND_ADDR")?;
+        let explicit_remote = read_env("SPOOL_ALLOW_REMOTE_BIND")?;
+        let implicit_container_bind =
+            local_defaults && explicit_bind.is_none() && explicit_remote.is_none();
+        let bind_addr = if implicit_container_bind {
+            SocketAddr::from(([0, 0, 0, 0], 3000))
+        } else {
+            parse_bind_addr(explicit_bind.as_deref())?
+        };
+        let allow_remote_bind =
+            implicit_container_bind || allow_remote_bind(explicit_remote.as_deref())?;
         let database_path = database_path(read_env("SPOOL_BROKER_DB")?)?;
         let network = Self {
             bind_addr,

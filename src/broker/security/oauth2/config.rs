@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 use crate::broker::message::EntityName;
 
-use super::valid_external_id;
+use super::{parse_https_endpoint, valid_external_id};
 
 const MAX_CONFIG_BYTES: usize = 128 * 1024;
 const MAX_BINDINGS: usize = 256;
@@ -67,12 +67,12 @@ impl OAuth2Config {
             std::str::from_utf8(contents).map_err(|_| "OAuth2 configuration must be UTF-8")?,
         )
         .map_err(|_| "invalid OAuth2 TOML configuration")?;
-        let issuer = https_url(&raw.issuer)
+        let issuer = parse_https_endpoint(&raw.issuer)
             .ok_or("OAuth2 issuer must be an HTTPS URL without credentials or fragments")?;
         if issuer.query().is_some() {
             return Err("OAuth2 issuer must not contain a query");
         }
-        let jwks_url = https_url(&raw.jwks_url)
+        let jwks_url = parse_https_endpoint(&raw.jwks_url)
             .ok_or("OAuth2 JWKS URL must use HTTPS without credentials or fragments")?;
         if raw.audience.is_empty() || raw.audience.chars().any(char::is_control) {
             return Err("OAuth2 audience must be nonempty and contain no control characters");
@@ -122,23 +122,4 @@ impl OAuth2Config {
         config.jwks_url = endpoint;
         config
     }
-}
-
-fn https_url(value: &str) -> Option<Url> {
-    let (_, suffix) = value.split_once("://")?;
-    let authority = suffix.split(['/', '?', '#']).next()?;
-    if authority.is_empty()
-        || authority.contains('@')
-        || value.contains('\\')
-        || value.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return None;
-    }
-    let url = Url::parse(value).ok()?;
-    (url.scheme() == "https"
-        && url.has_host()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.fragment().is_none())
-    .then_some(url)
 }

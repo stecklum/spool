@@ -9,6 +9,6 @@ WHERE id IN (
       AND target_name = ?3
       AND subscription_name IS ?4
       AND state = 'available'
-      AND attempt_count >= 5
+      AND attempt_count >= retry_max_attempts
     LIMIT ?6
 );

@@ -21,7 +21,7 @@ use crate::broker::{
 use super::error::ApiError;
 
 const MAX_ENCODED_PAYLOAD: usize = MAX_PAYLOAD_BYTES.div_ceil(3) * 4;
-const MAX_CONSUMER_LIMIT: usize = 16;
+use crate::broker::limits::HTTP_BATCH_SIZE;
 const MAX_WAIT_MS: u64 = 30_000;
 
 #[derive(Deserialize, Serialize)]
@@ -91,6 +91,7 @@ pub(super) struct PublishRequest {
     correlation_id: Option<String>,
     deduplication_key: Option<String>,
     ttl_ms: Option<u64>,
+    scheduled_at_unix_ms: Option<i64>,
 }
 
 impl TryFrom<PublishRequest> for NewMessage {
@@ -116,6 +117,9 @@ impl TryFrom<PublishRequest> for NewMessage {
             NewMessage::try_new(target, subject, content_type, payload.into(), metadata)?;
         if let Some(ttl) = request.ttl_ms {
             message = message.with_ttl(MessageTtl::try_from(ttl)?);
+        }
+        if let Some(schedule) = request.scheduled_at_unix_ms {
+            message = message.with_schedule(schedule);
         }
         Ok(message)
     }
@@ -494,7 +498,7 @@ impl CompleteBatchRequest {
         self,
         namespace: &EntityName,
     ) -> Result<Vec<LeaseSettlement>, ApiError> {
-        if !(1..=MAX_CONSUMER_LIMIT).contains(&self.settlements.len()) {
+        if !(1..=HTTP_BATCH_SIZE).contains(&self.settlements.len()) {
             return Err(ApiError::InvalidRequest);
         }
         self.settlements
@@ -559,7 +563,7 @@ pub(super) struct DeadLetterResponse {
 }
 
 fn validate_consumer_limit(limit: usize) -> Result<(), ApiError> {
-    if !(1..=MAX_CONSUMER_LIMIT).contains(&limit) {
+    if !(1..=HTTP_BATCH_SIZE).contains(&limit) {
         return Err(ApiError::InvalidRequest);
     }
     Ok(())
@@ -579,6 +583,7 @@ pub(super) struct PruneRequest {
     after_message_id: String,
     scan_limit: usize,
     pub(super) dry_run: bool,
+    preview_token: Option<String>,
 }
 
 impl TryFrom<PruneRequest> for crate::broker::store::retention::PruneOptions {
@@ -596,6 +601,7 @@ impl TryFrom<PruneRequest> for crate::broker::store::retention::PruneOptions {
             after_message_id: cursor.parse().map_err(|_| ApiError::InvalidRequest)?,
             scan_limit: request.scan_limit,
             dry_run: request.dry_run,
+            preview_token: request.preview_token,
         })
     }
 }

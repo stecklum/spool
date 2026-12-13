@@ -34,8 +34,8 @@ impl SqliteMessageStore {
         self.publish_transaction(namespace, message, None)
     }
 
-    #[cfg(all(unix, feature = "experimental-amqp"))]
-    pub(in crate::broker) fn publish_with_amqp_receipt(
+    #[cfg(all(unix, feature = "amqp"))]
+    pub(super) fn publish_with_receipt(
         &mut self,
         identity: &crate::broker::security::authorization::ApplicationIdentity,
         message: NewMessage,
@@ -59,7 +59,7 @@ impl SqliteMessageStore {
             .map_err(StoreError::Publish)?;
         let outcome = publish_on(&tx, namespace, &message)?;
         if let Some((identity, receipt_id)) = receipt {
-            super::amqp_receipts::save(&tx, identity, message.target(), receipt_id, &outcome)?;
+            super::receipts::save(&tx, identity, message.target(), receipt_id, &outcome)?;
         }
         #[cfg(test)]
         checkpoint(CrashPoint::BeforePublishCommit);
@@ -88,7 +88,8 @@ impl SqliteMessageStore {
                     error @ (StoreError::NamespaceNotFound
                     | StoreError::TargetNotFound
                     | StoreError::NoMatchingSubscriptions
-                    | StoreError::DeduplicationConflict),
+                    | StoreError::DeduplicationConflict
+                    | StoreError::InvalidSchedule),
                 ) => {
                     savepoint.rollback().map_err(StoreError::Publish)?;
                     Err(error)
@@ -220,6 +221,7 @@ fn has_same_content(original: &NewMessage, incoming: &NewMessage) -> bool {
         && original.content_type() == incoming.content_type()
         && original.payload() == incoming.payload()
         && original.ttl() == incoming.ttl()
+        && original.scheduled_at_unix_ms() == incoming.scheduled_at_unix_ms()
         && original.metadata().headers() == incoming.metadata().headers()
         && original.metadata().correlation_id() == incoming.metadata().correlation_id()
 }
@@ -267,23 +269,30 @@ pub(super) fn insert_deliveries(
 ) -> Result<(), StoreError> {
     let id = message_id_to_sql(inserted.id)?;
     let mut statement = connection
-        .prepare(INSERT_DELIVERY)
+        .prepare_cached(INSERT_DELIVERY)
         .map_err(StoreError::Publish)?;
     #[cfg(test)]
     let mut first = true;
     for target in targets {
         let (kind, name, subscription) = super::delivery_target_params(target);
-        statement
+        let accepted_at_ms = super::system_time_to_unix_ms(inserted.accepted_at)?;
+        let offset =
+            super::delivery_pause::offset_at(connection, namespace, target, accepted_at_ms)?;
+        let inserted_count = statement
             .execute(params![
                 namespace.as_str(),
                 id,
                 kind,
                 name,
                 subscription,
-                inserted.accepted_at_unix_ms,
-                inserted.expires_at_unix_ms,
+                inserted.available_at_unix_ms - offset,
+                inserted.expires_at_unix_ms.map(|expiry| expiry - offset),
+                offset,
             ])
             .map_err(StoreError::Publish)?;
+        if inserted_count != 1 {
+            return Err(StoreError::invalid_stored_data("retry_policies", None));
+        }
         #[cfg(test)]
         if std::mem::take(&mut first) {
             checkpoint(CrashPoint::AfterFirstDeliveryInsert);

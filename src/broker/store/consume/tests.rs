@@ -22,6 +22,7 @@ use super::super::{
 use super::*;
 
 mod batch;
+mod history;
 mod ownership;
 mod retry;
 

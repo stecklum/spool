@@ -46,6 +46,25 @@ const KEY_B: &[u8] = include_bytes!("fixtures/key-b.pem");
 const PUBLIC_A: &[u8] = include_bytes!("fixtures/key-a-public.pem");
 const PUBLIC_B: &[u8] = include_bytes!("fixtures/key-b-public.pem");
 
+#[test]
+fn jwks_provider_validates_the_endpoint_before_fetching_keys() {
+    for endpoint in [
+        "http://issuer.example.test/keys",
+        "https://user@issuer.example.test/keys",
+        "https://issuer.example.test/keys#fragment",
+        "ftp://127.0.0.1/keys",
+    ] {
+        assert!(
+            matches!(
+                JwksProvider::new(Url::parse(endpoint).unwrap()),
+                Err(OAuth2Error::KeysUnavailable)
+            ),
+            "{endpoint}"
+        );
+    }
+    assert!(JwksProvider::new(Url::parse("https://issuer.example.test/keys").unwrap()).is_ok());
+}
+
 pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)

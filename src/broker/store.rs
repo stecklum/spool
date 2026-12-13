@@ -19,18 +19,24 @@ mod access;
 pub(crate) mod actor;
 pub(in crate::broker) use actor::AccessGuard;
 pub(in crate::broker) mod administration;
-mod amqp_receipts;
 mod api_keys;
 mod consume;
 #[cfg(test)]
 pub(super) mod crash_tests;
 mod dead_letters;
+pub(in crate::broker) mod delivery_pause;
+pub(in crate::broker) mod history;
+pub(super) mod inspect;
 mod migrations;
 mod namespaces;
+mod projection;
 mod publish;
+mod receipts;
 mod recovery;
 mod resources;
 pub(super) mod retention;
+pub(super) mod retry_policy;
+mod scope;
 pub(super) mod statistics;
 #[cfg(test)]
 mod tests;
@@ -55,6 +61,7 @@ pub(crate) enum StoreError {
         actual: String,
     },
     Migration(Error),
+    ExistingInstallationRequiresConfig,
     UnsupportedSchemaVersion {
         version: i64,
     },
@@ -80,11 +87,12 @@ pub(crate) enum StoreError {
     TargetNotFound,
     NoMatchingSubscriptions,
     DeduplicationConflict,
+    InvalidSchedule,
     Publish(Error),
     #[cfg(test)]
     PublishGroup(std::sync::Arc<StoreError>),
     Receive(Error),
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     DeliveryTooLarge,
     InvalidReceiveLimit,
     InvalidCompleteBatch,
@@ -99,7 +107,7 @@ pub(crate) enum StoreError {
     Complete(Error),
     Renew(Error),
     Abandon(Error),
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     Release(Error),
     Retry(RetryError),
     ReadDeadLetters(Error),
@@ -121,6 +129,32 @@ pub(crate) enum StoreError {
 }
 
 impl StoreError {
+    pub(super) fn diagnostic_reason(&self) -> Option<&'static str> {
+        use rusqlite::ErrorCode;
+
+        let reason = match self {
+            Self::InvalidStoredData { .. } | Self::EncodeHeaders(_) => "invalid_stored_data",
+            Self::ThreadStart(_) | Self::WorkerStopped | Self::WorkerPanicked | Self::Join(_) => {
+                "worker_unavailable"
+            }
+            Self::SystemTime(_) | Self::TimestampOutOfRange => "clock",
+            Self::GenerateApiKey(_) => "credential_generation",
+            error => match std::error::Error::source(error)?.downcast_ref::<rusqlite::Error>()? {
+                rusqlite::Error::SqliteFailure(code, _) => match code.code {
+                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => "sqlite_busy",
+                    ErrorCode::DiskFull => "disk_full",
+                    ErrorCode::SystemIoFailure | ErrorCode::CannotOpen | ErrorCode::ReadOnly => {
+                        "sqlite_io"
+                    }
+                    ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => "sqlite_corrupt",
+                    _ => "sqlite",
+                },
+                _ => "sqlite",
+            },
+        };
+        Some(reason)
+    }
+
     fn invalid_stored_data(field: &'static str, source: Option<MessageError>) -> Self {
         Self::InvalidStoredData { field, source }
     }
@@ -142,6 +176,10 @@ impl Display for StoreError {
             Self::JournalMode { actual } => {
                 write!(f, "SQLite store requires journal mode WAL, got {actual:?}")
             }
+            Self::ExistingInstallationRequiresConfig => write!(
+                f,
+                "existing database requires its authentication configuration (set SPOOL_AUTH_CONFIG)"
+            ),
             Self::Migration(error) => write!(f, "failed to migrate SQLite schema: {error}"),
             Self::UnsupportedSchemaVersion { version } => {
                 write!(f, "unsupported SQLite schema version {version}")
@@ -171,13 +209,14 @@ impl Display for StoreError {
             Self::NoMatchingSubscriptions => {
                 f.write_str("no subscription matches the message subject")
             }
+            Self::InvalidSchedule => write!(f, "schedule must be in the next 30 days"),
             Self::DeduplicationConflict => {
                 f.write_str("deduplication key already refers to different message content")
             }
             #[cfg(test)]
             Self::PublishGroup(error) => write!(f, "publish group failed: {error}"),
             Self::Publish(error) => write!(f, "failed to publish message in SQLite: {error}"),
-            #[cfg(all(unix, feature = "experimental-amqp"))]
+            #[cfg(all(unix, feature = "amqp"))]
             Self::DeliveryTooLarge => f.write_str("delivery exceeds the peer message size limit"),
             Self::Receive(error) => write!(f, "failed to reserve delivery in SQLite: {error}"),
             Self::Forbidden => f.write_str("consumer access is forbidden"),
@@ -198,7 +237,7 @@ impl Display for StoreError {
             Self::InvalidReceiveWait => f.write_str("receive wait must be at most 30 seconds"),
             Self::Complete(error) => write!(f, "failed to complete delivery in SQLite: {error}"),
             Self::Renew(error) => write!(f, "failed to renew delivery lease in SQLite: {error}"),
-            #[cfg(all(unix, feature = "experimental-amqp"))]
+            #[cfg(all(unix, feature = "amqp"))]
             Self::Release(error) => write!(f, "release delivery failed: {error}"),
             Self::Abandon(error) => {
                 write!(f, "failed to abandon delivery lease in SQLite: {error}")
@@ -231,7 +270,7 @@ impl Display for StoreError {
 impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            #[cfg(all(unix, feature = "experimental-amqp"))]
+            #[cfg(all(unix, feature = "amqp"))]
             Self::DeliveryTooLarge => None,
             Self::Open { source, .. } | Self::Configure { source, .. } => Some(source),
             Self::Migration(error) | Self::Insert(error) | Self::Read(error) => Some(error),
@@ -245,7 +284,7 @@ impl std::error::Error for StoreError {
             #[cfg(test)]
             Self::PublishGroup(error) => Some(error.as_ref()),
             Self::Publish(error) | Self::Receive(error) | Self::Complete(error) => Some(error),
-            #[cfg(all(unix, feature = "experimental-amqp"))]
+            #[cfg(all(unix, feature = "amqp"))]
             Self::Release(error) => Some(error),
             Self::Renew(error) | Self::Abandon(error) | Self::ReadDeadLetters(error) => Some(error),
             Self::Retry(error) => Some(error),
@@ -260,6 +299,7 @@ impl std::error::Error for StoreError {
             Self::ThreadStart(error) => Some(error),
             Self::Join(error) => Some(error),
             Self::JournalMode { .. }
+            | Self::ExistingInstallationRequiresConfig
             | Self::UnsupportedSchemaVersion { .. }
             | Self::ResourceAlreadyExists
             | Self::NamespaceAlreadyExists
@@ -273,6 +313,7 @@ impl std::error::Error for StoreError {
             | Self::TargetNotFound
             | Self::NoMatchingSubscriptions
             | Self::DeduplicationConflict
+            | Self::InvalidSchedule
             | Self::InvalidDeadLetterLimit
             | Self::Forbidden
             | Self::InvalidReceiveLimit
@@ -302,6 +343,7 @@ struct RawStoredMessage {
     deduplication_key: Option<String>,
     accepted_at_unix_ms: i64,
     ttl_ms: Option<i64>,
+    scheduled_at_unix_ms: Option<i64>,
     expires_at_unix_ms: Option<i64>,
 }
 
@@ -319,6 +361,7 @@ impl RawStoredMessage {
             deduplication_key: row.get("deduplication_key")?,
             accepted_at_unix_ms: row.get("accepted_at_unix_ms")?,
             ttl_ms: row.get("ttl_ms")?,
+            scheduled_at_unix_ms: row.get("scheduled_at_unix_ms")?,
             expires_at_unix_ms: row.get("expires_at_unix_ms")?,
         })
     }
@@ -361,6 +404,12 @@ impl TryFrom<RawStoredMessage> for StoredMessage {
             NewMessage::try_new(target, subject, content_type, raw.payload.into(), metadata)
                 .map_err(|error| StoreError::invalid_stored_data("payload", Some(error)))?;
 
+        let available_at = initial_availability(raw.accepted_at_unix_ms, raw.scheduled_at_unix_ms)
+            .map_err(|_| StoreError::invalid_stored_data("scheduled_at_unix_ms", None))?;
+        if let Some(schedule) = raw.scheduled_at_unix_ms {
+            message = message.with_schedule(schedule);
+        }
+
         match (raw.ttl_ms, raw.expires_at_unix_ms) {
             (None, None) => {}
             (Some(ttl_ms), Some(expires_at)) => {
@@ -368,7 +417,7 @@ impl TryFrom<RawStoredMessage> for StoredMessage {
                     .map_err(|_| MessageError::InvalidTtl)
                     .and_then(MessageTtl::try_from)
                     .map_err(|error| StoreError::invalid_stored_data("ttl_ms", Some(error)))?;
-                if raw.accepted_at_unix_ms.checked_add(ttl_ms) != Some(expires_at) {
+                if available_at.checked_add(ttl_ms) != Some(expires_at) {
                     return Err(StoreError::invalid_stored_data("expires_at_unix_ms", None));
                 }
                 message = message.with_ttl(ttl);
@@ -422,16 +471,17 @@ fn delivery_target_params(target: &DeliveryTarget) -> (&'static str, &str, Optio
 pub(crate) struct SqliteMessageStore {
     connection: Connection,
     metrics: super::metrics::BrokerMetrics,
+    retention_enabled: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
-pub(super) struct ReceiveBatchResult {
-    pub deliveries: Vec<LeasedDelivery>,
+pub(super) struct ReceiveBatchResult<T = LeasedDelivery> {
+    pub deliveries: Vec<T>,
     pub next_wakeup_at_unix_ms: Option<i64>,
     // The target needs another storage command before it can be considered empty.
     pub continue_recovery: bool,
 }
 
-impl std::fmt::Debug for ReceiveBatchResult {
+impl<T> std::fmt::Debug for ReceiveBatchResult<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReceiveBatchResult")
             .field("delivery_count", &self.deliveries.len())
@@ -443,6 +493,10 @@ impl std::fmt::Debug for ReceiveBatchResult {
 
 impl SqliteMessageStore {
     pub(crate) fn open(path: &Path) -> Result<Self, StoreError> {
+        Self::open_profile(path, false)
+    }
+
+    pub(super) fn open_profile(path: &Path, local_defaults: bool) -> Result<Self, StoreError> {
         let mut connection = Connection::open(path).map_err(|source| StoreError::Open {
             path: path.to_path_buf(),
             source,
@@ -454,6 +508,10 @@ impl SqliteMessageStore {
                 setting: "busy_timeout",
                 source,
             })?;
+
+        if local_defaults {
+            migrations::check_local_profile(&connection)?;
+        }
 
         let mode: String = connection
             .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
@@ -480,7 +538,7 @@ impl SqliteMessageStore {
                 source,
             })?;
 
-        migrations::migrate(&mut connection)?;
+        migrations::migrate(&mut connection, local_defaults)?;
 
         let metrics = super::metrics::BrokerMetrics::new(&super::metrics::meter());
         for reason in ["ttl_expired", "max_attempts"] {
@@ -488,7 +546,11 @@ impl SqliteMessageStore {
                 .dead_lettered
                 .add(0, &[opentelemetry::KeyValue::new("reason", reason)]);
         }
+        let retention_enabled =
+            std::sync::atomic::AtomicU64::new(retention::automatic::enabled_count(&connection)?)
+                .into();
         Ok(Self {
+            retention_enabled,
             connection,
             metrics,
         })
@@ -525,10 +587,22 @@ impl SqliteMessageStore {
     }
 }
 
+const MAX_SCHEDULE_AHEAD_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+fn initial_availability(accepted: i64, schedule: Option<i64>) -> Result<i64, StoreError> {
+    match schedule {
+        Some(time) if time <= accepted || time.saturating_sub(accepted) > MAX_SCHEDULE_AHEAD_MS => {
+            Err(StoreError::InvalidSchedule)
+        }
+        Some(time) => Ok(time),
+        None => Ok(accepted),
+    }
+}
+
 struct InsertedMessage {
     id: MessageId,
     accepted_at: SystemTime,
-    accepted_at_unix_ms: i64,
+    available_at_unix_ms: i64,
     expires_at_unix_ms: Option<i64>,
 }
 
@@ -537,20 +611,35 @@ fn insert_message_on(
     namespace: &EntityName,
     message: &NewMessage,
 ) -> Result<InsertedMessage, StoreError> {
-    let accepted_at_unix_ms = system_time_to_unix_ms(SystemTime::now())?;
+    insert_message_at(connection, namespace, message, SystemTime::now())
+}
+
+fn insert_message_at(
+    connection: &Connection,
+    namespace: &EntityName,
+    message: &NewMessage,
+    now: SystemTime,
+) -> Result<InsertedMessage, StoreError> {
+    let accepted_at_unix_ms = system_time_to_unix_ms(now)?;
     let accepted_at = unix_ms_to_system_time(accepted_at_unix_ms)?;
     let ttl_ms = message
         .ttl()
         .map(|ttl| i64::try_from(ttl.as_millis()))
         .transpose()
         .map_err(|_| StoreError::TimestampOutOfRange)?;
-    let expires_at_unix_ms = ttl_ms
-        .map(|ttl| {
-            accepted_at_unix_ms
-                .checked_add(ttl)
-                .ok_or(StoreError::TimestampOutOfRange)
-        })
-        .transpose()?;
+    let schedule = message.scheduled_at_unix_ms();
+    let available_at_unix_ms = initial_availability(accepted_at_unix_ms, schedule)?;
+    let expiration = |start: i64| {
+        ttl_ms
+            .map(|ttl| {
+                start
+                    .checked_add(ttl)
+                    .ok_or(StoreError::TimestampOutOfRange)
+            })
+            .transpose()
+    };
+    let acceptance_expires_at = expiration(accepted_at_unix_ms)?;
+    let expires_at_unix_ms = expiration(available_at_unix_ms)?;
     let payload: &[u8] = message.payload().as_ref();
     let metadata = message.metadata();
     let header_entries: Vec<_> = metadata.headers().values().iter().collect();
@@ -570,7 +659,8 @@ fn insert_message_on(
                 metadata.deduplication_key().as_deref(),
                 accepted_at_unix_ms,
                 ttl_ms,
-                expires_at_unix_ms,
+                acceptance_expires_at,
+                schedule,
             ],
         )
         .map_err(StoreError::Insert)?;
@@ -579,7 +669,7 @@ fn insert_message_on(
     Ok(InsertedMessage {
         id,
         accepted_at,
-        accepted_at_unix_ms,
+        available_at_unix_ms,
         expires_at_unix_ms,
     })
 }

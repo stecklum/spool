@@ -10,6 +10,7 @@ use axum::{
 use serde::Serialize;
 
 use crate::broker::{
+    access::authentication::AuthenticationError,
     message::MessageError,
     resource::ResourceError,
     security::{authorization::AuthorizationError, rate_limit::RateLimitError},
@@ -25,6 +26,10 @@ pub(in crate::broker) enum ApiError {
     BrokerUnavailable,
     ConsumerCapacityExhausted,
     DeduplicationConflict,
+    HistoryNotFound,
+    RetryConflict,
+    RetentionConflict,
+    RetentionPreviewConflict,
     Forbidden,
     IdentityProviderUnavailable,
     Internal,
@@ -32,6 +37,7 @@ pub(in crate::broker) enum ApiError {
     InvalidLeaseToken,
     InvalidPayloadEncoding,
     InvalidRequest,
+    InvalidSchedule,
     LeaseLost,
     NamespaceAlreadyExists,
     NamespaceNotFound,
@@ -87,6 +93,26 @@ impl ApiError {
                 "consumer_capacity_exhausted",
                 "All consumer request slots are in use.",
             ),
+            Self::RetentionPreviewConflict => (
+                StatusCode::CONFLICT,
+                "retention_preview_conflict",
+                "The deletion set changed. Run a new preview.",
+            ),
+            Self::HistoryNotFound => (
+                StatusCode::NOT_FOUND,
+                "history_not_found",
+                "The message or delivery does not exist in this namespace.",
+            ),
+            Self::RetryConflict => (
+                StatusCode::CONFLICT,
+                "retry_revision_conflict",
+                "The retry policy changed. Read the current revision and retry.",
+            ),
+            Self::RetentionConflict => (
+                StatusCode::CONFLICT,
+                "retention_revision_conflict",
+                "The retention policy changed. Read the current revision and retry.",
+            ),
             Self::DeduplicationConflict => (
                 StatusCode::CONFLICT,
                 "deduplication_conflict",
@@ -116,6 +142,11 @@ impl ApiError {
                 StatusCode::BAD_REQUEST,
                 "invalid_payload_encoding",
                 "The payload must be standard Base64 with padding.",
+            ),
+            Self::InvalidSchedule => (
+                StatusCode::BAD_REQUEST,
+                "invalid_schedule",
+                "Schedule a new message for a time in the next 30 days.",
             ),
             Self::InvalidRequest => (
                 StatusCode::BAD_REQUEST,
@@ -270,6 +301,18 @@ impl From<RateLimitError> for ApiError {
     }
 }
 
+impl From<AuthenticationError> for ApiError {
+    fn from(error: AuthenticationError) -> Self {
+        match error {
+            AuthenticationError::Unauthorized => Self::Unauthorized,
+            AuthenticationError::Forbidden => Self::Forbidden,
+            AuthenticationError::InvalidAccessToken => Self::InvalidAccessToken,
+            AuthenticationError::IdentityProviderUnavailable => Self::IdentityProviderUnavailable,
+            AuthenticationError::Storage(error) => error.into(),
+        }
+    }
+}
+
 impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
         match error {
@@ -280,6 +323,7 @@ impl From<StoreError> for ApiError {
             StoreError::TopicNotFound => Self::TopicNotFound,
             StoreError::ResourceAlreadyExists => Self::ResourceAlreadyExists,
             StoreError::DeduplicationConflict => Self::DeduplicationConflict,
+            StoreError::InvalidSchedule => Self::InvalidSchedule,
             StoreError::NoMatchingSubscriptions => Self::NoMatchingSubscriptions,
             StoreError::Forbidden => Self::Forbidden,
             StoreError::AccessChanged => Self::AccessChanged,
@@ -292,34 +336,8 @@ impl From<StoreError> for ApiError {
             | StoreError::InvalidDeadLetterLimit
             | StoreError::InvalidPageLimit
             | StoreError::InvalidApiKeyLifetime => Self::InvalidRequest,
-            StoreError::WorkerStopped | StoreError::WorkerPanicked => {
-                tracing::error!(
-                    category = "storage_worker_unavailable",
-                    "Broker storage operation failed"
-                );
-                Self::BrokerUnavailable
-            }
-            error => {
-                let category = match error {
-                    StoreError::Publish(_) => "publish",
-                    StoreError::Receive(_) => "receive",
-                    StoreError::ReadLeaseScope(_) => "read_lease_scope",
-                    StoreError::Complete(_) => "complete",
-                    StoreError::Renew(_) => "renew",
-                    StoreError::Prune(_) => "retention",
-                    StoreError::Abandon(_) => "abandon",
-                    StoreError::ReadDeadLetters(_) => "read_dead_letters",
-                    StoreError::ReadApiKey(_) => "read_api_key",
-                    StoreError::InsertApiKey(_) | StoreError::GenerateApiKey(_) => "issue_api_key",
-                    StoreError::RevokeApiKey(_) => "revoke_api_key",
-                    StoreError::ReadNamespace(_) | StoreError::WriteNamespace(_) => "namespace",
-                    StoreError::ReadResource(_) | StoreError::WriteResource(_) => "resource",
-                    StoreError::InvalidStoredData { .. } => "invalid_stored_data",
-                    _ => "storage_operation",
-                };
-                tracing::error!(category, "Broker storage operation failed");
-                Self::Internal
-            }
+            StoreError::WorkerStopped | StoreError::WorkerPanicked => Self::BrokerUnavailable,
+            _ => Self::Internal,
         }
     }
 }

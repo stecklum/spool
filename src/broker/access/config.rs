@@ -41,6 +41,28 @@ fn amqp_bind_addr() -> SocketAddr {
 }
 
 impl AccessConfig {
+    #[cfg(unix)]
+    pub(crate) fn local(socket: PathBuf, uid: u32) -> Result<Self, AccessError> {
+        let config = Self {
+            version: 1,
+            data: DataConfig {
+                api_keys: ApiKeyConfig {
+                    enabled: true,
+                    max_ttl: Duration::from_secs(24 * 60 * 60),
+                },
+                oauth2: None,
+            },
+            management: None,
+            control: ControlConfig {
+                socket,
+                allowed_uids: vec![uid],
+            },
+            amqp: None,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
     pub(crate) fn from_env() -> Result<Option<Self>, AccessError> {
         std::env::var_os("SPOOL_AUTH_CONFIG")
             .map(|path| Self::load(Path::new(&path)))
@@ -114,7 +136,7 @@ impl AccessConfig {
                     "AMQP requires a nonzero port and absolute TLS certificate and key paths",
                 ));
             }
-            if !cfg!(all(unix, feature = "experimental-amqp")) {
+            if !cfg!(all(unix, feature = "amqp")) {
                 return Err(AccessError::Invalid(
                     "AMQP support is not available in this build",
                 ));
@@ -274,17 +296,8 @@ fn https_url<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Url, D::Error
 }
 
 fn parse_https(input: &str) -> Option<Url> {
-    let raw = input.strip_prefix("https://")?;
-    let authority = raw.split(['/', '?', '#']).next()?;
-    if authority.is_empty()
-        || authority.contains('@')
-        || input.contains('\\')
-        || input.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return None;
-    }
-    let url = Url::parse(input).ok()?;
-    (url.host().is_some() && url.fragment().is_none()).then_some(url)
+    input.strip_prefix("https://")?;
+    crate::broker::security::oauth2::parse_https_endpoint(input)
 }
 
 fn duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
@@ -349,7 +362,7 @@ tls_cert_file = "/etc/spool/tls/fullchain.pem"
 tls_key_file = "/run/secrets/spool-amqp-key.pem"
 "#
         );
-        if cfg!(all(unix, feature = "experimental-amqp")) {
+        if cfg!(all(unix, feature = "amqp")) {
             let amqp = AccessConfig::parse(config.as_bytes())
                 .unwrap()
                 .amqp

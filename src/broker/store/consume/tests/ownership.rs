@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::broker::{
-    retry::MAX_ATTEMPTS,
+    retry::RetryPolicy,
     security::{ApiKey, ApiKeyIdentity, Principal, authorization::AuthorizationPolicy},
 };
 
@@ -61,7 +61,7 @@ fn delivery_ownership_is_preserved_and_cleared_across_transitions() {
     ]
     .map(|body| publish_queue_at(&mut store, &ns, &target, body, 90_000));
     store.connection.execute(
-        "UPDATE messages SET accepted_at_unix_ms = 90000, ttl_ms = 15000, expires_at_unix_ms = 105000 WHERE id = ?1",
+        "UPDATE messages SET accepted_at_unix_ms = 90000, ttl_ms = 15000, acceptance_expires_at_unix_ms = 105000 WHERE id = ?1",
         [message_id_to_sql(jobs[3].1).unwrap()],
     ).unwrap();
     store
@@ -69,7 +69,7 @@ fn delivery_ownership_is_preserved_and_cleared_across_transitions() {
         .execute(
             "UPDATE deliveries SET attempt_count = ?1 WHERE id = ?2",
             params![
-                MAX_ATTEMPTS as i64 - 1,
+                i64::from(RetryPolicy::default().max_attempts()) - 1,
                 delivery_id_to_sql(jobs[4].0).unwrap()
             ],
         )
@@ -90,7 +90,7 @@ fn delivery_ownership_is_preserved_and_cleared_across_transitions() {
         assert!(tokens.insert(*entry.lease().token().as_bytes()));
     }
     let token = |i: usize| batch.deliveries[i].lease().token();
-    #[cfg(all(unix, feature = "experimental-amqp"))]
+    #[cfg(all(unix, feature = "amqp"))]
     {
         let owned_by_a = LeaseSettlement::new(ns.clone(), jobs[0].0, token(0));
         let ttl_due = LeaseSettlement::new(ns.clone(), jobs[3].0, token(3));

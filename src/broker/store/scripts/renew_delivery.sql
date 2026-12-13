@@ -2,12 +2,7 @@ UPDATE deliveries
 SET lease_expires_at_unix_ms = MIN(
     MAX(lease_expires_at_unix_ms, ?1),
     COALESCE(
-        (
-            SELECT m.expires_at_unix_ms
-            FROM messages AS m
-            WHERE m.id = deliveries.message_id
-              AND m.namespace = deliveries.namespace
-        ),
+        MIN(message_expires_at_unix_ms, 9223372036854775807 - ?6) + ?6,
         9223372036854775807
     )
 )
