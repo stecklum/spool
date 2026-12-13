@@ -1,6 +1,6 @@
 [package]
 name = "spool"
-version = "1.0.0-rc.5"
+version = "1.0.1-rc.2"
 edition = "2024"
 default-run = "spool"
 license = "MIT"
@@ -8,7 +8,7 @@ repository = "https://github.com/stecklum/spool"
 description = "Persistent message broker for queues and topic subscriptions."
 
 [features]
-experimental-amqp = [
+amqp = [
     "dep:ntex-amqp",
     "dep:ntex-bytes",
     "dep:ntex-io",
@@ -54,7 +54,7 @@ uuid = { version = "1", features = ["v4"] }
 base64 = "0.23.1"
 getrandom = "0.4.3"
 sha2 = "0.10.9"
-jsonwebtoken = { version = "12.0", features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "11.1", features = ["aws_lc_rs"] }
 argon2 = "0.6.0"
 
 [target.'cfg(unix)'.dependencies]
