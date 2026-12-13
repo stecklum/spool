@@ -8,7 +8,7 @@ import { useLoad } from './hooks/useLoad'
 import type { Session } from './api/contracts'
 import { hasRole } from './auth/permissions'
 import { Button, Notice, ReauthenticateLink } from './components'
-import { ConfirmLocalPassword, LocalSignIn, StarterQueue } from './features/setup/LocalSetup'
+import { LocalConfirmation, LocalSignIn, StarterQueue } from './features/setup/LocalSetup'
 import { Dashboard } from './features/overview/Dashboard'
 import { DeadLetters } from './features/messages/DeadLetters'
 import { Resources } from './features/resources/Resources'
@@ -86,7 +86,7 @@ function Overview({ refresh }: { refresh: () => void }) {
   return <Dashboard live={live} />
 }
 
-function SignInResult({ success }: { success: boolean }) {
+function SignInResult({ success, assurance }: { success: boolean; assurance?: boolean }) {
   useEffect(() => {
     if (!success || typeof BroadcastChannel === 'undefined') return
     const channel = new BroadcastChannel(sessionChannel)
@@ -97,6 +97,7 @@ function SignInResult({ success }: { success: boolean }) {
     <Brand />
     <h1>{success ? 'Security confirmation complete' : 'Sign-in could not be completed'}</h1>
     <p>{success ? 'Return to your original console tab to continue. You can close this tab.'
+      : assurance ? 'Your identity provider did not confirm a recent sign-in with the required authentication method. Ask your operator to check the MFA policy and ID token claims (auth_time, acr and amr). Return to your original tab to keep your draft.'
       : 'Return to the console and try again. If you opened this tab to confirm a change, return to your original tab.'}</p>
     <a className="button secondary" href="/admin/">Open console</a>
   </section></main>
@@ -109,7 +110,6 @@ function Console({ session, refresh, sessionError }: {
   const [error, setError] = useState('')
   const [menuOpen, setMenuOpen] = useState(false)
   const [signingOut, setSigningOut] = useState(false)
-  const [confirming, setConfirming] = useState(false)
   const main = useRef<HTMLElement>(null)
   const menuToggle = useRef<HTMLButtonElement>(null)
   useEffect(() => {
@@ -148,6 +148,9 @@ function Console({ session, refresh, sessionError }: {
   const params = new URLSearchParams(search)
   const active = visible.flatMap(section => section.links).find(link => link.id === route) ?? visible[0].links[0]
   const page = active.id
+  const confirmationAction = session.local
+    ? <LocalConfirmation csrf={session.csrf} refresh={refresh} />
+    : <ReauthenticateLink />
   const auth = session
   async function signOut() {
     setSigningOut(true)
@@ -189,10 +192,6 @@ function Console({ session, refresh, sessionError }: {
       <header className="topbar"><active.icon size={16} aria-hidden /><strong>{active.name}</strong></header>
       <main ref={main} id="main-content" className="content" tabIndex={-1}>
         <Notice message={error || (sessionError && 'Could not verify the session. The console will retry.')} />
-        {session.managedPolicy && session.role === 'admin' && (session.local
-          ? <Button variant="ghost" onClick={() => setConfirming(true)}>Confirm password for security changes</Button>
-          : <ReauthenticateLink />)}
-        {confirming && <ConfirmLocalPassword csrf={session.csrf} close={() => setConfirming(false)} refresh={refresh} />}
         {page === 'overview' && <Overview refresh={refresh} />}
         {page === 'namespaces' && <Resources key={page} kind="namespace" auth={auth} params={params} />}
         {page === 'queues' && <Resources key={page} kind="queue" auth={auth} params={params} />}
@@ -201,8 +200,8 @@ function Console({ session, refresh, sessionError }: {
         {page === 'dead-letters' && <DeadLetters key={params.toString()} auth={auth} params={params} />}
         {page === 'diagnostics' && <TelemetryView key={params.toString()} params={params} />}
         {page === 'retention' && <RetentionView auth={auth} />}
-        {page === 'configuration' && <ConfigurationView auth={auth} managedPolicy={session.managedPolicy} federated={session.managedPolicy && !session.local} />}
-        {page === 'access' && <AccessView auth={auth} managedPolicy={session.managedPolicy} canIssueKeys={session.canIssueKeys}
+        {page === 'configuration' && <ConfigurationView auth={auth} managedPolicy={session.managedPolicy} confirmationAction={confirmationAction} />}
+        {page === 'access' && <AccessView auth={auth} confirmationAction={confirmationAction} managedPolicy={session.managedPolicy} canIssueKeys={session.canIssueKeys}
           keyTtlSeconds={session.keyTtlSeconds} local={session.local} />}
         {page === 'audit' && <AuditView />}
       </main>
@@ -215,11 +214,11 @@ function App() {
   const [starter, setStarter] = useState(false)
   const session = identity.data
   const authResult = new URLSearchParams(window.location.search).get('auth')
-  if (authResult === 'failed') return <SignInResult success={false} />
+  if (authResult === 'failed' || authResult === 'assurance') return <SignInResult success={false} assurance={authResult === 'assurance'} />
   if (authResult === 'renewed' && !identity.loading) return <SignInResult success={session?.signedIn === true} />
   if (session?.signedIn && session.local && starter) {
     return <main className="sign-in"><section className="panel sign-in-card setup-card">
-      <Brand /><StarterQueue csrf={session.csrf} finish={destination => {
+      <Brand /><StarterQueue refresh={identity.refresh} csrf={session.csrf} finish={destination => {
         window.location.hash = destination === 'access' ? 'access' : 'queues?namespace=default'
         setStarter(false)
       }} />

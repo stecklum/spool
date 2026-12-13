@@ -113,17 +113,22 @@ curl -fsS "$base/deliveries/$DELIVERY_ID/complete" \\
   -H 'Content-Type: application/json' \\
   -d "{\\"leaseToken\\":\\"$LEASE_TOKEN\\"}"`
 
-export function StarterQueue({ csrf, finish }: { csrf: string; finish: (destination?: 'access') => void }) {
+export function StarterQueue({ csrf, refresh, finish }: { csrf: string; refresh: () => void; finish: (destination?: 'access') => void }) {
   const [issued, setIssued] = useState<{ apiKey: string }>()
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [challengedSession, setChallengedSession] = useState<string>()
   const [checkKeys, setCheckKeys] = useState(false)
   async function issue() {
     if (busy) return
-    setBusy(true); setError('')
+    setBusy(true); setError(''); setChallengedSession(undefined)
     try {
       setIssued(await request('/keys', 'POST', { namespace: 'default', application: 'starter' }, csrf))
     } catch (failure) {
+      if (failure instanceof ApiError && failure.code === 'reauthentication_required') {
+        setChallengedSession(csrf)
+        return
+      }
       const confirmedRejection = failure instanceof ApiError
         && failure.status >= 400 && failure.status < 500 && failure.status !== 408
       setCheckKeys(!confirmedRejection)
@@ -137,6 +142,7 @@ export function StarterQueue({ csrf, finish }: { csrf: string; finish: (destinat
     <h1>Connect to your first queue</h1>
     <p>Send and receive messages on <code>default/jobs</code> at <code>http://127.0.0.1:3000</code>.</p>
     <Notice message={error} />
+    {challengedSession === csrf && <LocalConfirmation csrf={csrf} refresh={refresh} />}
     {issued ? <>
       <p>Save the key now. It is shown once and expires in 24 hours.</p>
       <Field label="Application API key"><textarea className="code-input" readOnly rows={2} value={issued.apiKey} /></Field>
@@ -155,7 +161,15 @@ export function StarterQueue({ csrf, finish }: { csrf: string; finish: (destinat
   </>
 }
 
-export function ConfirmLocalPassword({ csrf, close, refresh }: { csrf: string; close: () => void; refresh: () => void }) {
+export function LocalConfirmation({ csrf, refresh }: { csrf: string; refresh: () => void }) {
+  const [confirming, setConfirming] = useState(false)
+  return <>
+    <Button onClick={() => setConfirming(true)}>Confirm admin password</Button>
+    {confirming && <ConfirmLocalPassword csrf={csrf} close={() => setConfirming(false)} refresh={refresh} />}
+  </>
+}
+
+function ConfirmLocalPassword({ csrf, close, refresh }: { csrf: string; close: () => void; refresh: () => void }) {
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')

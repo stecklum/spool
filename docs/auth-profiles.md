@@ -188,7 +188,19 @@ Apply the policy on the control socket. Sign in at `https://spool-ops.example.ne
 
 A namespace-scoped console role sees the resources and delivery information in its assigned namespaces. Broker-wide telemetry and diagnostics require a broker-scoped role. Use the socket to change console grants. Publishing a new policy revision ends existing console sessions and live streams, so operators sign in again under the new grants.
 
-The data origin rejects a management token. The management origin rejects a data token. The queue provisioner receives 403 on a topic list request because its grant covers only queues. Use the local control socket to provision namespaces and issue application keys. Console requests use cookies on `/admin/`. Sign in normally to view the console. Before issuing or revoking a key, or applying or restoring configuration, use **Sign in again for security changes** to provide fresh MFA evidence for the same account. If the broker cannot refresh the public keys needed to authenticate a token, the affected JWT request returns 503. Readiness tracks the applied policy and database health. The local socket remains available to apply a policy that removes a binding.
+The data origin rejects a management token. The management origin rejects a data token. The queue provisioner receives 403 on a topic list request because its grant covers only queues. Use the local control socket to provision namespaces and issue application keys. Console requests use cookies on `/admin/`. Sign in normally to view the console. If the broker cannot refresh the public keys needed to authenticate a token, the affected JWT request returns 503. Readiness tracks the applied policy and database health. The local socket remains available to apply a policy that removes a binding.
+
+## Console confirmation
+
+Issuing or revoking a key and applying or restoring configuration require recent evidence in the signed ID token. SPOOL uses the original sign-in if it already meets the configured authentication class and includes an `auth_time` within `privileged_max_auth_age` (at most five minutes). Otherwise, the action pauses. Follow the link in its dialog and sign in with the same account. SPOOL requests `prompt=login`, `max_age=0` and the configured `acr_values`. Submit the change again in the original tab once the prompt disappears.
+
+For Auth0 tenants requiring general MFA, set this value in the existing `[management.oidc]` section and configure an [Auth0 post-login Action](https://auth0.com/docs/secure/multi-factor-authentication/step-up-authentication/configure-step-up-authentication-for-web-apps) to challenge the console client for that value. Disable remembered-browser bypass for the challenge.
+
+```toml
+privileged_acr = "http://schemas.openid.net/pape/policies/2007/06/multi-factor"
+```
+
+Only this value allows an `amr` array containing `mfa` as an alternative to an exact `acr` match. Keep a specific class such as WebAuthn if your policy requires it. The provider must then return that exact `acr`. If confirmation fails after a successful provider login, check the broker warning for claim presence and verify the provider policy and authentication time. Never share tokens or authorization codes.
 
 ## Local policy changes and recovery
 

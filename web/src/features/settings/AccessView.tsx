@@ -1,6 +1,6 @@
-import { useState, type FormEvent } from 'react'
+import { type ReactNode, useState, type FormEvent } from 'react'
 import { Plus } from 'lucide-react'
-import { Button, Empty, Field, Modal, Notice, Refresh, Status, Next, ReauthenticateLink } from '../../components'
+import { Button, Empty, Field, Modal, Notice, Refresh, Status, Next } from '../../components'
 import type { Page, Auth, ApiKey, Role } from '../../api/contracts'
 import { canAccess, namespacesWithRole } from '../../auth/permissions'
 import { useLoad } from '../../hooks/useLoad'
@@ -19,8 +19,8 @@ function keyLifetime(seconds: number) {
   return new Intl.NumberFormat('en', { style: 'unit', unit, unitDisplay: 'long' }).format(seconds / scale)
 }
 
-export function AccessView({ auth, managedPolicy, canIssueKeys, keyTtlSeconds, local }: {
-  auth: Auth; managedPolicy: boolean; canIssueKeys: boolean; keyTtlSeconds?: number | null; local?: boolean
+export function AccessView({ auth, managedPolicy, confirmationAction, canIssueKeys, keyTtlSeconds, local }: {
+  auth: Auth; managedPolicy: boolean; confirmationAction: ReactNode; canIssueKeys: boolean; keyTtlSeconds?: number | null; local?: boolean
 }) {
   const [namespace, setNamespace] = useState(local ? 'default' : '')
   const [after, setAfter] = useState<string>()
@@ -31,7 +31,10 @@ export function AccessView({ auth, managedPolicy, canIssueKeys, keyTtlSeconds, l
   const [key, setKey] = useState<ApiKey>()
   const [issued, setIssued] = useState<Issued>()
   const [error, setError] = useState('')
-  const [needsSignIn, setNeedsSignIn] = useState(false)
+  const [challengedSession, setChallengedSession] = useState<string>()
+  const challenge = challengedSession === auth.csrf
+    ? <><Notice message="Sign in again before making this change." />{confirmationAction}</>
+    : null
   const [busy, setBusy] = useState(false)
   const brokerAdmin = canAccess(auth, 'admin')
   const adminNamespaces = namespacesWithRole(auth, 'admin')
@@ -41,13 +44,13 @@ export function AccessView({ auth, managedPolicy, canIssueKeys, keyTtlSeconds, l
   useRefreshInterval(keys.refresh, 15_000, canManageKeys && !action)
   const namespaces = useLoad<Page<{ name: string }>>(brokerAdmin ? '/resources?kind=namespace' : null)
   function open(next: NonNullable<typeof action>) {
-    setError(''); setNeedsSignIn(false); setIssued(undefined); setAction(next)
+    setError(''); setChallengedSession(undefined); setIssued(undefined); setAction(next)
   }
   function close() { setError(''); setAction(undefined); setIssued(undefined) }
   async function submit(event: FormEvent) {
     event.preventDefault()
     if (busy || !action) return
-    setBusy(true); setError(''); setNeedsSignIn(false)
+    setBusy(true); setError(''); setChallengedSession(undefined)
     try {
       if (action === 'issue') {
         setIssued(await request<Issued>('/keys', 'POST', { namespace, application }, auth.csrf))
@@ -60,8 +63,8 @@ export function AccessView({ auth, managedPolicy, canIssueKeys, keyTtlSeconds, l
         close(); roles.refresh()
       }
     } catch (failure) {
-      setError((failure as Error).message)
-      setNeedsSignIn(failure instanceof ApiError && failure.code === 'reauthentication_required')
+      if (failure instanceof ApiError && failure.code === 'reauthentication_required') setChallengedSession(auth.csrf)
+      else setError((failure as Error).message)
     }
     finally { setBusy(false) }
   }
@@ -104,7 +107,7 @@ export function AccessView({ auth, managedPolicy, canIssueKeys, keyTtlSeconds, l
     </section>}
     {action && <Modal title={action === 'issue' ? 'Issue API key' : action === 'revoke' ? 'Revoke API key' : action === 'remove' ? 'Remove console role' : 'Assign console role'} close={close} busy={busy}>
       <Notice message={error} />
-      {needsSignIn && managedPolicy && !local && <ReauthenticateLink />}
+      {challenge}
       {action === 'issue' && issued ? <div className="stack"><p>Save this credential now. It is shown once.</p>
         <p>Key ID <code>{issued.keyId}</code>{issued.expiresAtMs != null && ` · Expires ${timestamp(issued.expiresAtMs)}`}</p>
         <div className="field"><label htmlFor="issued-api-key">API key</label>
