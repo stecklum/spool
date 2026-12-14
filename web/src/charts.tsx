@@ -7,9 +7,10 @@ import type { TooltipComponentFormatterCallbackParams } from 'echarts'
 import type { Point } from './api/contracts'
 import { number, timestamp } from './formatting'
 import type { Series } from './series'
+import { useTheme } from './theme'
 
 echarts.use([BarChart, LineChart, AriaComponent, GridComponent, TooltipComponent, CanvasRenderer])
-const colors = ['#007f70', '#4158bf', '#a76216', '#a83555', '#486474']
+const seriesColor = (index: number) => `--series-${index + 1}`
 const axisTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' })
 const intervalTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 const intervalLabel = (start: number, interval: number) => `${timestamp(start)} – ${intervalTime.format(start + interval)}`
@@ -20,6 +21,7 @@ export default function Chart({ title, description, series, points, cadence = 50
 }) {
   const element = useRef<HTMLDivElement>(null)
   const instance = useRef<echarts.EChartsType | null>(null)
+  const { theme } = useTheme()
   const [hidden, setHidden] = useState<string[]>([])
   const [tableOpen, setTableOpen] = useState(false)
   const selectedCount = series.filter(item => !hidden.includes(item.key)).length
@@ -36,16 +38,27 @@ export default function Chart({ title, description, series, points, cadence = 50
   }, [hasData])
   useEffect(() => {
     if (!instance.current) return
+    // Canvas needs resolved colors. Keep series tied to their legend positions when hidden.
+    const styles = getComputedStyle(document.documentElement)
+    const color = (name: string) => styles.getPropertyValue(name).trim()
+    const colors = series.map((_, index) => color(seriesColor(index)))
+    const axisLabel = { color: color('--muted'), fontSize: 10 }
+    const axisLine = { lineStyle: { color: color('--control-line') } }
+    const tooltip = {
+      trigger: 'axis', confine: true, backgroundColor: color('--surface'), borderColor: color('--control-line'),
+      textStyle: { color: color('--text') }, shadowColor: color('--shadow'),
+    }
     const first = points[0]?.timeMs
     const last = points.at(-1)?.timeMs
     const loneSample = first != null && first === last
     const formatValue = (value: unknown) => typeof value === 'number' ? number.format(value) : 'No sample'
     instance.current.setOption({
       animation: false,
+      darkMode: theme === 'dark',
       aria: { enabled: true, label: { description: `${title}. ${description}` } },
       grid: { left: 48, top: 12, right: 20, bottom: 32, outerBoundsMode: 'same' },
       tooltip: bucketMs ? {
-        trigger: 'axis', confine: true, renderMode: 'richText', axisPointer: { type: 'shadow' },
+        ...tooltip, renderMode: 'richText', axisPointer: { type: 'shadow', shadowStyle: { color: color('--hover') } },
         formatter: (items: TooltipComponentFormatterCallbackParams) => {
           const point = points[(Array.isArray(items) ? items[0] : items)?.dataIndex]
           if (!point) return ''
@@ -53,16 +66,16 @@ export default function Chart({ title, description, series, points, cadence = 50
             .map(({ key, label }) => `${label}: ${formatValue(point.values[key])}`)
           return [intervalLabel(point.timeMs, bucketMs), ...(point.incomplete ? ['Incomplete samples'] : []), ...rows].join('\n')
         },
-      } : { trigger: 'axis', confine: true, valueFormatter: formatValue },
+      } : { ...tooltip, axisPointer: { lineStyle: { color: color('--scrollbar') } }, valueFormatter: formatValue },
       xAxis: bucketMs ? {
         type: 'category', data: points.map(point => String(point.timeMs)),
-        axisLabel: { formatter: (value: string) => axisTime.format(Number(value)), hideOverlap: true, color: '#627277', fontSize: 10 },
-        axisTick: { alignWithLabel: true }, axisLine: { lineStyle: { color: '#d8e2df' } },
-      } : { type: 'time', axisLabel: { color: '#627277', fontSize: 10 }, axisLine: { lineStyle: { color: '#d8e2df' } },
+        axisLabel: { ...axisLabel, formatter: (value: string) => axisTime.format(Number(value)), hideOverlap: true },
+        axisTick: { alignWithLabel: true }, axisLine,
+      } : { type: 'time', axisLabel, axisLine,
         min: bounds?.[0] ?? (loneSample ? first - cadence : 'dataMin'),
         max: bounds?.[1] ?? (loneSample ? last + cadence : 'dataMax') },
-      yAxis: { type: 'value', min: 0, minInterval: bucketMs ? 1 : undefined, splitNumber: 4, axisLabel: { color: '#627277', fontSize: 10 },
-        splitLine: { lineStyle: { color: '#e5ecea', type: 'dashed' } } },
+      yAxis: { type: 'value', min: 0, minInterval: bucketMs ? 1 : undefined, splitNumber: 4, axisLabel,
+        splitLine: { lineStyle: { color: color('--line'), type: 'dashed' } } },
       series: series.flatMap<BarSeriesOption | LineSeriesOption>((item, index) => {
         if (hidden.includes(item.key)) return []
         if (bucketMs) return [{
@@ -86,7 +99,7 @@ export default function Chart({ title, description, series, points, cadence = 50
           itemStyle: { color: colors[index] }, areaStyle: index === 0 ? { opacity: 0.08 } : undefined }]
       }),
     }, { replaceMerge: ['series'] })
-  }, [title, description, series, points, cadence, bounds, hasData, hidden, bucketMs])
+  }, [theme, title, description, series, points, cadence, bounds, hasData, hidden, bucketMs])
   return <section className={embedded ? 'chart chart-embedded' : 'panel chart'} aria-label={title}>
     <header>{!embedded && <h2>{title}</h2>}<p>{description}</p>
       {peakIntervalMs && <p>Highest observed value per {number.format(peakIntervalMs / 1000)}-second interval.</p>}
@@ -96,7 +109,7 @@ export default function Chart({ title, description, series, points, cadence = 50
         const visible = !hidden.includes(item.key)
         const latest = points.at(-1)?.values[item.key]
         return <button type="button" key={item.key} aria-pressed={visible} disabled={visible && selectedCount === 1}
-          style={{ color: colors[index] }} onClick={() => setHidden(previous => visible
+          style={{ color: `var(${seriesColor(index)})` }} onClick={() => setHidden(previous => visible
             ? [...previous, item.key] : previous.filter(key => key !== item.key))}>
           <span className="chart-swatch" aria-hidden /><span>{item.label}</span>
           {!bucketMs && latest != null && <strong>{number.format(latest)}</strong>}
