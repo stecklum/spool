@@ -123,7 +123,8 @@ public sealed partial class BrokerIntegrationTests
             await waiting.CloseAsync().WaitAsync(AmqpTimeout);
 
             // Fill one recovery block before draining a queue that already has a ready delivery.
-            await RunCommandAsync("sqlite3", database, """
+            // The live broker can briefly hold the write lock; the subprocess deadline is 5 seconds.
+            await RunCommandAsync("sqlite3", "-bail", "-cmd", ".timeout 2000", database, """
                 BEGIN IMMEDIATE;
                 WITH RECURSIVE recovery(sequence) AS (
                     VALUES(1) UNION ALL SELECT sequence + 1 FROM recovery WHERE sequence < 32
