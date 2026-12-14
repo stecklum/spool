@@ -32,7 +32,6 @@ jobs:
       - name: Run crash and backup regression tests
         shell: bash
         run: |
-          sqlite3 --version
           reports=$(mktemp -d)
           trap 'rm -rf -- "$reports"' EXIT
           cargo build --release --locked

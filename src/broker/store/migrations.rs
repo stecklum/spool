@@ -5,33 +5,9 @@ use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::{StoreError, administration::Audit, system_time_to_unix_ms};
 
-// user_version counts the scripts already applied, so new migrations go at the end.
-pub(super) const MIGRATIONS: &[&str] = &[
-    include_str!("migrations/001_initial.sql"),
-    include_str!("migrations/002_resources.sql"),
-    include_str!("migrations/003_publishing.sql"),
-    include_str!("migrations/004_consumption.sql"),
-    include_str!("migrations/005_lease_recovery.sql"),
-    include_str!("migrations/006_retry_and_ttl.sql"),
-    include_str!("migrations/007_namespaces.sql"),
-    include_str!("migrations/008_api_keys.sql"),
-    include_str!("migrations/009_lease_ownership.sql"),
-    include_str!("migrations/010_recovery_indexes.sql"),
-    include_str!("migrations/011_retention_indexes.sql"),
-    include_str!("migrations/012_administration.sql"),
-    include_str!("migrations/013_removed_dead_letters.sql"),
-    include_str!("migrations/014_api_key_expiry.sql"),
-    include_str!("migrations/015_auth_policy.sql"),
-    include_str!("migrations/016_amqp_publish_receipts.sql"),
-    include_str!("migrations/017_local_installation.sql"),
-    include_str!("migrations/018_scheduled_delivery.sql"),
-    include_str!("migrations/019_dead_letter_time_index.sql"),
-    include_str!("migrations/020_delivery_pause.sql"),
-    include_str!("migrations/021_automatic_retention.sql"),
-    include_str!("migrations/022_delivery_history.sql"),
-    include_str!("migrations/023_retry_policies.sql"),
-    include_str!("migrations/024_consumer_dead_letter.sql"),
-];
+#[path = "schema.rs"]
+mod schema;
+pub(super) use schema::MIGRATIONS;
 
 #[cfg(test)]
 pub(in crate::broker) const LATEST_SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
