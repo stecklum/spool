@@ -20,6 +20,8 @@ pub(crate) mod actor;
 pub(in crate::broker) use actor::AccessGuard;
 pub(in crate::broker) mod administration;
 mod api_keys;
+#[cfg(unix)]
+pub mod backup;
 mod consume;
 #[cfg(test)]
 pub(super) mod crash_tests;
@@ -43,6 +45,8 @@ mod tests;
 
 #[cfg(test)]
 pub(in crate::broker) use migrations::LATEST_SCHEMA_VERSION;
+#[cfg(test)]
+pub(in crate::broker) use tests::database_at_version;
 
 const INSERT_MESSAGE: &str = include_str!("store/scripts/insert_message.sql");
 const GET_MESSAGE: &str = include_str!("store/scripts/get_message.sql");

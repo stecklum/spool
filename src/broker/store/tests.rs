@@ -176,7 +176,7 @@ fn failed_migration_rolls_back_schema_changes_and_keeps_version() {
     assert_eq!(marker, "keep");
 }
 
-fn database_at_version(path: &Path, version: i64) -> Connection {
+pub(in crate::broker) fn database_at_version(path: &Path, version: i64) -> Connection {
     let mut connection = Connection::open(path).unwrap();
     connection
         .pragma_update(None, "foreign_keys", true)

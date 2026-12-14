@@ -149,3 +149,57 @@ fn refuses_existing_files_aliases_and_stale_sidecars() {
     assert!(!path.exists());
     assert_eq!(fs::read(dir.join("copy-wal")).unwrap(), b"keep");
 }
+
+#[test]
+fn operator_indexes_survive_but_schema_changes_fail_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let db = database(dir);
+    db.execute_batch("CREATE INDEX operator_lookup ON messages(subject)")
+        .unwrap();
+    let result = create(dir);
+    assert!(result.status.success(), "{result:?}");
+    assert!(cli(dir, &["verify", "copy"]).status.success());
+    let path = dir.join("copy");
+    let original = fs::read(&path).unwrap();
+    let copy = Connection::open(&path).unwrap();
+    assert!(
+        copy.prepare("SELECT 1 FROM messages INDEXED BY operator_lookup")
+            .is_ok()
+    );
+    drop(copy);
+    for change in [
+        "DROP INDEX messages_by_namespace_id",
+        "DROP INDEX messages_by_namespace_id; CREATE INDEX messages_by_namespace_id ON messages(subject)",
+        "DROP TRIGGER finish_delivery_attempt",
+        "CREATE TRIGGER extra AFTER INSERT ON messages BEGIN SELECT 1; END",
+        "CREATE UNIQUE INDEX extra ON messages(subject)",
+        "CREATE INDEX extra ON messages(lower(subject))",
+        "CREATE INDEX extra ON messages(subject) WHERE id > 1",
+        "ALTER TABLE messages ADD COLUMN extra TEXT",
+        "PRAGMA user_version=23",
+    ] {
+        let copy = Connection::open(&path).unwrap();
+        copy.execute_batch(change).unwrap();
+        drop(copy);
+        let result = cli(dir, &["verify", "copy"]);
+        assert!(!result.status.success(), "{change}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("unexpected SPOOL schema"),
+            "{change}: {result:?}"
+        );
+        fs::write(&path, &original).unwrap();
+    }
+}
+
+#[test]
+fn verify_rejects_a_wal_header_without_creating_sidecars() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    drop(database(dir));
+    let before = fs::read(dir.join("live")).unwrap();
+    assert_eq!(&before[18..20], &[2, 2]);
+    assert!(!cli(dir, &["verify", "live"]).status.success());
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    assert_eq!(fs::read(dir.join("live")).unwrap(), before);
+}
