@@ -166,9 +166,27 @@ Use a fresh output name in a trusted directory on a local filesystem supporting 
 
 Creation checks the private copy, syncs it and publishes a standalone file (mode 0600) without replacing an existing name. A failure before publication leaves the output unpublished. After a forced interruption check for private `.spool-backup-*` staging directories and remove them only after confirming no backup is running. If directory sync fails after publication, the command reports failure and the file remains. Its crash durability is uncertain. Verify it and take a fresh backup at a new path.
 
-Read-only verification expects a regular standalone rollback-journal-format file without SQLite sidecars. Both commands report the schema and check the known SPOOL catalog for that version, SQLite integrity and foreign keys. Use the optional expected version for a specific rollback target. Treat nonzero exit status as failure. These checks cannot establish authenticity or replace a restore drill.
+### What verification accepts
 
-Protect backups as secrets. They contain payloads and credential digests. Secure deployment TOML, identity-provider credentials, TLS keys and other external files separately. For older deployments the manual fallback is `sqlite3 -readonly /path/to/spool.db ".timeout 5000" ".backup /path/to/new-backup.db"` with a fresh destination in a private directory. Check `PRAGMA integrity_check;` for `ok` and `PRAGMA foreign_key_check;` for zero rows. Never copy only the live main file because committed changes may still reside in WAL.
+Use `backup verify` on a closed, regular file (no symlink) in SQLite rollback format, with both header format bytes set to 1 and no adjacent `-wal`, `-shm` or `-journal`. This is the format produced by `backup create`. Verification opens it read-only. It rejects a WAL header even when no sidecars exist because opening a WAL database can create sidecars.
+
+Both commands report the schema and check SQLite integrity and foreign keys. The version must be a positive migration number known to this build. For that version, each required SPOOL object must match its type, name, owning table and SQLite-stored definition after trimming leading and trailing whitespace. This preserves constraints, trigger bodies and index predicates. Even a hand-rewritten equivalent definition may fail. Additional non-unique, non-partial indexes on named columns are allowed and retained. Extra expression indexes, unique indexes, partial indexes, tables, views and triggers are rejected. SQLite internal objects are excluded from this catalog comparison.
+
+Use `--expect-schema` for a specific rollback target. Treat nonzero exit status as failure. These checks cannot establish authenticity or replace a restore drill.
+
+### Older manual backups
+
+Protect backups as secrets. They contain payloads and credential digests. Secure deployment TOML, identity-provider credentials, TLS keys and other external files separately. For older deployments the manual fallback is `sqlite3 -readonly /path/to/spool.db ".timeout 5000" ".backup /path/to/new-backup.db"` with a fresh destination in a private directory. Never copy only the live main file because committed changes may still reside in WAL.
+
+A completed SQLite CLI `.backup` can retain a WAL header. For that case, keep the original untouched. Copy the completed, closed backup into an empty, private, writable scratch directory. If it has sidecars, preserve the entire matching set together. Never discard sidecars or edit header bytes to pass verification. Run the following on the scratch copy, where SQLite may create sidecars.
+
+```sh
+sqlite3 -readonly -bail /scratch/backup.db 'PRAGMA integrity_check;' 'PRAGMA foreign_key_check;' 'PRAGMA user_version;'
+```
+
+Expect `ok`, zero foreign-key rows and the intended schema number. These manual checks omit SPOOL catalog validation. If SQLite reports errors, stop and investigate before restoring. Use another disposable copy for the isolated restore drill.
+
+### Restore drill
 
 Restore into a new data directory with ownership writable by the broker user. Start a compatible broker with a different endpoint and check readiness, messages, credentials, lease recovery and application permissions. A database restore brings back the database's state at the backup point, including older key-revocation status. A restore also brings back enabled retention policies and saved cursors. They can resume as soon as the broker starts. Keep the original backup intact and reconcile retention, security changes and missing business operations before exposing the recovered instance. A rewind can also allow IDs allocated after the backup to reappear. Account for this if external inboxes or webhook receivers key on delivery IDs.
 

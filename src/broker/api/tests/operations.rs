@@ -76,6 +76,13 @@ async fn manual_retention_requires_the_preview_for_the_requested_page() {
 async fn broker_backup_can_be_restored_consistently() {
     let dir = tempfile::tempdir().unwrap();
     let source_path = dir.path().join("source.db");
+    // Start with an existing database. The broker applies migration 24
+    // and later migrations while preserving the operator's lookup index.
+    let previous = crate::broker::store::database_at_version(&source_path, 23);
+    previous
+        .execute_batch("CREATE INDEX operator_lookup ON messages(subject)")
+        .unwrap();
+    drop(previous);
     let destination = dir.path().join("backups with spaces");
     let config = r#"
         [[applications]]
@@ -183,6 +190,15 @@ async fn broker_backup_can_be_restored_consistently() {
     fs::copy(backup, &restored_path).unwrap();
     let db = Connection::open(&restored_path).unwrap();
     assert_database_integrity(&db, LATEST_SCHEMA_VERSION);
+    assert_eq!(
+        db.query_row(
+            "SELECT name FROM pragma_index_info('operator_lookup')",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "subject"
+    );
     assert_eq!(
         db.query_row(
             "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name IN (

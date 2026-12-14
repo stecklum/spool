@@ -27,11 +27,11 @@ use protocol::{Command, Response};
 
 #[cfg(unix)]
 const USAGE: &str = "\
-Usage: spoolctl [--socket PATH] COMMAND
+Usage: spoolctl backup create --source PATH --output PATH
+       spoolctl backup verify PATH [--expect-schema N]
+       spoolctl [--socket PATH] COMMAND
 
-Commands:
-  backup create --source PATH --output PATH
-  backup verify PATH [--expect-schema N]
+Control commands:
   setup-code
   admin reset-password
   namespace create NAME
@@ -64,9 +64,8 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(unix)]
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> std::process::ExitCode {
-    match run().await {
+fn main() -> std::process::ExitCode {
+    match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("spoolctl: {error}");
@@ -76,7 +75,7 @@ async fn main() -> std::process::ExitCode {
 }
 
 #[cfg(unix)]
-async fn run() -> io::Result<()> {
+fn run() -> io::Result<()> {
     let args = env::args_os()
         .skip(1)
         .map(|argument| {
@@ -95,7 +94,13 @@ async fn run() -> io::Result<()> {
         return backup::run(rest);
     }
 
-    let (socket, args) = match args.as_slice() {
+    run_control(&args)
+}
+
+#[cfg(unix)]
+#[tokio::main(flavor = "current_thread")]
+async fn run_control(args: &[&str]) -> io::Result<()> {
+    let (socket, args) = match args {
         ["--socket", socket, args @ ..] => (PathBuf::from(socket), args),
         args => {
             let database =

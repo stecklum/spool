@@ -15,7 +15,7 @@ The test fixtures use temporary SQLite databases, deterministic clocks, loopback
 
 [`broker::crash_support`](../src/broker/crash_support.rs) starts a separate test child, passes a test-only checkpoint configuration, and waits for a flushed checkpoint signal. The parent then kills and reaps that child. A bounded wait and cleanup guard prevent failed cases from leaving orphaned children. Checkpoints exist only in test builds.
 
-The crash tests cover incomplete fan-out, a committed publish whose response was lost, persisted leases, batch completion, grouped publishing, migration, and a forced restart of the release broker. They reopen the database without removing its WAL, check integrity and foreign keys, and assert delivery, credential and deduplication invariants. The backup test also exercises live `spoolctl backup create` and `verify` commands and an isolated restore, including topic fan-out, deduplication, lease recovery and API-key revocation as of the backup point.
+The crash tests cover incomplete fan-out, a committed publish whose response was lost, persisted leases, batch completion, grouped publishing, migration, and a forced restart of the release broker. They reopen the database without removing its WAL, check integrity and foreign keys, and assert delivery, credential and deduplication invariants. The backup test starts the broker with a schema-23 fixture and an operator index on message subjects. It checks that startup upgrades the database and that the index survives the backup and restore. It exercises live `spoolctl backup create` and `verify` commands and an isolated restore, including topic fan-out, deduplication, lease recovery and API-key revocation as of the backup point.
 
 ```sh
 cargo build --release --locked
