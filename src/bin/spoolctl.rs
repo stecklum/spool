@@ -1,4 +1,8 @@
 #[cfg(unix)]
+#[path = "spoolctl/backup.rs"]
+mod backup;
+
+#[cfg(unix)]
 #[path = "../retry_update.rs"]
 mod retry_update;
 
@@ -26,6 +30,8 @@ const USAGE: &str = "\
 Usage: spoolctl [--socket PATH] COMMAND
 
 Commands:
+  backup create --source PATH --output PATH
+  backup verify PATH [--expect-schema N]
   setup-code
   admin reset-password
   namespace create NAME
@@ -83,6 +89,10 @@ async fn run() -> io::Result<()> {
     if matches!(args.as_slice(), ["--help"] | ["-h"]) {
         println!("{USAGE}");
         return Ok(());
+    }
+
+    if let ["backup", rest @ ..] = args.as_slice() {
+        return backup::run(rest);
     }
 
     let (socket, args) = match args.as_slice() {

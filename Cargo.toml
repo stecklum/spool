@@ -49,7 +49,8 @@ opentelemetry-appender-tracing = "0.33"
 toml = "1.2"
 mime = "0.3"
 bytes = "1"
-rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
+tempfile = "3.27.0"
+rusqlite = { version = "0.44", features = ["bundled", "hooks", "backup"] }
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.23.1"
 getrandom = "0.4.3"
@@ -72,5 +73,4 @@ tracing-log = { version = "0.2", optional = true }
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
-tempfile = "3.27.0"
 

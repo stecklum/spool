@@ -72,7 +72,7 @@ async fn manual_retention_requires_the_preview_for_the_requested_page() {
 }
 
 #[tokio::test]
-#[ignore = "requires the sqlite3 command-line client"]
+#[ignore = "requires a built spoolctl binary"]
 async fn broker_backup_can_be_restored_consistently() {
     let dir = tempfile::tempdir().unwrap();
     let source_path = dir.path().join("source.db");
@@ -110,24 +110,67 @@ async fn broker_backup_can_be_restored_consistently() {
     assert_eq!(lease["attemptCount"], 1);
     assert!(source_path.with_extension("db-wal").exists());
 
+    let topics = "/v1/namespaces/demo/topics";
+    assert_eq!(
+        source.post(topics, json!({"name":"work"})).await.status(),
+        StatusCode::CREATED
+    );
+    for name in ["audit", "mail"] {
+        let response = source
+            .post(
+                &format!("{topics}/work/subscriptions"),
+                json!({"name":name, "filters":["jobs.*"]}),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+    let mut publication = job("fanout");
+    publication["target"] = json!({"kind":"topic","name":"work"});
+    let receipt = ok_json(
+        source.post(DEMO_PUBLISH, publication).await,
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(receipt["deliveryCount"], 2);
+
     fs::create_dir(&destination).unwrap();
     let backup = destination.join("backup.db");
     let command_result = tokio::task::spawn_blocking(move || {
-        Command::new("sqlite3")
-            .current_dir(destination)
-            .args(["-batch", "-bail", "-readonly", "-init", "/dev/null"])
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        let cli = std::path::PathBuf::from(
+            std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into()),
+        )
+        .join(profile)
+        .join("spoolctl")
+        .canonicalize()
+        .expect("build spoolctl first");
+        let result = Command::new(&cli)
+            .current_dir(&destination)
+            .args(["backup", "create", "--source"])
             .arg(source_path)
-            .args([".timeout 5000", ".backup backup.db"])
+            .args(["--output", "backup.db"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        Command::new(cli)
+            .current_dir(destination)
+            .args([
+                "backup",
+                "verify",
+                "backup.db",
+                "--expect-schema",
+                &LATEST_SCHEMA_VERSION.to_string(),
+            ])
             .output()
             .unwrap()
     })
     .await
     .unwrap();
-    assert!(
-        command_result.status.success(),
-        "SQLite backup failed: {}",
-        String::from_utf8_lossy(&command_result.stderr)
-    );
+    assert!(command_result.status.success(), "{command_result:?}");
     revoke(&source, &revoked_after).await;
     ok_json(
         oauth2::post(&source, token, DEMO_PUBLISH, job("after-backup")).await,
@@ -155,9 +198,9 @@ async fn broker_backup_can_be_restored_consistently() {
         db.query_row("SELECT count(*) FROM messages", [], |row| row
             .get::<_, i64>(0))
             .unwrap(),
-        1
+        2
     );
-    assert_eq!(db.query_row("SELECT state, attempt_count, lease_owner_application, lease_expires_at_unix_ms FROM deliveries", [],
+    assert_eq!(db.query_row("SELECT state, attempt_count, lease_owner_application, lease_expires_at_unix_ms FROM deliveries WHERE target_kind='queue'", [],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?))).unwrap(),
         ("leased".into(), 1, "worker".into(), lease["lease"]["expiresAtUnixMs"].as_i64().unwrap()));
     drop(db);
@@ -169,6 +212,14 @@ async fn broker_backup_can_be_restored_consistently() {
         restored.server.endpoint.port(),
         source.server.endpoint.port()
     );
+    for name in ["audit", "mail"] {
+        let query = json!({"target":{"kind":"subscription","topic":"work","subscription":name}});
+        let page = ok_json(restored.post(RECEIVE, query).await, StatusCode::OK).await;
+        assert_eq!(
+            page["deliveries"][0]["message"]["messageId"],
+            receipt["messageId"]
+        );
+    }
     let replay = ok_json(
         oauth2::post(&restored, token, DEMO_PUBLISH, job("stable")).await,
         StatusCode::OK,

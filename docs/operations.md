@@ -154,9 +154,21 @@ The console sends the returned `previewToken` with the unchanged namespace, cuto
 
 ## Backup and restore
 
-Use SQLite's online backup API to take a live, consistent copy. For example, with the SQLite CLI use `sqlite3 -readonly /path/to/spool.db ".timeout 5000" ".backup /path/to/new-backup.db"` with a fresh destination in a private directory. Use paths appropriate to your volume mount. Committed changes can still reside in the live WAL, so use the backup API for live copies.
+Run the local Unix CLI with filesystem access to the live database and its SQLite sidecars. The container includes `spoolctl`. Mount a private writable backup directory accessible to the container user. Neither a control socket nor the external SQLite CLI is required.
 
-Run `PRAGMA integrity_check;` and `PRAGMA foreign_key_check;` against the backup. Expect `ok` and zero result rows respectively. Keep the deployment TOML, identity-provider credentials and TLS settings securely alongside your recovery procedure. Database backups contain payloads and credential digests.
+```sh
+spoolctl backup create --source /var/lib/spool/spool.db --output /backups/spool-001.db
+spoolctl backup verify /backups/spool-001.db
+spoolctl backup verify /backups/spool-001.db --expect-schema 24
+```
+
+Use a fresh output name in a trusted directory on a local filesystem supporting hard links and directory sync. Keep other writers away from the backup and its sidecar names. Creation reads a consistent snapshot through SQLite's online backup API without issuing a source checkpoint. Producers and consumers can continue in WAL mode. The read transaction can delay WAL recycling during the copy. Budget space for a full database copy, journal overhead and continued WAL growth. A five-minute deadline covers copying in 128-page steps and validation, with one-second SQLite busy waits. Blocking filesystem calls can take longer.
+
+Creation checks the private copy, syncs it and publishes a standalone file (mode 0600) without replacing an existing name. A failure before publication leaves the output unpublished. After a forced interruption check for private `.spool-backup-*` staging directories and remove them only after confirming no backup is running. If directory sync fails after publication, the command reports failure and the file remains. Its crash durability is uncertain. Verify it and take a fresh backup at a new path.
+
+Read-only verification expects a regular standalone rollback-journal-format file without SQLite sidecars. Both commands report the schema and check the known SPOOL catalog for that version, SQLite integrity and foreign keys. Use the optional expected version for a specific rollback target. Treat nonzero exit status as failure. These checks cannot establish authenticity or replace a restore drill.
+
+Protect backups as secrets. They contain payloads and credential digests. Secure deployment TOML, identity-provider credentials, TLS keys and other external files separately. For older deployments the manual fallback is `sqlite3 -readonly /path/to/spool.db ".timeout 5000" ".backup /path/to/new-backup.db"` with a fresh destination in a private directory. Check `PRAGMA integrity_check;` for `ok` and `PRAGMA foreign_key_check;` for zero rows. Never copy only the live main file because committed changes may still reside in WAL.
 
 Restore into a new data directory with ownership writable by the broker user. Start a compatible broker with a different endpoint and check readiness, messages, credentials, lease recovery and application permissions. A database restore brings back the database's state at the backup point, including older key-revocation status. A restore also brings back enabled retention policies and saved cursors. They can resume as soon as the broker starts. Keep the original backup intact and reconcile retention, security changes and missing business operations before exposing the recovered instance. A rewind can also allow IDs allocated after the backup to reappear. Account for this if external inboxes or webhook receivers key on delivery IDs.
 

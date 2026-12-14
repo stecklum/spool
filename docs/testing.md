@@ -15,7 +15,7 @@ The test fixtures use temporary SQLite databases, deterministic clocks, loopback
 
 [`broker::crash_support`](../src/broker/crash_support.rs) starts a separate test child, passes a test-only checkpoint configuration, and waits for a flushed checkpoint signal. The parent then kills and reaps that child. A bounded wait and cleanup guard prevent failed cases from leaving orphaned children. Checkpoints exist only in test builds.
 
-The crash tests cover incomplete fan-out, a committed publish whose response was lost, persisted leases, batch completion, grouped publishing, migration, and a forced restart of the release broker. They reopen the database without removing its WAL, check integrity and foreign keys, and assert delivery, credential and deduplication invariants. The backup test also exercises a live SQLite CLI backup and restore, including lease recovery and API-key revocation as of the backup point.
+The crash tests cover incomplete fan-out, a committed publish whose response was lost, persisted leases, batch completion, grouped publishing, migration, and a forced restart of the release broker. They reopen the database without removing its WAL, check integrity and foreign keys, and assert delivery, credential and deduplication invariants. The backup test also exercises live `spoolctl backup create` and `verify` commands and an isolated restore, including topic fan-out, deduplication, lease recovery and API-key revocation as of the backup point.
 
 ```sh
 cargo build --release --locked
@@ -23,7 +23,7 @@ cargo test --release --locked crash_parent_ -- --ignored --test-threads=1
 cargo test --release --locked broker_backup_can_be_restored_consistently -- --ignored
 ```
 
-The backup test uses the `sqlite3` CLI provided by the hosted Ubuntu runner. For a local run, ensure it is on `PATH`. On Linux or macOS, set `SPOOL_INTEGRATION_BINARY` to the absolute path of the compiled broker and run the SDK test project to include its real broker lifecycle test. These checks cover process crashes and recovery from persisted data.
+Build the matching `spoolctl` first for the ignored restore test. Run `cargo test --locked --test backup` for standalone CLI checks under concurrent WAL writes and failure cases. Neither backup test needs `sqlite3`. On Linux or macOS, set `SPOOL_INTEGRATION_BINARY` to the absolute path of the compiled broker and run the SDK test project to include its real broker lifecycle test. These checks cover process crashes and recovery from persisted data.
 
 The [AMQP interoperability test](../sdk/dotnet/Spool.Client.Tests/AmqpIntegrationTests.cs) uses both SDKs, a raw AMQPNetLite client over TLS, and `sqlite3` to check a shared broker. Enable it by building with `cargo build --locked --features amqp` and setting `SPOOL_AMQP_INTEGRATION_BINARY` to the absolute path of that binary. Build `spoolctl` into the same directory.
 
