@@ -67,6 +67,99 @@ async function startConsoleBroker(request: APIRequestContext) {
   return { broker, recovery, database: resolve(data, 'spool.db'), stop }
 }
 
+test('theme follows the system unless overridden and syncs across console tabs', async ({ page, context, request }) => {
+  const { recovery, stop } = await startConsoleBroker(request)
+  try {
+    await page.setViewportSize({ width: 320, height: 740 })
+    await page.emulateMedia({ colorScheme: 'dark' })
+    await page.goto(recovery + '/admin/')
+    const theme = page.getByRole('combobox', { name: 'Theme' })
+    const root = page.locator('html')
+    await expect(theme).toHaveValue('system')
+    await expect(root).toHaveCSS('color-scheme', 'dark')
+    await expect(theme).toBeInViewport()
+    expect(await root.evaluate(node => node.scrollWidth)).toBe(320)
+
+    await page.emulateMedia({ colorScheme: 'light' })
+    await expect(root).toHaveCSS('color-scheme', 'light')
+    const input = page.getByLabel('Bootstrap token')
+    await input.fill('draft')
+    await theme.selectOption('dark')
+    await expect(root).toHaveCSS('color-scheme', 'dark')
+    await expect(input).toHaveValue('draft')
+
+    // The page should already be dark before the React bundle runs.
+    await page.route('**/admin/assets/index-*.js', route => route.abort(), { times: 1 })
+    await page.reload()
+    await expect(theme).toHaveCount(0)
+    await expect(root).toHaveCSS('color-scheme', 'dark')
+    await page.reload()
+    await expect(theme).toHaveValue('dark')
+    await expect(root).toHaveCSS('color-scheme', 'dark')
+
+    const other = await context.newPage()
+    await other.goto(recovery + '/admin/')
+    const otherTheme = other.getByRole('combobox', { name: 'Theme' })
+    await expect(otherTheme).toHaveValue('dark')
+    await otherTheme.selectOption('light')
+    await expect(theme).toHaveValue('light')
+    await page.emulateMedia({ colorScheme: 'dark' })
+    await expect(root).toHaveCSS('color-scheme', 'light')
+    await otherTheme.selectOption('system')
+    await expect(theme).toHaveValue('system')
+    await expect(root).toHaveCSS('color-scheme', 'dark')
+  } finally { await stop() }
+})
+
+test('theme changes repaint live charts without losing the selection when storage is blocked', async ({ page, request }) => {
+  const { recovery, stop } = await startConsoleBroker(request)
+  try {
+    await page.emulateMedia({ colorScheme: 'light' })
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'localStorage', { get() { throw new DOMException('Storage disabled') } })
+    })
+    await page.route('**/admin/api/v1/telemetry/history?**', route => {
+      const asOfMs = Date.now()
+      const timeMs = Math.floor(asOfMs / 30_000) * 30_000 - 30_000
+      return route.fulfill({ json: { asOfMs, bucketMs: 30_000, latestSampleAtMs: timeMs, points: [{
+        timeMs, firstSampleAtMs: timeMs, lastSampleAtMs: timeMs, hasGaps: false,
+        values: { 'messages.created/count': 5, 'deliveries.completed/count': 2 },
+      }] } })
+    })
+    await page.goto(recovery + '/admin/')
+    const theme = page.getByRole('combobox', { name: 'Theme' })
+    await theme.selectOption('dark')
+    await page.getByLabel('Bootstrap token').fill(token)
+    await page.getByRole('button', { name: 'Sign in' }).click()
+    await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible()
+    await expect(theme).toHaveValue('dark')
+    const chart = page.getByRole('region', { name: 'Message activity' })
+    const completed = chart.getByRole('button', { name: 'Deliveries completed' })
+    await completed.click()
+    await chart.getByText('View interval data').click()
+    const published = chart.getByRole('button', { name: 'Messages published' })
+    const darkColor = await published.evaluate(node => getComputedStyle(node).color)
+    const barMatchesLegend = () => chart.evaluate(node => {
+      const canvas = node.querySelector('canvas')!
+      const pixels = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data
+      const legend = node.querySelector('.chart-legend button[aria-pressed="true"]')!
+      const [r, g, b] = getComputedStyle(legend).color.match(/\d+/g)!.map(Number)
+      for (let i = 0; i < pixels.length; i += 4) {
+        if (pixels[i] === r && pixels[i + 1] === g && pixels[i + 2] === b && pixels[i + 3] === 255) return true
+      }
+      return false
+    })
+    await expect.poll(barMatchesLegend).toBe(true)
+    await theme.selectOption('light')
+    await expect(published).not.toHaveCSS('color', darkColor)
+    await expect.poll(barMatchesLegend).toBe(true)
+    await expect(completed).toHaveAttribute('aria-pressed', 'false')
+    await expect(chart.getByRole('table')).toBeVisible()
+    await page.reload()
+    await expect(theme).toHaveValue('system')
+  } finally { await stop() }
+})
+
 test('administer resources, inspect live deliveries and apply configuration', async ({ page, request }) => {
   const { broker, recovery, stop } = await startConsoleBroker(request)
   const errors: string[] = []

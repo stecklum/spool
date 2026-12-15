@@ -17,6 +17,7 @@ import { AuditView } from './features/settings/AuditView'
 import { ConfigurationView } from './features/settings/ConfigurationView'
 import { RetentionView } from './features/settings/RetentionView'
 import { TelemetryView } from './features/telemetry/TelemetryView'
+import { ThemePicker, ThemeProvider } from './theme'
 import './styles.css'
 
 const sections = [
@@ -42,6 +43,10 @@ function Brand() {
     <div><strong>SPOOL</strong><span>Broker console</span></div></div>
 }
 
+function SignInHeader() {
+  return <header className="sign-in-header"><Brand /><ThemePicker /></header>
+}
+
 function SignIn({ data, loadError, refresh }: { data?: Extract<Session, { signedIn: false }>; loadError?: string; refresh: () => void }) {
   const [token, setToken] = useState('')
   const [showToken, setShowToken] = useState(false)
@@ -55,7 +60,7 @@ function SignIn({ data, loadError, refresh }: { data?: Extract<Session, { signed
     finally { setBusy(false) }
   }
   return <main className="sign-in"><section className="panel sign-in-card">
-    <Brand /><h1>Sign in</h1>
+    <SignInHeader /><h1>Sign in</h1>
     <Notice message={loadError || error} />
     {!data && !loadError && <p>Connecting to the broker…</p>}
     {loadError && <Button onClick={refresh}>Try again</Button>}
@@ -94,7 +99,7 @@ function SignInResult({ success, assurance }: { success: boolean; assurance?: bo
     channel.close()
   }, [success])
   return <main className="sign-in"><section className="panel sign-in-card">
-    <Brand />
+    <SignInHeader />
     <h1>{success ? 'Security confirmation complete' : 'Sign-in could not be completed'}</h1>
     <p>{success ? 'Return to your original console tab to continue. You can close this tab.'
       : assurance ? 'Your identity provider did not confirm a recent sign-in with the required authentication method. Ask your operator to check the MFA policy and ID token claims (auth_time, acr and amr). Return to your original tab to keep your draft.'
@@ -189,7 +194,7 @@ function Console({ session, refresh, sessionError }: {
         <button type="button" className="icon-button" disabled={signingOut} aria-label="Sign out" onClick={() => void signOut()}><LogOut size={18} /></button></div>
     </aside>
     <div className="workspace">
-      <header className="topbar"><active.icon size={16} aria-hidden /><strong>{active.name}</strong></header>
+      <header className="topbar"><active.icon size={16} aria-hidden /><strong>{active.name}</strong><ThemePicker /></header>
       <main ref={main} id="main-content" className="content" tabIndex={-1}>
         <Notice message={error || (sessionError && 'Could not verify the session. The console will retry.')} />
         {page === 'overview' && <Overview refresh={refresh} />}
@@ -218,7 +223,7 @@ function App() {
   if (authResult === 'renewed' && !identity.loading) return <SignInResult success={session?.signedIn === true} />
   if (session?.signedIn && session.local && starter) {
     return <main className="sign-in"><section className="panel sign-in-card setup-card">
-      <Brand /><StarterQueue refresh={identity.refresh} csrf={session.csrf} finish={destination => {
+      <SignInHeader /><StarterQueue refresh={identity.refresh} csrf={session.csrf} finish={destination => {
         window.location.hash = destination === 'access' ? 'access' : 'queues?namespace=default'
         setStarter(false)
       }} />
@@ -227,11 +232,11 @@ function App() {
   if (session?.signedIn) return <Console session={session} refresh={identity.refresh} sessionError={identity.error} />
   if (session?.local) {
     return <main className="sign-in"><section className="panel sign-in-card setup-card">
-      <Brand /><Notice message={identity.error} />
+      <SignInHeader /><Notice message={identity.error} />
       <LocalSignIn data={session} onSignIn={firstSetup => { setStarter(firstSetup); identity.refresh() }} />
       <p className="license-link"><a href="/admin/assets/third-party-notices.txt">Third-party notices</a></p>
     </section></main>
   }
   return <SignIn data={session} loadError={identity.error} refresh={identity.refresh} />
 }
-createRoot(document.getElementById('root')!).render(<App />)
+createRoot(document.getElementById('root')!).render(<ThemeProvider><App /></ThemeProvider>)

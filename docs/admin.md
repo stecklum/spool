@@ -2,6 +2,8 @@
 
 Open `/admin/` to see broker readiness, live throughput, latency, storage pressure and recent diagnostics. Browse published topic messages and their actual fan-out, or inspect a queue or subscription by delivery state. The console ships in the broker container.
 
+Use the **Theme** selector on the sign-in screen or in the console header to choose **Light** or **Dark**. The default, **System**, follows your device as its appearance changes. The console remembers your choice in this browser for this management origin and shares it across tabs. If browser storage is blocked, the choice lasts until you reload the tab.
+
 ## Set up operator access
 
 For a fresh local Docker installation, set the `admin` password with the one-time setup code. Open the console at `http://127.0.0.1:3001/admin/`. After five minutes, the next key issuance, revocation, configuration apply or restore prompts you to **Confirm admin password** in the dialog. Confirm the password, then submit the change again. [Local setup and password reset](quickstart.md#2-open-the-console)
