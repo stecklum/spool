@@ -74,7 +74,8 @@ impl Predicates {
             "d.state='available' AND d.attempt_count<d.retry_max_attempts
              AND (d.message_expires_at_unix_ms IS NULL OR d.message_expires_at_unix_ms>({now}))"
         );
-        let due = format!("d.available_at_unix_ms<=({now}) AND {eligible}");
+        let due =
+            format!("d.ordering_blocked=0 AND d.available_at_unix_ms<=({now}) AND {eligible}");
         let delayed = format!("d.available_at_unix_ms>({now}) AND {eligible}");
         Self {
             now,

@@ -23,6 +23,7 @@ use super::*;
 
 mod batch;
 mod history;
+mod ordering;
 mod ownership;
 mod retry;
 

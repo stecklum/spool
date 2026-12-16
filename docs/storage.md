@@ -69,7 +69,7 @@ The active TTL index covers only available and leased deliveries with an expiry.
 
 ## Schema migrations
 
-The broker supports schema version **24**. All pending scripts, including the `PRAGMA user_version` update, run in one immediate transaction at startup. A version newer than the binary supports causes startup to fail.
+The broker supports schema version **25**. All pending scripts, including the `PRAGMA user_version` update, run in one immediate transaction at startup. A version newer than the binary supports causes startup to fail.
 
 | Migration | Schema change |
 | --- | --- |
@@ -97,10 +97,17 @@ The broker supports schema version **24**. All pending scripts, including the `P
 | 022 | Per-delivery attempts, upgrade boundary and reverse redrive lookup |
 | 023 | Queue and subscription retry policies, delivery snapshots and up to ten attempts |
 | 024 | Explicit consumer rejection on deliveries and their attempt histories |
+| 025 | Queue ordering keys and indexed head promotion |
 
 SDK publishes over AMQP write their short-lived receipt in the same SQLite transaction as the publish. Receipts retain the original result, delivery count and publishing identity without storing payloads or credentials. Subsequent AMQP publishes through the SDK remove expired rows in bounded batches.
 
 Keep verified backups for upgrades. Restore from a compatible backup when reverting to a binary that cannot open the upgraded schema. [Upgrade procedure](operations.md#upgrade)
+
+### Upgrading from schema 24
+
+Migration 025 adds nullable ordering keys and adds two partial indexes. Existing deliveries remain independent, including leased and scheduled work. Allow time and space for the index build and keep a verified pre-upgrade backup for rollback.
+
+The publish transaction checks an index of pending deliveries scoped by namespace, queue and key. It marks followers as blocked before commit. Receive filters on this flag before the batch limit. A SQLite trigger promotes the oldest still-pending delivery by ID when the head becomes terminal, including in batch settlement and TTL recovery. A follower expiring out of turn never promotes other work. Due followers count as available but not ready; the key appears in message details.
 
 ### Upgrading from schema 23
 

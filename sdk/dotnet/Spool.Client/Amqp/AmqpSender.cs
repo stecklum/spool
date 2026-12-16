@@ -213,6 +213,8 @@ internal sealed class AmqpSender : IAsyncDisposable
         }
 
         var annotations = new MessageAnnotations { [new Symbol("x-opt-spool-receipt-id")] = receiptId.ToString("D") };
+        if (input.OrderingKey is { } key)
+            annotations[new Symbol("x-opt-spool-ordering-key")] = key;
         if (input.ScheduledAt is { } time)
             annotations[new Symbol("x-opt-spool-scheduled-at")] = time.ToUnixTimeMilliseconds();
 

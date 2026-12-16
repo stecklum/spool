@@ -18,7 +18,7 @@ The paths below are relative to `/v1/namespaces/{namespace}`. Use a credential a
 
 | Method and path | Request | Success |
 | --- | --- | --- |
-| `POST /publish` | `target`, `subject`, `contentType`, `payloadBase64`. Optional `headers`, `correlationId`, `deduplicationKey`, `ttlMs` and `scheduledAtUnixMs`. | 201 `created` or 200 `existing`. Both include `messageId`, `acceptedAtUnixMs` and `deliveryCount`. |
+| `POST /publish` | `target`, `subject`, `contentType`, `payloadBase64`. Optional `headers`, `correlationId`, `deduplicationKey`, `orderingKey` (queue only), `ttlMs` and `scheduledAtUnixMs`. | 201 `created` or 200 `existing`. Both include `messageId`, `acceptedAtUnixMs` and `deliveryCount`. |
 | `POST /receive` | `target`, optional `limit` (1–16, default 1) and `waitMs` (0–30,000, default 0). | 200 with `deliveries`. Each item has `deliveryId`, `attemptCount`, `lease` and `message`. An empty result is `{"deliveries":[]}`. |
 | `POST /deliveries/{id}/complete` | `{"leaseToken":"<token>"}` | 204 |
 | `POST /deliveries/{id}/renew` | Same lease token body. | 200 with `token` and `expiresAtUnixMs`. |
@@ -29,6 +29,8 @@ The paths below are relative to `/v1/namespaces/{namespace}`. Use a credential a
 A lost lease is a 409 for individual settlement. In a valid batch it is a per-item outcome, so a lost lease does not prevent other valid leases from committing. A storage error can abort the entire batch. [Lease and retry semantics](messaging.md#delivery-lifecycle)
 
 Use `dead-letter` for a permanent error. The caller needs consume permission on the target and the current lease for that application. The broker records the fixed reason `consumer_rejected` and the settlement time on the current attempt. Send only the lease token. A second request after a successful settlement returns 409 `lease_lost`. If the response was lost, inspect the delivery history to determine the outcome.
+
+Set `"orderingKey": "order:42"` on related queue messages for [sequential leasing](messaging.md#queue-ordering). The key is included on received messages when set. Topics and invalid keys return HTTP 400.
 
 Set `scheduledAtUnixMs` to an integer UTC Unix timestamp in milliseconds to delay the first reservation. New scheduled messages must be in the next 30 days according to the broker clock. Out-of-range timestamps return HTTP 400 with `invalid_schedule`. `ttlMs` starts at the scheduled time. Keep `scheduledAtUnixMs` unchanged when retrying a deduplicated publish.
 

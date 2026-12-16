@@ -8,6 +8,7 @@ use ntex_amqp::{
 };
 use ntex_bytes::Bytes;
 
+const ORDERING_ANNOTATION: &str = "x-opt-spool-ordering-key";
 const SCHEDULE_ANNOTATION: &str = "x-opt-spool-scheduled-at";
 
 use crate::broker::{
@@ -35,53 +36,58 @@ pub(super) fn decode(
     let mut ttl = None;
     let mut properties = None;
     let mut receipt_id = None;
+    let mut ordering_key = None;
     let mut schedule = None;
     let mut application_properties = None;
     let mut payload = None;
     let mut last_section = 0;
     while !encoded.is_empty() {
-        let next_section =
-            match Section::decode(&mut encoded).map_err(|_| AmqpError::decode_error())? {
-                Section::Header(header) => {
-                    ttl = header.ttl();
-                    1
+        let next_section = match Section::decode(&mut encoded)
+            .map_err(|_| AmqpError::decode_error())?
+        {
+            Section::Header(header) => {
+                ttl = header.ttl();
+                1
+            }
+            Section::MessageAnnotations(annotations) => {
+                if annotations.0.is_empty() {
+                    return Err(invalid_metadata());
                 }
-                Section::MessageAnnotations(annotations) => {
-                    if annotations.0.is_empty() {
-                        return Err(invalid_metadata());
-                    }
-                    for (key, value) in annotations.0 {
-                        match (key.as_str(), value) {
-                            ("x-opt-spool-receipt-id", Variant::String(id))
-                                if sdk && receipt_id.is_none() =>
-                            {
-                                receipt_id = Some(
-                                    uuid::Uuid::parse_str(id.as_str())
-                                        .map_err(|_| invalid_metadata())?,
-                                );
-                            }
-                            (SCHEDULE_ANNOTATION, Variant::Long(time)) if schedule.is_none() => {
-                                schedule = Some(time);
-                            }
-                            _ => return Err(invalid_metadata()),
+                for (key, value) in annotations.0 {
+                    match (key.as_str(), value) {
+                        ("x-opt-spool-receipt-id", Variant::String(id))
+                            if sdk && receipt_id.is_none() =>
+                        {
+                            receipt_id = Some(
+                                uuid::Uuid::parse_str(id.as_str())
+                                    .map_err(|_| invalid_metadata())?,
+                            );
                         }
+                        (ORDERING_ANNOTATION, Variant::String(key)) if ordering_key.is_none() => {
+                            ordering_key = Some(key.as_str().to_owned());
+                        }
+                        (SCHEDULE_ANNOTATION, Variant::Long(time)) if schedule.is_none() => {
+                            schedule = Some(time);
+                        }
+                        _ => return Err(invalid_metadata()),
                     }
-                    2
                 }
-                Section::Properties(value) => {
-                    properties = Some(value);
-                    3
-                }
-                Section::ApplicationProperties(value) => {
-                    application_properties = Some(value);
-                    4
-                }
-                Section::Data(data) => {
-                    payload = Some(data);
-                    5
-                }
-                _ => return Err(unsupported()),
-            };
+                2
+            }
+            Section::Properties(value) => {
+                properties = Some(value);
+                3
+            }
+            Section::ApplicationProperties(value) => {
+                application_properties = Some(value);
+                4
+            }
+            Section::Data(data) => {
+                payload = Some(data);
+                5
+            }
+            _ => return Err(unsupported()),
+        };
         if next_section <= last_section {
             return Err(unsupported());
         }
@@ -118,6 +124,11 @@ pub(super) fn decode(
     if let Some(ttl) = ttl {
         message =
             message.with_ttl(MessageTtl::try_from(u64::from(ttl)).map_err(|_| invalid_metadata())?);
+    }
+    if let Some(key) = ordering_key {
+        message = message
+            .with_ordering_key(key)
+            .map_err(|_| invalid_metadata())?;
     }
     if let Some(time) = schedule {
         message = message.with_schedule(time);
@@ -196,6 +207,9 @@ pub(super) fn encode(item: &LeasedDelivery, sdk: bool) -> Result<Message, StoreE
     for (name, value) in source.metadata().headers().values() {
         message.set_app_property(name.clone(), value.clone());
     }
+    if let Some(key) = source.ordering_key() {
+        message.add_message_annotation(ORDERING_ANNOTATION, key.to_owned());
+    }
     if sdk {
         let lease = item.lease();
         message
@@ -225,6 +239,33 @@ fn unsupported() -> AmqpError {
 
 fn invalid_metadata() -> AmqpError {
     AmqpError::invalid_field().text("invalid message metadata or payload")
+}
+
+#[cfg(test)]
+#[test]
+fn ordering_annotation_requires_a_queue_and_a_string() {
+    let transfer = |value: Variant| {
+        let mut message = Message::with_body(Bytes::from_static(b"body"));
+        message.set_properties(|props| *props.subject_mut() = Some("job".into()));
+        message.add_message_annotation(ORDERING_ANNOTATION, value);
+        let mut bytes = ntex_bytes::BytePages::default();
+        message.encode(&mut bytes);
+        Transfer::build()
+            .body(TransferBody::Data(bytes.freeze()))
+            .finish()
+    };
+    let queue = PublishTarget::Queue("jobs".parse().unwrap());
+    let topic = PublishTarget::Topic("jobs".parse().unwrap());
+    let wire = transfer(Variant::String("order:42".into()));
+    assert_eq!(
+        decode(&wire, queue.clone(), false)
+            .unwrap()
+            .0
+            .ordering_key(),
+        Some("order:42")
+    );
+    assert!(decode(&wire, topic, false).is_err());
+    assert!(decode(&transfer(Variant::Long(42)), queue, false).is_err());
 }
 
 #[cfg(test)]
@@ -261,6 +302,8 @@ async fn negotiated_limit_applies_to_the_encoded_envelope_before_reservation() {
         )
         .unwrap(),
     )
+    .unwrap()
+    .with_ordering_key("order:42".into())
     .unwrap();
     store.publish(ns.clone(), message).await.unwrap();
     let receive = |limit| {
@@ -280,6 +323,12 @@ async fn negotiated_limit_applies_to_the_encoded_envelope_before_reservation() {
     let (item, prepared) = receive(4096).await.unwrap().deliveries.pop().unwrap();
     assert_eq!(item.attempt_count().get(), 1);
     assert_eq!(prepared.unwrap(), encode(&item, true).unwrap());
+    for sdk in [false, true] {
+        assert!(
+            matches!(encode(&item, sdk).unwrap().message_annotation(ORDERING_ANNOTATION),
+            Some(Variant::String(key)) if key.as_str() == "order:42")
+        );
+    }
     drop(store);
     worker.join().await.unwrap();
 }

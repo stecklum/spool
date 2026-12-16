@@ -157,7 +157,15 @@ internal sealed class AmqpConsumer(AmqpConnection connection, SpoolTransportSett
             };
             var message = new BrokerMessage(WireValue.Id(id.ToString(CultureInfo.InvariantCulture)), originalTarget,
                 subject, contentType, payload.ToArray(), headers.AsReadOnly(), properties.GetCorrelationId() as string,
-                deduplicationKey, ttl, WireValue.Time(Required<long>(packet, "x-opt-spool-accepted-at")));
+                deduplicationKey, ttl, WireValue.Time(Required<long>(packet, "x-opt-spool-accepted-at")))
+            {
+                OrderingKey = Annotation(packet, "x-opt-spool-ordering-key") switch
+                {
+                    string value => value,
+                    null => null,
+                    _ => throw new JsonException()
+                }
+            };
             return new(target, lease, WireValue.Attempts((ulong)(packet.Header?.DeliveryCount ?? 0) + 1), message);
         }
         catch (JsonException)

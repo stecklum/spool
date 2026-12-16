@@ -14,6 +14,7 @@ internal sealed class PublishMessage
     public IReadOnlyList<MessageHeader> Headers { get; init; } = [];
     public string? CorrelationId { get; init; }
     public string? DeduplicationKey { get; init; }
+    public string? OrderingKey { get; init; }
     public TimeSpan? TimeToLive { get; init; }
     public DateTimeOffset? ScheduledAt { get; init; }
 }
@@ -46,7 +47,10 @@ public sealed record BrokerMessage(
     string? CorrelationId,
     string? DeduplicationKey,
     TimeSpan? TimeToLive,
-    DateTimeOffset AcceptedAt);
+    DateTimeOffset AcceptedAt)
+{
+    public string? OrderingKey { get; init; }
+}
 
 [DebuggerDisplay("Lease {DeliveryId} (token redacted)")]
 internal sealed class LeaseHandle

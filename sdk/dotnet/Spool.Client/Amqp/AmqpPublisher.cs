@@ -32,6 +32,7 @@ internal sealed class AmqpPublisher(
             Payload = message.Payload.ToArray(),
             Headers = Array.AsReadOnly(message.Headers.ToArray()),
             CorrelationId = message.CorrelationId,
+            OrderingKey = message.OrderingKey,
             DeduplicationKey = message.DeduplicationKey,
             TimeToLive = message.TimeToLive,
             ScheduledAt = message.ScheduledAt

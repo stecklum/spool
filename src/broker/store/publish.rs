@@ -220,6 +220,7 @@ fn has_same_content(original: &NewMessage, incoming: &NewMessage) -> bool {
     original.subject() == incoming.subject()
         && original.content_type() == incoming.content_type()
         && original.payload() == incoming.payload()
+        && original.ordering_key() == incoming.ordering_key()
         && original.ttl() == incoming.ttl()
         && original.scheduled_at_unix_ms() == incoming.scheduled_at_unix_ms()
         && original.metadata().headers() == incoming.metadata().headers()
@@ -288,6 +289,7 @@ pub(super) fn insert_deliveries(
                 inserted.available_at_unix_ms - offset,
                 inserted.expires_at_unix_ms.map(|expiry| expiry - offset),
                 offset,
+                inserted.ordering_key.as_deref(),
             ])
             .map_err(StoreError::Publish)?;
         if inserted_count != 1 {

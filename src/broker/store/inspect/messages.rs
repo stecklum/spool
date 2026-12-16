@@ -64,6 +64,8 @@ pub(in crate::broker) struct MessageDetail {
     ttl_ms: Option<i64>,
     correlation_id: Option<String>,
     deduplication_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ordering_key: Option<String>,
     payload_base64: Option<String>,
     scheduled_at_ms: Option<i64>,
     deliveries: Vec<DeliveryRow>,
@@ -333,11 +335,11 @@ fn message(
     let tx = db.transaction()?;
     let sql = if payload {
         "SELECT namespace, subject, content_type, headers_json, accepted_at_unix_ms, expires_at_unix_ms,
-          ttl_ms, correlation_id, deduplication_key, payload, scheduled_at_unix_ms FROM messages WHERE id=?1
+          ttl_ms, correlation_id, deduplication_key, payload, scheduled_at_unix_ms, ordering_key FROM messages WHERE id=?1
           AND (?2 IS NULL OR namespace IN (SELECT value FROM json_each(?2)))"
     } else {
         "SELECT namespace, subject, content_type, headers_json, accepted_at_unix_ms, expires_at_unix_ms,
-          ttl_ms, correlation_id, deduplication_key, NULL, scheduled_at_unix_ms FROM messages WHERE id=?1
+          ttl_ms, correlation_id, deduplication_key, NULL, scheduled_at_unix_ms, ordering_key FROM messages WHERE id=?1
           AND (?2 IS NULL OR namespace IN (SELECT value FROM json_each(?2)))"
     };
     let detail = tx
@@ -365,6 +367,7 @@ fn message(
                 deduplication_key: row.get(8)?,
                 payload_base64: encoded,
                 scheduled_at_ms: row.get(10)?,
+                ordering_key: row.get(11)?,
                 deliveries: Vec::new(),
                 next_before: None,
             })

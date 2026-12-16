@@ -51,6 +51,7 @@ public sealed class MessageContext<T>
         ContentType = delivery.Message.ContentType;
         Headers = delivery.Message.Headers;
         CorrelationId = delivery.Message.CorrelationId;
+        OrderingKey = delivery.Message.OrderingKey;
         DeduplicationKey = delivery.Message.DeduplicationKey;
         TimeToLive = delivery.Message.TimeToLive;
         AcceptedAt = delivery.Message.AcceptedAt;
@@ -86,6 +87,7 @@ public sealed class MessageContext<T>
     public IReadOnlyList<MessageHeader> Headers { get; }
     public string? CorrelationId { get; }
     public string? DeduplicationKey { get; }
+    public string? OrderingKey { get; }
     public TimeSpan? TimeToLive { get; }
     public DateTimeOffset AcceptedAt { get; }
 }

@@ -352,6 +352,7 @@ struct RawStoredMessage {
     headers_json: String,
     correlation_id: Option<String>,
     deduplication_key: Option<String>,
+    ordering_key: Option<String>,
     accepted_at_unix_ms: i64,
     ttl_ms: Option<i64>,
     scheduled_at_unix_ms: Option<i64>,
@@ -369,6 +370,7 @@ impl RawStoredMessage {
             payload: row.get("payload")?,
             headers_json: row.get("headers_json")?,
             correlation_id: row.get("correlation_id")?,
+            ordering_key: row.get("ordering_key")?,
             deduplication_key: row.get("deduplication_key")?,
             accepted_at_unix_ms: row.get("accepted_at_unix_ms")?,
             ttl_ms: row.get("ttl_ms")?,
@@ -417,6 +419,11 @@ impl TryFrom<RawStoredMessage> for StoredMessage {
 
         let available_at = initial_availability(raw.accepted_at_unix_ms, raw.scheduled_at_unix_ms)
             .map_err(|_| StoreError::invalid_stored_data("scheduled_at_unix_ms", None))?;
+        if let Some(key) = raw.ordering_key {
+            message = message
+                .with_ordering_key(key)
+                .map_err(|error| StoreError::invalid_stored_data("ordering_key", Some(error)))?;
+        }
         if let Some(schedule) = raw.scheduled_at_unix_ms {
             message = message.with_schedule(schedule);
         }
@@ -611,6 +618,7 @@ fn initial_availability(accepted: i64, schedule: Option<i64>) -> Result<i64, Sto
 }
 
 struct InsertedMessage {
+    ordering_key: Option<String>,
     id: MessageId,
     accepted_at: SystemTime,
     available_at_unix_ms: i64,
@@ -672,12 +680,14 @@ fn insert_message_at(
                 ttl_ms,
                 acceptance_expires_at,
                 schedule,
+                message.ordering_key(),
             ],
         )
         .map_err(StoreError::Insert)?;
     let id = message_id_from_sql(connection.last_insert_rowid()).map_err(StoreError::Message)?;
 
     Ok(InsertedMessage {
+        ordering_key: message.ordering_key().map(str::to_owned),
         id,
         accepted_at,
         available_at_unix_ms,

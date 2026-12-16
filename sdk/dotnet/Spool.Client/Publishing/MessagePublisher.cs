@@ -7,6 +7,7 @@ public sealed class PublishOptions
     public IReadOnlyList<MessageHeader> Headers { get; init; } = [];
     public string? CorrelationId { get; init; }
     public string? DeduplicationKey { get; init; }
+    public string? OrderingKey { get; init; }
     public TimeSpan? TimeToLive { get; init; }
     /// <summary>The earliest time the broker may deliver the message. TimeToLive starts at this time.</summary>
     public DateTimeOffset? ScheduledAt { get; init; }
@@ -54,6 +55,7 @@ public sealed class MessagePublisher
             Payload = payload,
             Headers = options.Headers,
             CorrelationId = options.CorrelationId,
+            OrderingKey = options.OrderingKey,
             DeduplicationKey = options.DeduplicationKey,
             TimeToLive = options.TimeToLive,
             ScheduledAt = options.ScheduledAt

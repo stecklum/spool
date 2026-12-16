@@ -67,6 +67,7 @@ public sealed class ClientTests
             Assert.Equal(Payload, body.GetProperty("payloadBase64").GetBytesFromBase64());
             Assert.Equal("request-1", body.GetProperty("correlationId").GetString());
             Assert.Equal("stable", body.GetProperty("deduplicationKey").GetString());
+            Assert.False(body.TryGetProperty("orderingKey", out _));
             Assert.Equal(300_001, body.GetProperty("ttlMs").GetInt64());
             Assert.Equal("two", body.GetProperty("headers")[1][1].GetString());
             return Receipt();

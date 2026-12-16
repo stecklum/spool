@@ -23,7 +23,9 @@ internal sealed record TargetDto(string Kind, string? Name = null, string? Topic
 
 internal sealed record PublishDto(TargetDto Target, string Subject, string ContentType,
     ReadOnlyMemory<byte> PayloadBase64, string[][] Headers, string? CorrelationId, string? DeduplicationKey, long? TtlMs,
-    long? ScheduledAtUnixMs);
+    long? ScheduledAtUnixMs,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? OrderingKey);
 
 internal sealed record ReceiveDto(TargetDto Target, int Limit, long WaitMs);
 internal sealed record SettlementDto(string LeaseToken);
@@ -67,6 +69,7 @@ internal sealed class MessageDto
     public required string[][] Headers { get; init; }
     public string? CorrelationId { get; init; }
     public string? DeduplicationKey { get; init; }
+    public string? OrderingKey { get; init; }
     public long? TtlMs { get; init; }
     public required long AcceptedAtUnixMs { get; init; }
 
@@ -76,7 +79,7 @@ internal sealed class MessageDto
         Array.AsReadOnly(Headers.Select(header => header is [not null, not null]
             ? new MessageHeader(header[0], header[1]) : throw new JsonException()).ToArray()),
         CorrelationId, DeduplicationKey,
-        TtlMs is { } ttl ? WireValue.Ttl(ttl) : null, WireValue.Time(AcceptedAtUnixMs));
+        TtlMs is { } ttl ? WireValue.Ttl(ttl) : null, WireValue.Time(AcceptedAtUnixMs)) { OrderingKey = OrderingKey };
 }
 
 internal sealed class LeaseDto
