@@ -159,7 +159,7 @@ Run the local Unix CLI with filesystem access to the live database and its SQLit
 ```sh
 spoolctl backup create --source /var/lib/spool/spool.db --output /backups/spool-001.db
 spoolctl backup verify /backups/spool-001.db
-spoolctl backup verify /backups/spool-001.db --expect-schema 24
+spoolctl backup verify /backups/spool-001.db --expect-schema 25
 ```
 
 Use a fresh output name in a trusted directory on a local filesystem supporting hard links and directory sync. Keep other writers away from the backup and its sidecar names. Creation reads a consistent snapshot through SQLite's online backup API without issuing a source checkpoint. Producers and consumers can continue in WAL mode. The read transaction can delay WAL recycling during the copy. Budget space for a full database copy, journal overhead and continued WAL growth. A five-minute deadline covers copying in 128-page steps and validation, with one-second SQLite busy waits. Blocking filesystem calls can take longer.

@@ -9,13 +9,13 @@ SELECT
     m.payload,
     m.headers_json,
     m.correlation_id,
-    m.deduplication_key,
+    m.deduplication_key, m.ordering_key,
     m.accepted_at_unix_ms,
     m.ttl_ms,
     m.expires_at_unix_ms,
     d.message_expires_at_unix_ms AS delivery_expiration_ms,
     m.scheduled_at_unix_ms
-FROM deliveries AS d
+FROM deliveries AS d INDEXED BY deliveries_receive_queue_heads
 LEFT JOIN messages AS m
     ON m.id = d.message_id
    AND m.namespace = d.namespace
@@ -24,7 +24,7 @@ LEFT JOIN messages AS m
 WHERE d.namespace = ?1
   AND d.target_kind = 'queue'
   AND d.target_name = ?2
-  AND d.state = 'available'
+  AND d.state = 'available' AND d.ordering_blocked = 0
   AND d.attempt_count < d.retry_max_attempts
   AND (d.message_expires_at_unix_ms IS NULL OR d.message_expires_at_unix_ms > ?3)
   AND d.available_at_unix_ms <= ?3

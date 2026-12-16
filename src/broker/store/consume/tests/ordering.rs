@@ -1,0 +1,238 @@
+use super::*;
+use crate::broker::message::MessageTtl;
+
+fn keyed(target: &PublishTarget, payload: &'static [u8]) -> NewMessage {
+    message_with_key(target.clone(), Bytes::from_static(payload), None)
+        .with_ordering_key("x".into())
+        .unwrap()
+}
+
+fn settlement(ns: &EntityName, item: &LeasedDelivery) -> LeaseSettlement {
+    LeaseSettlement::new(ns.clone(), item.id(), item.lease().token())
+}
+
+fn future() -> u64 {
+    system_time_to_unix_ms(SystemTime::now()).unwrap() as u64 + 60_000
+}
+
+#[test]
+fn scheduled_head_survives_restart_retry_and_stale_settlement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spool.db");
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    let ns = "demo".parse().unwrap();
+    store.create_namespace(&ns).unwrap();
+    let (target, queue) = create_queue(&mut store, &ns, "jobs");
+    let start = future();
+    let first = created(
+        store
+            .publish(&ns, keyed(&target, b"one").with_schedule(start as i64))
+            .unwrap(),
+    );
+    let second = created(store.publish(&ns, keyed(&target, b"two")).unwrap());
+    let early = store
+        .receive_batch_with_clock(&ConsumerAccess::Trusted, &ns, &queue, 10, || {
+            time(start - 1)
+        })
+        .unwrap();
+    assert!(early.deliveries.is_empty());
+    assert_eq!(early.next_wakeup_at_unix_ms, Some(start as i64));
+    let lease = receive_at(&mut store, &ns, &queue, start);
+    assert_eq!(lease.message().id(), first.message_id());
+    let stale = settlement(&ns, &lease);
+    store
+        .abandon_with_clock(&ConsumerAccess::Trusted, &stale, || time(start))
+        .unwrap();
+    drop(store);
+
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    assert!(
+        store
+            .receive_with_clock(&ns, &queue, || time(start + 999))
+            .unwrap()
+            .is_none()
+    );
+    let retry = receive_at(&mut store, &ns, &queue, start + 1000);
+    assert_eq!(retry.message().id(), first.message_id());
+    assert!(matches!(
+        store.complete_with_clock(&ConsumerAccess::Trusted, &stale, || time(start + 1001)),
+        Err(StoreError::LeaseLost)
+    ));
+    assert!(
+        store
+            .receive_with_clock(&ns, &queue, || time(start + 1002))
+            .unwrap()
+            .is_none()
+    );
+    store
+        .dead_letter_with_clock(&ConsumerAccess::Trusted, &settlement(&ns, &retry), || {
+            time(start + 1003)
+        })
+        .unwrap();
+    store
+        .redrive(
+            &[delivery_id_to_sql(retry.id()).unwrap()],
+            false,
+            "operator",
+            None,
+        )
+        .unwrap();
+    let next = receive_at(&mut store, &ns, &queue, start + 1004);
+    assert_eq!(next.message().id(), second.message_id());
+    assert!(
+        store
+            .receive_with_clock(&ns, &queue, || time(start + 1005))
+            .unwrap()
+            .is_none()
+    );
+    store
+        .complete_with_clock(&ConsumerAccess::Trusted, &settlement(&ns, &next), || {
+            time(start + 1006)
+        })
+        .unwrap();
+    let copy = receive_at(&mut store, &ns, &queue, start + 1007);
+    assert_ne!(copy.message().id(), first.message_id());
+    assert_eq!(copy.message().message().ordering_key(), Some("x"));
+}
+
+#[test]
+fn follower_expiry_does_not_unlock_the_key_but_head_expiry_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&dir.path().join("spool.db")).unwrap();
+    let ns = "demo".parse().unwrap();
+    store.create_namespace(&ns).unwrap();
+    let (target, queue) = create_queue(&mut store, &ns, "jobs");
+    let start = future();
+    store
+        .publish(
+            &ns,
+            keyed(&target, b"one")
+                .with_schedule(start as i64)
+                .with_ttl(MessageTtl::try_from(1000).unwrap()),
+        )
+        .unwrap();
+    store
+        .publish(
+            &ns,
+            keyed(&target, b"two").with_ttl(MessageTtl::try_from(1000).unwrap()),
+        )
+        .unwrap();
+    let third = created(store.publish(&ns, keyed(&target, b"three")).unwrap());
+    assert!(
+        store
+            .receive_with_clock(&ns, &queue, || time(start - 1))
+            .unwrap()
+            .is_none()
+    );
+    let head = receive_at(&mut store, &ns, &queue, start);
+    assert_eq!(head.message().message().payload().as_ref(), b"one");
+    assert!(
+        store
+            .receive_with_clock(&ns, &queue, || time(start + 999))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        receive_at(&mut store, &ns, &queue, start + 1000)
+            .message()
+            .id(),
+        third.message_id()
+    );
+}
+
+#[test]
+fn keys_do_not_cross_namespaces_or_queues() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&dir.path().join("spool.db")).unwrap();
+    for scope in ["demo", "other"] {
+        let ns = scope.parse().unwrap();
+        store.create_namespace(&ns).unwrap();
+        for name in ["jobs", "work"] {
+            let (target, queue) = create_queue(&mut store, &ns, name);
+            let first = created(store.publish(&ns, keyed(&target, b"head")).unwrap());
+            store.publish(&ns, keyed(&target, b"next")).unwrap();
+            assert_eq!(
+                store.receive(&ns, &queue).unwrap().unwrap().message().id(),
+                first.message_id()
+            );
+            assert!(store.receive(&ns, &queue).unwrap().is_none());
+        }
+    }
+}
+
+#[test]
+fn expired_lease_retries_the_head_before_its_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&dir.path().join("spool.db")).unwrap();
+    let ns = "demo".parse().unwrap();
+    store.create_namespace(&ns).unwrap();
+    let (target, queue) = create_queue(&mut store, &ns, "jobs");
+    let first = created(store.publish(&ns, keyed(&target, b"head")).unwrap());
+    let second = created(store.publish(&ns, keyed(&target, b"next")).unwrap());
+    let start = future();
+    let old = receive_at(&mut store, &ns, &queue, start);
+    assert!(
+        store
+            .receive_with_clock(&ns, &queue, || time(start + 30_000))
+            .unwrap()
+            .is_none()
+    );
+    let retry = receive_at(&mut store, &ns, &queue, start + 31_000);
+    assert_eq!(retry.message().id(), first.message_id());
+    assert!(matches!(
+        store.complete_with_clock(&ConsumerAccess::Trusted, &settlement(&ns, &old), || time(
+            start + 31_001
+        )),
+        Err(StoreError::LeaseLost)
+    ));
+    assert!(
+        store
+            .receive_with_clock(&ns, &queue, || time(start + 31_002))
+            .unwrap()
+            .is_none()
+    );
+    store
+        .complete_batch_with_clock(
+            &ConsumerAccess::Trusted,
+            &ns,
+            &[settlement(&ns, &retry)],
+            || time(start + 31_003),
+        )
+        .unwrap();
+    assert_eq!(
+        receive_at(&mut store, &ns, &queue, start + 31_004)
+            .message()
+            .id(),
+        second.message_id()
+    );
+}
+
+#[test]
+fn migration_025_keeps_legacy_queue_work_independent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spool.db");
+    let db = crate::broker::store::tests::database_at_version(&path, 24);
+    db.execute_batch(
+        "INSERT INTO namespaces(name) VALUES ('demo');
+         INSERT INTO queues(namespace,name) VALUES ('demo','jobs');
+         INSERT INTO messages(namespace,target_kind,target_name,subject,content_type,payload,headers_json,accepted_at_unix_ms)
+         VALUES ('demo','queue','jobs','job','text/plain',X'00','[]',1),
+                ('demo','queue','jobs','job','text/plain',X'00','[]',1);
+         INSERT INTO deliveries(namespace,message_id,target_kind,target_name,available_at_unix_ms)
+         SELECT namespace,id,target_kind,target_name,accepted_at_unix_ms FROM messages;"
+    ).unwrap();
+    drop(db);
+    let mut store = SqliteMessageStore::open(&path).unwrap();
+    let ns = "demo".parse().unwrap();
+    let queue = DeliveryTarget::Queue("jobs".parse().unwrap());
+    let batch = store
+        .receive_batch_with_clock(&ConsumerAccess::Trusted, &ns, &queue, 10, || time(5000))
+        .unwrap();
+    assert_eq!(batch.deliveries.len(), 2);
+    assert!(
+        batch
+            .deliveries
+            .iter()
+            .all(|d| d.message().message().ordering_key().is_none())
+    );
+}

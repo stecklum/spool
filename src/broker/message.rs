@@ -27,6 +27,7 @@ pub(crate) enum MessageError {
     HeadersTooLarge,
     InvalidCorrelationId,
     InvalidDeduplicationKey,
+    InvalidOrderingKey,
     InvalidTtl,
 }
 
@@ -50,6 +51,7 @@ impl Display for MessageError {
             MessageError::HeadersTooLarge => write!(f, "headers too large"),
             MessageError::InvalidCorrelationId => write!(f, "invalid correlation id"),
             MessageError::InvalidDeduplicationKey => write!(f, "invalid deduplication key"),
+            MessageError::InvalidOrderingKey => write!(f, "invalid queue ordering key"),
             MessageError::InvalidTtl => {
                 write!(f, "message TTL must be between 1 second and 7 days")
             }
@@ -335,6 +337,7 @@ pub(crate) struct NewMessage {
     metadata: MessageMetadata,
     ttl: Option<MessageTtl>,
     scheduled_at_unix_ms: Option<i64>,
+    ordering_key: Option<String>,
 }
 
 impl NewMessage {
@@ -360,7 +363,23 @@ impl NewMessage {
             metadata,
             ttl: None,
             scheduled_at_unix_ms: None,
+            ordering_key: None,
         })
+    }
+
+    pub(crate) fn with_ordering_key(mut self, key: String) -> Result<Self, MessageError> {
+        if !matches!(self.target, PublishTarget::Queue(_))
+            || !(1..=128).contains(&key.len())
+            || !key.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(MessageError::InvalidOrderingKey);
+        }
+        self.ordering_key = Some(key);
+        Ok(self)
+    }
+
+    pub(crate) fn ordering_key(&self) -> Option<&str> {
+        self.ordering_key.as_deref()
     }
 
     pub(crate) fn with_ttl(mut self, ttl: MessageTtl) -> Self {

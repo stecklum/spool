@@ -9,7 +9,7 @@ SELECT
     m.payload,
     m.headers_json,
     m.correlation_id,
-    m.deduplication_key,
+    m.deduplication_key, m.ordering_key,
     m.accepted_at_unix_ms,
     m.ttl_ms,
     m.expires_at_unix_ms,

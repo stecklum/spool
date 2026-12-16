@@ -90,6 +90,7 @@ pub(super) struct PublishRequest {
     headers: Vec<(String, String)>,
     correlation_id: Option<String>,
     deduplication_key: Option<String>,
+    ordering_key: Option<String>,
     ttl_ms: Option<u64>,
     scheduled_at_unix_ms: Option<i64>,
 }
@@ -115,6 +116,9 @@ impl TryFrom<PublishRequest> for NewMessage {
             MessageMetadata::try_new(headers, request.correlation_id, request.deduplication_key)?;
         let mut message =
             NewMessage::try_new(target, subject, content_type, payload.into(), metadata)?;
+        if let Some(key) = request.ordering_key {
+            message = message.with_ordering_key(key)?;
+        }
         if let Some(ttl) = request.ttl_ms {
             message = message.with_ttl(MessageTtl::try_from(ttl)?);
         }
@@ -170,6 +174,8 @@ struct MessageDto {
     headers: Vec<(String, String)>,
     correlation_id: Option<String>,
     deduplication_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ordering_key: Option<String>,
     ttl_ms: Option<u64>,
     accepted_at_unix_ms: i64,
 }
@@ -193,6 +199,7 @@ impl TryFrom<&StoredMessage> for MessageDto {
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
             correlation_id: metadata.correlation_id().clone(),
+            ordering_key: message.ordering_key().map(str::to_owned),
             deduplication_key: metadata.deduplication_key().clone(),
             ttl_ms: message.ttl().map(MessageTtl::as_millis),
             accepted_at_unix_ms: unix_millis(stored.accepted_at())?,

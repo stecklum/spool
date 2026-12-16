@@ -200,6 +200,7 @@ public sealed partial class BrokerIntegrationTests
         var options = new PublishOptions
         {
             DeduplicationKey = "transport-switch",
+            OrderingKey = "order:42",
             CorrelationId = "transport-budget",
             TimeToLive = TimeSpan.FromMinutes(2),
             Headers = [new MessageHeader("x-origin", "transport-test")]
@@ -242,6 +243,7 @@ public sealed partial class BrokerIntegrationTests
         Assert.Equal(first.MessageId, retry.MessageId);
         Assert.Equal("transport-budget", retry.CorrelationId);
         Assert.Equal("transport-switch", retry.DeduplicationKey);
+        Assert.Equal("order:42", retry.OrderingKey);
         Assert.Equal(first.AcceptedAt, retry.AcceptedAt);
         Assert.Equal(TimeSpan.FromMinutes(2), retry.TimeToLive);
         Assert.Equal(new MessageHeader("x-origin", "transport-test"), Assert.Single(retry.Headers));

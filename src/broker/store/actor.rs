@@ -775,8 +775,10 @@ impl MessageStoreHandle {
         access: ConsumerAccess,
         settlement: LeaseSettlement,
     ) -> Result<(), StoreError> {
-        self.execute_on_worker("dead_letter", move |store| {
-            store.dead_letter(&access, &settlement)
+        self.execute_with_availability("dead_letter", move |store| {
+            store
+                .dead_letter(&access, &settlement)
+                .map(|()| ((), Availability::Notify))
         })
         .await
     }
@@ -1438,10 +1440,12 @@ fn run_command(
             settlement,
             response,
         } => {
-            reply!(
-                response,
-                check_access(store).and_then(|()| store.complete(&access, &settlement))
-            );
+            // Settling a queue head may expose the next delivery to a long poll.
+            let result = check_access(store).and_then(|()| store.complete(&access, &settlement));
+            if result.is_ok() {
+                availability.notify_waiters();
+            }
+            reply!(response, result);
         }
         MessageStoreCommand::CompleteBatch {
             access,
@@ -1449,14 +1453,12 @@ fn run_command(
             settlements,
             response,
         } => {
-            reply!(
-                response,
-                check_access(store).and_then(|()| store.complete_batch(
-                    &access,
-                    &namespace,
-                    &settlements
-                )),
-            );
+            let result = check_access(store)
+                .and_then(|()| store.complete_batch(&access, &namespace, &settlements));
+            if result.is_ok() {
+                availability.notify_waiters();
+            }
+            reply!(response, result);
         }
         MessageStoreCommand::Renew {
             access,

@@ -29,6 +29,7 @@ A subscription accepts 1–32 unique filters of up to 128 bytes each. An exact f
 | Headers | Up to 32 pairs, with a combined name and value budget of 8 KiB. Names use lowercase letters, digits, underscore or hyphen and are 1–64 bytes. Values are up to 1,024 bytes with no control characters. Duplicate names and reserved `authorization`, `cookie`, `set-cookie`, `traceparent` and `tracestate` names are rejected. |
 | Correlation ID | Optional 1–128 printable ASCII bytes. Use it to correlate a message with an application operation. |
 | Deduplication key | Optional 1–128 ASCII letters, digits, dots, underscores or hyphens. Reuse it for retries of one logical publish. |
+| Ordering key | Optional 1–128 visible ASCII bytes (no spaces), case-sensitive. Queues only. |
 | Scheduled delivery | Optional Unix timestamp in milliseconds. A new message can be scheduled in the next 30 days. |
 | Time to live | Optional 1,000–604,800,000 milliseconds. It starts at the scheduled time or at acceptance for immediate messages. |
 
@@ -40,9 +41,17 @@ A received message has the original publish target, payload, headers and accepta
 
 [`broker::publish`](../src/broker/publish.rs) models the publish outcome and receipt. The store commits the message, fan-out and any deduplication link together. A fresh publish returns `created`. A replay under the same namespace, target kind, target name and key returns `existing` with the original ID, acceptance time and delivery count if the content matches.
 
-Content comparison includes subject, MIME type, payload bytes, headers, correlation ID, TTL and the scheduled time. A different value under the same key returns `deduplication_conflict`. Replaying an accepted message preserves its original expiry and fan-out. Assign a new key to intentional new work.
+Content comparison includes subject, MIME type, payload bytes, headers, correlation ID, ordering key, TTL and the scheduled time. A different value under the same key returns `deduplication_conflict`. Replaying an accepted message preserves its original expiry and fan-out. Assign a new key to intentional new work.
 
 An application can lose the response after the broker commits a publish. A producer with a deduplication key can repeat the identical operation to recover the receipt. An outbox can persist the payload and key together with the producer's business transaction.
+
+## Queue ordering
+
+Set the same `orderingKey` on related messages in one namespace and queue. For example, publish A1 and A2 with `order:42` and B1 with `order:43`. A batch can lease A1 and B1 together. No consumer can lease A2 until A1 completes or is dead-lettered (including TTL expiry). Different queues, namespaces and keys are independent. Omit the key for normal concurrent processing. Topics reject ordering keys.
+
+Order is broker acceptance order, not producer timestamps. An initially scheduled head blocks its followers immediately. Retry backoff, release, lease expiry and restart preserve its place. A follower's own TTL can expire while waiting. Redrive retains the ordering key but joins the tail as a new publication. Use a distinct deduplication key per logical message; changing the ordering key on a deduplicated replay is a conflict.
+
+This guarantees one **valid lease** per key, not exactly-once execution. A disconnected handler may continue after its lease expires; stale settlement is rejected. Stop work on lease loss, keep side effects idempotent and complete only after the operation is durable. A slow or failing head delays that key, so choose the narrowest relevant scope.
 
 ## Schedule a delivery
 

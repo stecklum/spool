@@ -335,6 +335,11 @@ fn redrive_on(
             metadata,
         )
         .map_err(StoreError::Message)?;
+        if let Some(key) = original.ordering_key() {
+            message = message
+                .with_ordering_key(key.to_owned())
+                .map_err(StoreError::Message)?;
+        }
         if let Some(ttl) = original.ttl() {
             message = message.with_ttl(ttl);
         }

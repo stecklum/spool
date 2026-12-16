@@ -121,7 +121,8 @@ fn publishing_to_queue_creates_exactly_one_delivery() {
             Option::<&str>::None,
             available_at,
             None::<i64>,
-            0
+            0,
+            None::<String>
         ],
     );
     assert!(
@@ -190,7 +191,8 @@ fn topic_publish_creates_deliveries_only_for_matching_subscriptions() {
             "audit",
             available_at,
             None::<i64>,
-            0
+            0,
+            None::<String>
         ],
     );
     assert!(
@@ -209,7 +211,8 @@ fn topic_publish_creates_deliveries_only_for_matching_subscriptions() {
             "missing",
             available_at,
             None::<i64>,
-            0
+            0,
+            None::<String>
         ],
     );
     assert_eq!(missing_policy.unwrap(), 0);
@@ -237,7 +240,8 @@ fn topic_publish_creates_deliveries_only_for_matching_subscriptions() {
             "other-audit",
             available_at,
             None::<i64>,
-            0
+            0,
+            None::<String>
         ],
     );
     assert!(
@@ -613,7 +617,7 @@ fn delivery_expiration_remains_consistent() {
     assert!(matches!(
         store.connection.execute(
             INSERT_DELIVERY,
-            params!["demo", 2, "queue", "jobs", None::<String>, 0, None::<i64>, 0],
+            params!["demo", 2, "queue", "jobs", None::<String>, 0, None::<i64>, 0, None::<String>],
         ),
         Err(rusqlite::Error::SqliteFailure(error, _))
             if error.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
