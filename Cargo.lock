@@ -1545,9 +1545,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-net"
-version = "4.14.1"
+version = "4.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "856471306f051085923c7547fc5bd6fb8fa40adc579be693557c22c833f6a0e7"
+checksum = "5966ec339e0333e385e6fbbcf57778a6faac775078993fabb96d32a707e36046"
 dependencies = [
  "bitflags",
  "cfg-if",
@@ -1599,9 +1599,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-rt"
-version = "4.11.0"
+version = "4.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4757996455f6831b80455de68aaace40bc929320eedfc6e59c02cd611cc1b81b"
+checksum = "fe6ccd3874e761df42c28f195a6385a7bd9634c3109598c20c4cede86a5e130e"
 dependencies = [
  "async-channel",
  "atomic-waker",
@@ -1639,9 +1639,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-tls"
-version = "4.11.0"
+version = "4.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0dcea51b58bbbdddbb5fd390e8aa0a470b77fa695f069f99ecd7daf0f0d5055"
+checksum = "b899dc705ecb4dade72bcf638c41be25ec128453376153d59c599bccbba5ff6e"
 dependencies = [
  "base64 0.23.1",
  "hex",
@@ -2371,9 +2371,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.48"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
@@ -2953,9 +2953,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.54.1"
+version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
  "bytes",
  "libc",
