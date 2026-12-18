@@ -6,7 +6,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use uuid::Uuid;
 
@@ -34,6 +34,8 @@ mod group_commit;
 pub(super) use group_commit::run_crash_group;
 #[cfg(test)]
 mod tests;
+mod waiters;
+use waiters::Waiters;
 
 const STORE_CHANNEL_CAPACITY: usize = 32;
 const MAX_RECEIVE_WAIT: Duration = Duration::from_secs(30);
@@ -47,6 +49,7 @@ struct PublishCommand {
 pub(super) enum Availability {
     Unchanged,
     Notify,
+    Target(EntityName, DeliveryTarget),
 }
 
 impl Availability {
@@ -60,7 +63,7 @@ impl Availability {
 }
 
 type StoreOperation =
-    Box<dyn FnOnce(&mut SqliteMessageStore, &Notify, Option<&AccessGuard>) + Send>;
+    Box<dyn FnOnce(&mut SqliteMessageStore, &Waiters, Option<&AccessGuard>) + Send>;
 
 #[derive(Clone)]
 pub(in crate::broker) struct AccessGuard {
@@ -391,7 +394,7 @@ impl QueuedCommand {
 pub(crate) struct MessageStoreHandle {
     pub(in crate::broker) retention_enabled: Arc<std::sync::atomic::AtomicU64>,
     sender: mpsc::Sender<QueuedCommand>,
-    availability: Arc<Notify>,
+    availability: Arc<Waiters>,
     access_guard: Option<AccessGuard>,
 }
 
@@ -453,7 +456,14 @@ impl MessageStoreHandle {
         self.execute_with_availability("set_delivery_state", move |store| {
             store
                 .set_delivery_state(&namespace, &target, paused, &audit)
-                .map(|(state, changed)| (state, Availability::changed(changed)))
+                .map(|(state, changed)| {
+                    let wake = if changed {
+                        Availability::Target(namespace, target)
+                    } else {
+                        Availability::Unchanged
+                    };
+                    (state, wake)
+                })
         })
         .await
     }
@@ -483,8 +493,12 @@ impl MessageStoreHandle {
                     .map_or(Ok(()), |guard| guard.check_store(store))
                     .and_then(|()| work(store))
                     .map(|(value, wake)| {
-                        if matches!(wake, Availability::Notify) {
-                            availability.notify_waiters();
+                        match wake {
+                            Availability::Notify => availability.notify_waiters(),
+                            Availability::Target(namespace, target) => {
+                                availability.notify_target(&namespace, target)
+                            }
+                            Availability::Unchanged => {}
                         }
                         value
                     });
@@ -504,7 +518,7 @@ impl MessageStoreHandle {
         Self {
             sender,
             retention_enabled: Arc::default(),
-            availability: Arc::new(Notify::new()),
+            availability: Arc::new(Waiters::default()),
             access_guard: None,
         }
     }
@@ -648,8 +662,12 @@ impl MessageStoreHandle {
     }
 
     #[cfg(all(unix, feature = "amqp"))]
-    pub(in crate::broker) fn availability_changed(&self) -> impl Future<Output = ()> + '_ {
-        self.availability.notified()
+    pub(in crate::broker) fn listen(
+        &self,
+        namespace: &EntityName,
+        target: &DeliveryTarget,
+    ) -> waiters::Listener<'_> {
+        self.availability.listen(namespace, target)
     }
 
     async fn wait_for_deliveries<F: Future<Output = ()>>(
@@ -674,11 +692,14 @@ impl MessageStoreHandle {
         }
 
         let deadline = Instant::now() + max_wait;
+        let listener = self
+            .availability
+            .listen(&request.namespace, &request.target);
         loop {
             request.check()?;
             let reservation_deadline = request.deadline(deadline);
             // Observe publishes that commit between the storage check and the wait.
-            let notified = self.availability.notified();
+            let notified = listener.notified();
             let permit = tokio::select! {
                 biased;
                 _ = request.policy_changed() => return Err(StoreError::AccessChanged),
@@ -776,9 +797,11 @@ impl MessageStoreHandle {
         settlement: LeaseSettlement,
     ) -> Result<(), StoreError> {
         self.execute_with_availability("dead_letter", move |store| {
-            store
-                .dead_letter(&access, &settlement)
-                .map(|()| ((), Availability::Notify))
+            let promoted = store.dead_letter(&access, &settlement)?;
+            let wake = promoted.map_or(Availability::Unchanged, |queue| {
+                Availability::Target(settlement.namespace, DeliveryTarget::Queue(queue))
+            });
+            Ok(((), wake))
         })
         .await
     }
@@ -1247,11 +1270,11 @@ pub(in crate::broker) async fn start_local_message_store(
 async fn start_message_store_with(
     path: PathBuf,
     local_defaults: bool,
-    run: impl FnOnce(SqliteMessageStore, mpsc::Receiver<QueuedCommand>, &Notify) + Send + 'static,
+    run: impl FnOnce(SqliteMessageStore, mpsc::Receiver<QueuedCommand>, &Waiters) + Send + 'static,
 ) -> Result<(MessageStoreHandle, MessageStoreWorker), StoreError> {
     let (sender, receiver) = mpsc::channel(STORE_CHANNEL_CAPACITY);
     let (ready_tx, ready_rx) = oneshot::channel();
-    let availability = Arc::new(Notify::new());
+    let availability = Arc::new(Waiters::default());
     let worker_availability = Arc::clone(&availability);
 
     let thread = thread::Builder::new()
@@ -1303,14 +1326,14 @@ async fn start_message_store_with(
 fn run_commands(
     mut store: SqliteMessageStore,
     mut receiver: mpsc::Receiver<QueuedCommand>,
-    availability: &Notify,
+    availability: &Waiters,
 ) {
     while let Some(command) = receiver.blocking_recv() {
         run_queued(&mut store, availability, command);
     }
 }
 
-fn run_queued(store: &mut SqliteMessageStore, availability: &Notify, queued: QueuedCommand) {
+fn run_queued(store: &mut SqliteMessageStore, availability: &Waiters, queued: QueuedCommand) {
     let started = std::time::Instant::now();
     let operation = queued.command.operation();
     let attributes = [opentelemetry::KeyValue::new("operation", operation)];
@@ -1339,7 +1362,7 @@ fn run_queued(store: &mut SqliteMessageStore, availability: &Notify, queued: Que
 
 fn run_command(
     store: &mut SqliteMessageStore,
-    availability: &Notify,
+    availability: &Waiters,
     command: MessageStoreCommand,
     access_guard: Option<AccessGuard>,
 ) {
@@ -1403,9 +1426,10 @@ fn run_command(
             message,
             response,
         }) => {
+            let target = message.target().clone();
             let result = check_access(store).and_then(|()| store.publish(&namespace, *message));
             if matches!(&result, Ok(PublishOutcome::Created(_))) {
-                availability.notify_waiters();
+                availability.notify_publish(&namespace, target);
             }
             reply!(response, result);
         }
@@ -1416,10 +1440,11 @@ fn run_command(
             receipt_id,
             response,
         } => {
+            let target = message.target().clone();
             let result = check_access(store)
                 .and_then(|()| store.publish_with_receipt(&identity, *message, receipt_id));
             if matches!(&result, Ok(PublishOutcome::Created(_))) {
-                availability.notify_waiters();
+                availability.notify_publish(identity.namespace(), target);
             }
             reply!(response, result);
         }
@@ -1440,11 +1465,14 @@ fn run_command(
             settlement,
             response,
         } => {
-            // Settling a queue head may expose the next delivery to a long poll.
-            let result = check_access(store).and_then(|()| store.complete(&access, &settlement));
-            if result.is_ok() {
-                availability.notify_waiters();
-            }
+            let result = check_access(store)
+                .and_then(|()| store.complete(&access, &settlement))
+                .map(|promoted| {
+                    if let Some(queue) = promoted {
+                        availability
+                            .notify_target(&settlement.namespace, DeliveryTarget::Queue(queue));
+                    }
+                });
             reply!(response, result);
         }
         MessageStoreCommand::CompleteBatch {
@@ -1454,10 +1482,13 @@ fn run_command(
             response,
         } => {
             let result = check_access(store)
-                .and_then(|()| store.complete_batch(&access, &namespace, &settlements));
-            if result.is_ok() {
-                availability.notify_waiters();
-            }
+                .and_then(|()| store.complete_batch(&access, &namespace, &settlements))
+                .map(|batch| {
+                    for queue in batch.promoted_queues {
+                        availability.notify_target(&namespace, DeliveryTarget::Queue(queue));
+                    }
+                    batch.results
+                });
             reply!(response, result);
         }
         MessageStoreCommand::Renew {
@@ -1465,10 +1496,12 @@ fn run_command(
             settlement,
             response,
         } => {
-            let result = check_access(store).and_then(|()| store.renew(&access, &settlement));
-            if result.is_ok() {
-                availability.notify_waiters();
-            }
+            let result = check_access(store)
+                .and_then(|()| store.renew(&access, &settlement))
+                .map(|(lease, target)| {
+                    availability.notify_target(&settlement.namespace, target);
+                    lease
+                });
             reply!(response, result);
         }
         MessageStoreCommand::Abandon {
@@ -1476,10 +1509,9 @@ fn run_command(
             settlement,
             response,
         } => {
-            let result = check_access(store).and_then(|()| store.abandon(&access, &settlement));
-            if result.is_ok() {
-                availability.notify_waiters();
-            }
+            let result = check_access(store)
+                .and_then(|()| store.abandon(&access, &settlement))
+                .map(|target| availability.notify_target(&settlement.namespace, target));
             reply!(response, result);
         }
         #[cfg(all(unix, feature = "amqp"))]
@@ -1488,10 +1520,9 @@ fn run_command(
             settlement,
             response,
         } => {
-            let result = check_access(store).and_then(|()| store.release(&access, &settlement));
-            if result.is_ok() {
-                availability.notify_waiters();
-            }
+            let result = check_access(store)
+                .and_then(|()| store.release(&access, &settlement))
+                .map(|target| availability.notify_target(&settlement.namespace, target));
             reply!(response, result);
         }
         MessageStoreCommand::ListDeadLetters {

@@ -160,6 +160,7 @@ fn target_statistics_distinguish_physical_and_logical_states() {
             ("completed", 2),
             ("dead_lettered", 1),
             ("ttl_due", 2),
+            ("ordering_blocked", 0),
         ]
     );
     assert_eq!(result.oldest_pending_age_ms, Some(1000));

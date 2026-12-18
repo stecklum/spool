@@ -26,6 +26,9 @@ pub(super) const PAUSED: &str = "p.id IS NOT NULL AND p.resumed_at_ms IS NULL";
 // only been continuously available since the most recent resume.
 pub(super) const AVAILABLE_AT: &str = concat!(
     "CASE WHEN d.state='available' AND (p.id IS NULL OR p.resumed_at_ms IS NOT NULL)",
+    " AND (d.ordering_blocked=0 OR d.available_at_unix_ms>(?1-",
+    pause_offset!(),
+    "))",
     " THEN MAX(COALESCE(p.resumed_at_ms,0), MIN(d.available_at_unix_ms,9223372036854775807-",
     pause_offset!(),
     ")+",
@@ -34,6 +37,9 @@ pub(super) const AVAILABLE_AT: &str = concat!(
 );
 pub(super) const WAIT_MS: &str = concat!(
     "CASE WHEN d.state='available' AND p.id IS NOT NULL AND p.resumed_at_ms IS NULL",
+    " AND (d.ordering_blocked=0 OR d.available_at_unix_ms>(?1-",
+    pause_offset!(),
+    "))",
     " THEN MAX(d.available_at_unix_ms-(?1-",
     pause_offset!(),
     "),0) END"
@@ -63,6 +69,7 @@ struct Predicates {
     now: &'static str,
     ttl_due: String,
     ready: String,
+    ordering_blocked: String,
     paused: String,
     delayed: String,
     scheduled: String,
@@ -74,16 +81,16 @@ impl Predicates {
             "d.state='available' AND d.attempt_count<d.retry_max_attempts
              AND (d.message_expires_at_unix_ms IS NULL OR d.message_expires_at_unix_ms>({now}))"
         );
-        let due =
-            format!("d.ordering_blocked=0 AND d.available_at_unix_ms<=({now}) AND {eligible}");
+        let due = format!("d.available_at_unix_ms<=({now}) AND {eligible}");
         let delayed = format!("d.available_at_unix_ms>({now}) AND {eligible}");
         Self {
             now,
             ttl_due: format!(
                 "d.state IN ('available','leased') AND d.message_expires_at_unix_ms<=({now})"
             ),
-            ready: format!("NOT ({paused}) AND {due}"),
-            paused: format!("({paused}) AND {due}"),
+            ready: format!("NOT ({paused}) AND d.ordering_blocked=0 AND {due}"),
+            paused: format!("({paused}) AND d.ordering_blocked=0 AND {due}"),
+            ordering_blocked: format!("d.ordering_blocked=1 AND {due}"),
             scheduled: format!(
                 "d.attempt_count=0 AND d.available_at_unix_ms=m.scheduled_at_unix_ms-d.pause_offset_at_publish_ms AND {delayed}"
             ),
@@ -98,11 +105,12 @@ impl Predicates {
             WHEN d.state='available' AND d.attempt_count>=d.retry_max_attempts THEN 'attempts_exhausted'
             WHEN {scheduled} THEN 'scheduled'
             WHEN {delayed} THEN 'delayed'
+            WHEN {ordering_blocked} THEN 'ordering_blocked'
             WHEN {paused} THEN 'paused'
             WHEN {ready} THEN 'ready'
             ELSE d.state END",
             ttl_due = self.ttl_due, scheduled = self.scheduled, delayed = self.delayed,
-            paused = self.paused, ready = self.ready,
+            paused = self.paused, ready = self.ready, ordering_blocked = self.ordering_blocked,
         )
     }
 
@@ -110,6 +118,7 @@ impl Predicates {
         format!(
             include_str!("scripts/select_target_statistics.sql"),
             ready = self.ready,
+            ordering_blocked = self.ordering_blocked,
             delayed = self.delayed,
             expired_lease = EXPIRED_LEASE,
             not_removed = NOT_REMOVED,
@@ -134,6 +143,7 @@ pub(in crate::broker) struct DeliveryCounts {
     pub(super) available: u64,
     pub(super) ready: u64,
     pub(super) ready_after_resume: u64,
+    pub(super) ordering_blocked: u64,
     pub(super) delayed: u64,
     pub(super) scheduled: u64,
     pub(super) retry_delayed: u64,
@@ -146,7 +156,7 @@ pub(in crate::broker) struct DeliveryCounts {
 }
 
 impl DeliveryCounts {
-    pub(in crate::broker) fn by_state(&self) -> [(&'static str, u64); 11] {
+    pub(in crate::broker) fn by_state(&self) -> [(&'static str, u64); 12] {
         [
             ("available", self.available),
             ("ready", self.ready),
@@ -159,6 +169,7 @@ impl DeliveryCounts {
             ("completed", self.completed),
             ("dead_lettered", self.dead_lettered),
             ("ttl_due", self.ttl_due),
+            ("ordering_blocked", self.ordering_blocked),
         ]
     }
 }
@@ -194,6 +205,7 @@ fn read(row: &Row<'_>, now: i64) -> rusqlite::Result<Summary> {
             ttl_due: count(7)?,
             oldest_ready_age_ms: row.get(9)?,
             ready_after_resume: count(10)?,
+            ordering_blocked: count(14)?,
         },
         pending: available + leased,
         oldest_ms: row

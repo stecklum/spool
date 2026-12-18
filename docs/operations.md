@@ -32,12 +32,13 @@ Use OpenTelemetry target gauges to monitor configured queues and subscriptions. 
 | --- | --- |
 | `available`, `leased`, `completed`, `deadLettered` | Counts by persisted delivery state. Dead letters removed during redrive are excluded. |
 | `ready` | Immediately leasable on an active target, before TTL expiry and below the attempt limit. |
+| `orderingBlocked` | Due deliveries waiting for the current head of their ordering key. Included in `available`. Exported as `state=ordering_blocked` without individual keys as labels. |
 | `paused` | Whether the queue or subscription is paused. |
 | `readyAfterResume` | Deliveries that would be immediately leasable if the target resumed now. Exported as `state=ready_after_resume` on the target delivery gauge. |
 | `delayed` | Available at a future time, still within TTL and under the attempt limit. Includes scheduled deliveries and delayed retries. |
 | `scheduled` | Waiting for the original schedule with no delivery attempt yet. |
 | `retryDelayed` | Waiting for a retry under the broker's delivery policy. |
-| `oldestReadyAgeMs` | Time since the oldest currently ready delivery became eligible, measured in active target time. Null when no delivery is ready. |
+| `oldestReadyAgeMs` | Time since the oldest currently ready delivery became eligible, measured in active target time. Excludes time spent waiting for an earlier delivery with the same ordering key. Null when no delivery is ready. |
 | `expiredLeases` | Persisted leased deliveries whose lease expiry passed. |
 | `ttlDue` | Available or leased deliveries awaiting TTL recovery. |
 | `oldestPendingAgeMs` | Age since original acceptance for the oldest available or leased message. Null when there is no pending delivery. |

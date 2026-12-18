@@ -1,5 +1,6 @@
 use super::*;
 use crate::broker::message::MessageTtl;
+use crate::broker::store::{insert_message_at, projection, publish::insert_deliveries};
 
 fn keyed(target: &PublishTarget, payload: &'static [u8]) -> NewMessage {
     message_with_key(target.clone(), Bytes::from_static(payload), None)
@@ -13,6 +14,97 @@ fn settlement(ns: &EntityName, item: &LeasedDelivery) -> LeaseSettlement {
 
 fn future() -> u64 {
     system_time_to_unix_ms(SystemTime::now()).unwrap() as u64 + 60_000
+}
+
+#[test]
+fn ordering_promotion_starts_ready_age_without_advancing_future_schedules() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&dir.path().join("spool.db")).unwrap();
+    let ns = "demo".parse().unwrap();
+    store.create_namespace(&ns).unwrap();
+    let (target, queue) = create_queue(&mut store, &ns, "jobs");
+    let at = future() + 3_600_000;
+    store
+        .publish(&ns, keyed(&target, b"head").with_schedule(at as i64))
+        .unwrap();
+    store.publish(&ns, keyed(&target, b"next")).unwrap();
+    store
+        .publish(
+            &ns,
+            keyed(&target, b"later").with_schedule(at as i64 + 5000),
+        )
+        .unwrap();
+    let counts = |store: &SqliteMessageStore, now| {
+        let db = &store.connection;
+        let clock = target_clock(db, &ns, &queue, now).unwrap();
+        projection::target_counts(db, "demo", "queue", "jobs", None, clock)
+            .unwrap()
+            .counts
+    };
+    let head = receive_at(&mut store, &ns, &queue, at);
+    let before = counts(&store, at as i64 + 499);
+    assert_eq!(
+        (before.ready, before.ordering_blocked, before.scheduled),
+        (0, 1, 1)
+    );
+    assert_eq!(before.oldest_ready_age_ms, None);
+    store
+        .complete_with_clock(&ConsumerAccess::Trusted, &settlement(&ns, &head), || {
+            time(at + 500)
+        })
+        .unwrap();
+    let after = counts(&store, at as i64 + 500);
+    assert_eq!(
+        (after.ready, after.ordering_blocked, after.scheduled),
+        (1, 0, 1)
+    );
+    assert_eq!(after.oldest_ready_age_ms, Some(0));
+    assert_eq!(
+        counts(&store, at as i64 + 700).oldest_ready_age_ms,
+        Some(200)
+    );
+    let next = receive_at(&mut store, &ns, &queue, at + 800);
+    store
+        .dead_letter_with_clock(&ConsumerAccess::Trusted, &settlement(&ns, &next), || {
+            time(at + 900)
+        })
+        .unwrap();
+    let waiting = store
+        .receive_batch_with_clock(&ConsumerAccess::Trusted, &ns, &queue, 1, || time(at + 1000))
+        .unwrap();
+    assert_eq!(waiting.next_wakeup_at_unix_ms, Some(at as i64 + 5000));
+    assert_eq!(
+        counts(&store, at as i64 + 5000).oldest_ready_age_ms,
+        Some(0)
+    );
+}
+
+#[test]
+fn empty_receive_seeks_past_blocked_followers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&dir.path().join("spool.db")).unwrap();
+    let ns = "demo".parse().unwrap();
+    store.create_namespace(&ns).unwrap();
+    let (target, queue) = create_queue(&mut store, &ns, "jobs");
+    let head = keyed(&target, b"head").with_schedule(60_000);
+    let next = keyed(&target, b"next").with_ttl(MessageTtl::try_from(120_000).unwrap());
+    let tx = store.connection.transaction().unwrap();
+    for msg in std::iter::once(&head).chain(std::iter::repeat_n(&next, 1_000)) {
+        let inserted = insert_message_at(&tx, &ns, msg, time(1_000)).unwrap();
+        insert_deliveries(&tx, &ns, &inserted, std::slice::from_ref(&queue)).unwrap();
+    }
+    tx.commit().unwrap();
+    // Interrupt a linear scan. The indexed seeks finish well below this
+    // SQLite instruction budget, independent of wall-clock speed.
+    store
+        .connection
+        .progress_handler(2_000, Some(|| true))
+        .unwrap();
+    let batch = store
+        .receive_batch_with_clock(&ConsumerAccess::Trusted, &ns, &queue, 16, || time(2_000))
+        .unwrap();
+    assert!(batch.deliveries.is_empty());
+    assert_eq!(batch.next_wakeup_at_unix_ms, Some(60_000));
 }
 
 #[test]

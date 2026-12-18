@@ -66,6 +66,7 @@ impl MessageQuery {
                         | "completed"
                         | "dead_lettered"
                         | "ready"
+                        | "ordering_blocked"
                         | "paused"
                         | "delayed"
                         | "scheduled"

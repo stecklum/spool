@@ -40,7 +40,7 @@ fn worker_drains_queued_inserts_on_channel_close() {
         thread: thread::spawn(move || {
             let mut store = SqliteMessageStore::open(&worker_path).unwrap();
             store.create_namespace(&worker_namespace).unwrap();
-            run_commands(store, receiver, &Notify::new());
+            run_commands(store, receiver, &Waiters::default());
         }),
     };
     let runtime = tokio::runtime::Builder::new_current_thread()

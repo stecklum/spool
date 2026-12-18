@@ -16,12 +16,17 @@ import { FrozenWait, MessageTime } from '../messages/presentation'
 
 const pendingAge = [{ key: 'oldestMs', label: 'Oldest pending (ms)' }]
 const readyAge = { key: 'oldestReadyAgeMs', label: 'Oldest ready (ms)' }
+const queueEligibility = [...deliveryEligibility, { key: 'orderingBlocked', label: 'Blocked by ordering key' }]
 
 export function ResourceDetail({ resource, auth, listNamespace }: { resource: Resource; auth: Auth; listNamespace: string }) {
   const scope = scopeFor(resource)
   const live = useLive(scope)
   const [minutes, setMinutes] = useState(15)
   const messages = useMessageView()
+  function showState(state: 'scheduled' | 'ordering_blocked') {
+    messages[1]({ type: 'showState', state })
+    document.getElementById('broker-results')?.focus()
+  }
   const series = useSeries(scope, live, minutes)
   const counts = live.status === 'live' && live.sample?.targetStatus === 'fresh' ? live.sample.target : undefined
   if (live.sample?.targetStatus === 'missing') return <>
@@ -65,6 +70,8 @@ export function ResourceDetail({ resource, auth, listNamespace }: { resource: Re
         {live.sample?.deliveryState?.paused && <div><dt>Ready after resume</dt><dd>{counts?.readyAfterResume == null
           ? '—' : number.format(counts.readyAfterResume)}</dd></div>}
         <div><dt>Scheduled</dt><dd>{counts?.scheduled == null ? '—' : number.format(counts.scheduled)}</dd></div>
+        {resource.kind === 'queue' && <div><dt>Blocked by ordering key</dt><dd>{counts?.orderingBlocked == null
+          ? '—' : number.format(counts.orderingBlocked)}</dd></div>}
         <div><dt>Oldest ready</dt><dd>{counts?.oldestReadyAgeMs != null
           ? `${number.format(counts.oldestReadyAgeMs / 1000)} s`
           : counts?.ready === 0 ? 'No ready deliveries' : 'Unavailable'}</dd></div>
@@ -76,10 +83,10 @@ export function ResourceDetail({ resource, auth, listNamespace }: { resource: Re
       {([['Delayed retry', 'retryDelayed'], ['Expired leases', 'expiredLeases'], ['TTL due', 'ttlDue'], ['Completed', 'completed']] as const)
         .map(([label, key]) => <div key={key}><dt>{label}</dt><dd>{counts?.[key] == null ? '—' : number.format(counts[key]!)}</dd></div>)}
     </dl>
-    {resource.kind !== 'topic' && (counts?.scheduled ?? 0) > 0 && <Button variant="ghost" onClick={() => {
-      messages[1]({ type: 'showScheduled' })
-      document.getElementById('broker-results')?.focus()
-    }}>View scheduled <ArrowDownToLine size={15} aria-hidden /></Button>}
+    {resource.kind !== 'topic' && (counts?.scheduled ?? 0) > 0 &&
+      <Button variant="ghost" onClick={() => showState('scheduled')}>View scheduled <ArrowDownToLine size={15} aria-hidden /></Button>}
+    {resource.kind === 'queue' && (counts?.orderingBlocked ?? 0) > 0 &&
+      <Button variant="ghost" onClick={() => showState('ordering_blocked')}>View blocked <ArrowDownToLine size={15} aria-hidden /></Button>}
     <p className="sample-time">{counts ? `Counts sampled ${timestamp(live.sample?.targetAtMs)}`
       : live.points.length ? `Counts unavailable. Last sample ${timestamp(live.points.at(-1)?.timeMs)}.`
         : live.sample?.targetStatus === 'unavailable' ? 'The broker could not sample this resource.' : 'Waiting for a resource sample.'}
@@ -98,8 +105,9 @@ export function ResourceDetail({ resource, auth, listNamespace }: { resource: Re
           : 'Pending age starts at acceptance. Ready age starts when a delivery becomes eligible.'}
           series={resource.kind === 'topic' ? pendingAge : [...pendingAge, readyAge]} {...series} cadence={series.cadence ?? 15000} />
         {resource.kind !== 'topic' && <Chart title="Delivery availability"
-          description="Ready now, ready after resume, scheduled or waiting for retry"
-          series={deliveryEligibility} {...series} cadence={series.cadence ?? 15000} />}
+          description={resource.kind === 'queue' ? 'Ready, paused, scheduled, waiting for retry or blocked by an earlier delivery'
+            : 'Ready now, ready after resume, scheduled or waiting for retry'}
+          series={resource.kind === 'queue' ? queueEligibility : deliveryEligibility} {...series} cadence={series.cadence ?? 15000} />}
       </div></Suspense>
     </section>
     <Messages scope={scope} auth={auth} view={messages} />

@@ -431,7 +431,7 @@ fn message_ttl_prevents_delivery_and_caps_lease_expiration() {
     assert!(leased.message().message() == &message);
     assert_eq!(leased.lease().expires_at(), time(160_000));
     let (id, token) = (leased.id(), leased.lease().token());
-    let renewed = store
+    let (renewed, _) = store
         .renew_with_clock(
             &ConsumerAccess::Trusted,
             &LeaseSettlement::new(namespace.clone(), id, token),
@@ -498,7 +498,7 @@ fn message_ttl_prevents_delivery_and_caps_lease_expiration() {
     assert_eq!(first.message().id(), message_id);
     assert_eq!(first.lease().expires_at(), time(230_000));
     let token = first.lease().token();
-    let first_renewal = store
+    let (first_renewal, _) = store
         .renew_with_clock(
             &ConsumerAccess::Trusted,
             &LeaseSettlement::new(namespace.clone(), first.id(), token),
@@ -506,7 +506,7 @@ fn message_ttl_prevents_delivery_and_caps_lease_expiration() {
         )
         .unwrap();
     assert_eq!(first_renewal.expires_at(), time(255_000));
-    let capped = store
+    let (capped, _) = store
         .renew_with_clock(
             &ConsumerAccess::Trusted,
             &LeaseSettlement::new(namespace.clone(), first.id(), token),

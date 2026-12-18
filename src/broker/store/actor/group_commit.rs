@@ -10,7 +10,7 @@ pub(super) type GroupHistogram = Arc<Mutex<[usize; MAX_GROUP_SIZE + 1]>>;
 fn run_grouped_commands(
     mut store: SqliteMessageStore,
     mut receiver: mpsc::Receiver<QueuedCommand>,
-    availability: &Notify,
+    availability: &Waiters,
     histogram: &GroupHistogram,
 ) {
     let mut pending = None;
@@ -64,7 +64,7 @@ fn run_grouped_commands(
 
 fn publish_group(
     store: &mut SqliteMessageStore,
-    availability: &Notify,
+    availability: &Waiters,
     group: Vec<PublishCommand>,
 ) {
     let requests = group
@@ -72,13 +72,11 @@ fn publish_group(
         .map(|publish| (&publish.namespace, publish.message.as_ref()));
     match store.publish_group(requests) {
         Ok(outcomes) => {
-            if outcomes
-                .iter()
-                .any(|result| matches!(result, Ok(PublishOutcome::Created(_))))
-            {
-                availability.notify_waiters();
-            }
             for (publish, outcome) in group.into_iter().zip(outcomes) {
+                if matches!(&outcome, Ok(PublishOutcome::Created(_))) {
+                    availability
+                        .notify_publish(&publish.namespace, publish.message.target().clone());
+                }
                 let _ = publish.response.send(outcome);
             }
         }
@@ -182,9 +180,10 @@ async fn actor_group_commit_preserves_command_order() {
     }
     drop(sender);
 
-    let availability = Arc::new(Notify::new());
+    let availability = Arc::new(Waiters::default());
+    let listener = availability.listen(&namespace, &DeliveryTarget::Queue("jobs".parse().unwrap()));
     let stats = GroupHistogram::default();
-    let mut wake = std::pin::pin!(availability.notified());
+    let mut wake = std::pin::pin!(listener.notified());
     assert!(!wake.as_mut().enable());
     let (signal, histogram) = (availability.clone(), stats.clone());
     let worker = tokio::task::spawn_blocking(move || {
@@ -240,7 +239,7 @@ async fn actor_group_commit_preserves_command_order() {
             )
         })
         .unzip();
-    let mut wake = std::pin::pin!(availability.notified());
+    let mut wake = std::pin::pin!(listener.notified());
     assert!(!wake.as_mut().enable());
     publish_group(&mut store, &availability, group);
     assert!(!wake.as_mut().enable());
@@ -319,5 +318,5 @@ pub(in crate::broker::store) fn run_crash_group(
             );
         }
     });
-    run_grouped_commands(store, receiver, &Notify::new(), &histogram);
+    run_grouped_commands(store, receiver, &Waiters::default(), &histogram);
 }

@@ -702,7 +702,7 @@ fn renew_extends_only_the_current_unexpired_lease() {
     expected.expires_at = Some(150_000);
 
     for now in [120_000, 120_000, 110_000] {
-        let renewed = store
+        let (renewed, _) = store
             .renew_with_clock(
                 &ConsumerAccess::Trusted,
                 &LeaseSettlement::new(namespace.clone(), id, token),
@@ -1301,9 +1301,11 @@ fn complete_batch_returns_individual_lease_outcomes() {
         missing,
         settlement(0),
     ];
-    let results = store
+    let batch = store
         .complete_batch_with_clock(&access, &ns, &requests, at)
         .unwrap();
+    assert!(batch.promoted_queues.is_empty());
+    let results = batch.results;
     assert_eq!(
         results
             .iter()
