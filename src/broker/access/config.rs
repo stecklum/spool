@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     fs::File,
     io::Read,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -25,6 +25,13 @@ pub(crate) struct AccessConfig {
     pub management: Option<ManagementConfig>,
     pub control: ControlConfig,
     pub amqp: Option<AmqpConfig>,
+    pub amqp_websockets: Option<AmqpWebSocketsConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AmqpWebSocketsConfig {
+    pub trusted_proxies: Vec<IpAddr>,
 }
 
 #[derive(Deserialize)]
@@ -41,6 +48,10 @@ fn amqp_bind_addr() -> SocketAddr {
 }
 
 impl AccessConfig {
+    pub(crate) fn amqp_enabled(&self) -> bool {
+        self.amqp.is_some() || self.amqp_websockets.is_some()
+    }
+
     #[cfg(unix)]
     pub(crate) fn local(socket: PathBuf, uid: u32) -> Result<Self, AccessError> {
         let config = Self {
@@ -58,6 +69,7 @@ impl AccessConfig {
                 allowed_uids: vec![uid],
             },
             amqp: None,
+            amqp_websockets: None,
         };
         config.validate()?;
         Ok(config)
@@ -127,20 +139,32 @@ impl AccessConfig {
                 ));
             }
         }
-        if let Some(amqp) = &self.amqp {
-            if amqp.bind_addr.port() == 0
+        if let Some(amqp) = &self.amqp
+            && (amqp.bind_addr.port() == 0
                 || !amqp.tls_cert_file.is_absolute()
-                || !amqp.tls_key_file.is_absolute()
+                || !amqp.tls_key_file.is_absolute())
+        {
+            return Err(AccessError::Invalid(
+                "AMQP requires a nonzero port and absolute TLS certificate and key paths",
+            ));
+        }
+        if let Some(websockets) = &self.amqp_websockets {
+            let mut peers = HashSet::new();
+            if !(1..=32).contains(&websockets.trusted_proxies.len())
+                || websockets.trusted_proxies.iter().any(|ip| {
+                    let ip = ip.to_canonical();
+                    ip.is_unspecified() || ip.is_multicast() || !peers.insert(ip)
+                })
             {
                 return Err(AccessError::Invalid(
-                    "AMQP requires a nonzero port and absolute TLS certificate and key paths",
+                    "AMQP WebSockets require 1 to 32 distinct trusted proxy addresses",
                 ));
             }
-            if !cfg!(all(unix, feature = "amqp")) {
-                return Err(AccessError::Invalid(
-                    "AMQP support is not available in this build",
-                ));
-            }
+        }
+        if self.amqp_enabled() && !cfg!(all(unix, feature = "amqp")) {
+            return Err(AccessError::Invalid(
+                "AMQP support is not available in this build",
+            ));
         }
         self.control.validate()
     }
@@ -350,6 +374,37 @@ allowed_uids = [20001]
             LOCAL.replace("/run/spool-control", "relative"),
         ] {
             assert!(AccessConfig::parse(invalid.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn websockets_require_explicit_proxy_peers_and_an_amqp_build() {
+        assert!(
+            !AccessConfig::parse(LOCAL.as_bytes())
+                .unwrap()
+                .amqp_enabled()
+        );
+        let parse = |peers: &str| {
+            AccessConfig::parse(
+                format!("{LOCAL}\n[amqp_websockets]\ntrusted_proxies = [{peers}]").as_bytes(),
+            )
+        };
+        let valid = parse(r#""127.0.0.1", "::1""#);
+        if cfg!(all(unix, feature = "amqp")) {
+            let config = valid.unwrap();
+            assert!(config.amqp_enabled());
+            assert!(config.amqp.is_none());
+        } else {
+            assert!(valid.is_err());
+        }
+        for peers in [
+            "",
+            r#""0.0.0.0""#,
+            r#""::""#,
+            r#""10.0.0.0/8""#,
+            r#""127.0.0.1", "::ffff:127.0.0.1""#,
+        ] {
+            assert!(parse(peers).is_err());
         }
     }
 

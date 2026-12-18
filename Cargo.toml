@@ -9,6 +9,8 @@ description = "Persistent message broker for queues and topic subscriptions."
 
 [features]
 amqp = [
+    "axum/ws",
+    "futures-util/sink",
     "dep:ntex-amqp",
     "dep:ntex-bytes",
     "dep:ntex-io",

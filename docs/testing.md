@@ -27,6 +27,14 @@ Build the matching `spoolctl` first for the ignored restore test. Run `cargo tes
 
 The [AMQP interoperability test](../sdk/dotnet/Spool.Client.Tests/AmqpIntegrationTests.cs) uses both SDKs, a raw AMQPNetLite client over TLS, and `sqlite3` to check a shared broker. Enable it by building with `cargo build --locked --features amqp` and setting `SPOOL_AMQP_INTEGRATION_BINARY` to the absolute path of that binary. Build `spoolctl` into the same directory.
 
+The [WebSocket tests](../sdk/dotnet/Spool.Client.Tests/WebSocketIntegrationTests.cs) use the same AMQP binary. A loopback TLS proxy forwards upgrades and HTTPS control requests to a real broker. The suite checks a WebSocket-only deployment and the shared handshake budget with both endpoints enabled.
+
+```sh
+cargo build --locked --features amqp
+SPOOL_AMQP_INTEGRATION_BINARY="$PWD/target/debug/spool" \
+  dotnet test sdk/dotnet/Spool.Client.Tests --configuration Release --filter FullyQualifiedName~WebSocket
+```
+
 ## Release verification
 
 The [CI workflow](../.github/workflows/ci.yml) runs Rust, SDK, console, crash and backup checks on pull requests and pushes to the default branch. The [release workflow](../.github/workflows/release.yml) verifies the tagged version, builds native Linux amd64 and arm64 images, and packs `Spool.Client` once. Each platform tests the same package against the release broker, then verifies authenticated HTTP and AMQPS messaging against the final image. The container check confirms graceful shutdown and persisted settlements. Publication verifies that the package SHA-256 matches the one recorded by both platform jobs.

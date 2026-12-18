@@ -1,12 +1,14 @@
 # AMQP 1.0
 
-SPOOL can expose its queues and subscriptions to AMQP 1.0 clients over a dedicated TLS listener. HTTP and AMQP use the same persistent messages, policies, and delivery state. A worker can consume over AMQP a message published over HTTP, or the other way round.
+SPOOL exposes AMQP 1.0 through a dedicated TLS listener (AMQPS) or [secure WebSockets](#amqp-over-secure-websockets) (WSS). Enable either endpoint or both. HTTP and AMQP use the same persistent messages, policies, and delivery state. A worker can consume over AMQP a message published over HTTP, or the other way round.
 
-.NET applications use [Spool.Client](dotnet-sdk.md#select-the-transport) for either HTTP or AMQPS. The SDK uses the broker's HTTP data listener for authenticated receipt reads and lease settlement over AMQP. The sections below describe the AMQP 1.0 wire contract for other clients.
+.NET applications use [Spool.Client](dotnet-sdk.md#select-the-transport) for all three transports. With either AMQP endpoint the SDK also uses the broker's HTTP data listener for authenticated receipt reads and lease settlement.
 
-## Enable the listener
+## Enable AMQP
 
-Use a container image built with AMQP support, or build from source with `cargo build --release --locked --features amqp`. Set `SPOOL_AUTH_CONFIG` to an [access configuration](auth-profiles.md) and add the optional block below.
+Use a container image built with AMQP support, or build from source with `cargo build --release --locked --features amqp` on Unix. Set `SPOOL_AUTH_CONFIG` to an [access configuration](auth-profiles.md). Both endpoints are off by default. Add the relevant block below and restart SPOOL.
+
+### Dedicated TLS listener
 
 ```toml
 [amqp]
@@ -19,11 +21,29 @@ The bind address defaults to `127.0.0.1:5671`. The two PEM paths must be absolut
 
 For container networking, bind AMQP to `0.0.0.0:5671` inside the container and set `SPOOL_ALLOW_REMOTE_BIND=1`. Publish TCP port 5671 only on the host interface or private network intended for clients. You can connect directly or use a TCP proxy with TLS passthrough. An HTTP reverse proxy does not carry this protocol. Leaving out the block disables the listener.
 
+### AMQP over secure WebSockets
+
+Use this endpoint when workers can reach a TLS reverse proxy on port 443. The proxy sends the WebSocket upgrade to the broker's existing **data** listener. Port 5671 and the `[amqp]` block are optional.
+
+```toml
+[amqp_websockets]
+trusted_proxies = ["172.20.0.5"]
+```
+
+1. Replace the example with the proxy's exact source IP as seen by SPOOL. Specify 1–32 distinct addresses. Keep the upstream private and isolate it from other clients. Avoid a shared NAT address that also represents untrusted callers. Only trust loopback on a host where all local processes are trusted.
+2. Terminate TLS at the proxy with a certificate trusted by workers. Accept only secure traffic for `/amqp`. Overwrite any client-supplied `X-Forwarded-Proto` with a single `https` value on this TLS route. Preserve the request path, host, `Origin` if present, and the WebSocket handshake headers. Forward the upgrade using HTTP/1.1 with `Connection: Upgrade` and `Upgrade: websocket`. Allow long-lived duplex connections.
+3. Route HTTPS `/v1/` calls on the same host and port to the same SPOOL data listener. Preserve `Authorization` and `Spool-Amqp-Instance`. The .NET SDK uses these calls for broker identity, publish receipts and confirmed settlement.
+4. Configure the worker with `Transport = AmqpWebSockets` and `BaseAddress = wss://spool.example.org/amqp`. Supply credentials as usual. [Run the .NET example](dotnet-sdk.md#run-the-example)
+
+SPOOL checks the immediate TCP peer and ignores `X-Forwarded-For`. A missing or ambiguous TLS signal, an untrusted peer or a browser `Origin` returns 403. This service endpoint rejects query strings and requires the case-sensitive `amqp` subprotocol. A successful upgrade returns 101 with that subprotocol. Authentication follows inside the connection. A full connection or handshake pool returns 503 before upgrade.
+
+The [AMQP WebSocket binding](https://docs.oasis-open.org/amqp-bindmap/amqp-wsb/v1.0/amqp-wsb-v1.0.html) uses binary WebSocket messages. Send the eight-byte SASL header in its own message, negotiate PLAIN, then send the eight-byte AMQP header in its own message. Other frames can span messages or share a message. SPOOL limits each WebSocket message to 336 KiB. The AMQP frame, reassembly and payload limits below still apply.
+
 ## Connect an application
 
 | Setting | Value |
 | --- | --- |
-| Endpoint | `amqps://broker.example.net:5671` |
+| Endpoint | `amqps://broker.example.net:5671` or `wss://broker.example.net/amqp` with subprotocol `amqp` |
 | SASL mechanism | `PLAIN`, inside TLS |
 | Username | `spool` |
 | Password | SPOOL application API key or an OAuth2 access token for the configured **data** audience |
@@ -38,7 +58,7 @@ SASL `auth` indicates rejected credentials. SASL `sys-temp` indicates a temporar
 
 ## .NET client
 
-Install `Spool.Client` for .NET 10 and configure the AMQP transport in the [worker example](dotnet-sdk.md#run-the-example). Use a trusted certificate for the AMQPS origin.
+Install `Spool.Client` for .NET 10 and configure the AMQP transport in the [worker example](dotnet-sdk.md#run-the-example). Use trusted certificates for the selected endpoints.
 
 ## Publish and consume
 
@@ -81,7 +101,7 @@ A paused queue or subscription stops granting new AMQP deliveries. A draining li
 
 The supported AMQP 1.0 profile uses static links, transfer format 0, and a single binary data section. It excludes AMQP 0-9-1, AMQP transactions, dynamic nodes, link resumption, client-side filters, AMQP lease renewal, and Azure Service Bus APIs or CBS. Queue and subscription configuration, inspection, and redrive use SPOOL's existing administration surfaces.
 
-The listener admits up to 32 simultaneous connections, with eight concurrent handshakes and a ten-second handshake deadline. Each connection supports up to four sessions and eight links. The frame limit is 64 KiB and the reassembly limit is 272 KiB. At most one outbound delivery per link is unsettled. The AMQP listener has a shared budget of 25 storage operations per second with a burst of 25, in addition to the broker's shared global and per-application limits.
+AMQPS and WSS share 32 simultaneous connections and eight concurrent handshakes. The ten-second handshake deadline includes the WebSocket upgrade or native TLS handshake, SASL and AMQP Open. Each connection supports up to four sessions and eight links. The frame limit is 64 KiB and the reassembly limit is 272 KiB. At most one outbound delivery per link is unsettled. Both endpoints share a budget of 25 storage operations per second with a burst of 25, in addition to the broker's global and per-application limits.
 
 An attached AMQP receiver uses one of the application's two consumer slots until its link closes. HTTP receives use the same slots while the request runs.
 

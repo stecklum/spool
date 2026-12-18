@@ -98,7 +98,7 @@ impl Access {
             None => Snapshot::empty(),
         };
         let (active, _) = watch::channel(Arc::new(initial));
-        let amqp_instance = config.amqp.as_ref().map(|_| uuid::Uuid::new_v4());
+        let amqp_instance = config.amqp_enabled().then(uuid::Uuid::new_v4);
         Ok(Self {
             store,
             config,

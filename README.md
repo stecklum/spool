@@ -2,7 +2,7 @@
 
 **Persistent messaging for the applications you already run.**
 
-SPOOL keeps background jobs and application events in a durable queue while your workers are busy, offline, or being redeployed. Run the broker in a single container, publish and consume over HTTP or AMQP 1.0 over TLS, and use the same typed .NET API for either transport.
+SPOOL keeps background jobs and application events in a durable queue while your workers are busy, offline, or being redeployed. Run the broker in a single container and use the same typed .NET API over HTTP, AMQPS or AMQP 1.0 over secure WebSockets.
 
 [Quickstart](docs/quickstart.md) · [Broker console](docs/admin.md) · [Documentation](docs/README.md) · [Docker Hub](https://hub.docker.com/r/tstecklum/spool) · [NuGet](https://www.nuget.org/packages/Spool.Client)
 
@@ -49,7 +49,7 @@ var receipt = await publisher.PublishJsonAsync(
     new PublishOptions { DeduplicationKey = reportId });
 ```
 
-Choose HTTP or AMQPS in configuration. A topic publish returns the number of deliveries confirmed by the broker. [Runnable example and configuration](docs/dotnet-sdk.md) · [HTTP API](docs/http-api.md) · [AMQP listener](docs/amqp.md)
+Choose the transport in configuration. With broker and SDK builds that include [AMQP over WebSockets](docs/amqp.md#amqp-over-secure-websockets), workers can share the data API's TLS endpoint on port 443. A topic publish returns the number of deliveries confirmed by the broker. [Runnable example and configuration](docs/dotnet-sdk.md) · [HTTP API](docs/http-api.md) · [AMQP](docs/amqp.md)
 
 ## See your broker in action
 

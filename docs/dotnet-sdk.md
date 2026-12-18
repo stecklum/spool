@@ -1,14 +1,14 @@
 # Spool.Client for .NET
 
-Spool.Client targets .NET 10. Publish binary or typed JSON messages and register scoped handlers with the same API over HTTP or AMQPS.
+Spool.Client targets .NET 10. Publish binary or typed JSON messages and register scoped handlers with the same API over HTTP, AMQPS or AMQP over secure WebSockets (WSS).
 
 ```sh
-dotnet add package Spool.Client --version 1.0.0
+dotnet add package Spool.Client
 ```
 
 ## Register a worker
 
-Call `AddSpool` in your Generic Host and inject `MessagePublisher` into producers. Both transports use the same registration.
+Call `AddSpool` in your Generic Host and inject `MessagePublisher` into producers. The registration stays the same when you change transports.
 
 ```csharp
 builder.Services.AddSpool(builder.Configuration.GetSection("Spool"))
@@ -22,29 +22,44 @@ Use `Spool:ApiKey` for a default application key, `Spool:PublisherApiKey` for th
 
 ### Select the transport
 
-| Setting | HTTP | AMQP |
-| --- | --- | --- |
-| `Spool:Transport` | `Http` or omitted | `Amqp` |
-| `Spool:BaseAddress` | `https://spool.example.org` | `amqps://spool.example.org:5671` |
-| `Spool:AmqpControlAddress` | Omit | `https://spool.example.org` |
-| `Spool:Namespace` | Broker namespace | Broker namespace |
+| Setting | HTTP | AMQP over TLS | AMQP over WebSockets |
+| --- | --- | --- | --- |
+| `Spool:Transport` | `Http` or omitted | `Amqp` | `AmqpWebSockets` |
+| `Spool:BaseAddress` | `https://spool.example.org` | `amqps://spool.example.org:5671` | `wss://spool.example.org/amqp` |
+| `Spool:AmqpControlAddress` | Omit | `https://spool.example.org` | Omit |
+| `Spool:Namespace` | Broker namespace | Broker namespace | Broker namespace |
 
-For deployed HTTP endpoints use HTTPS. HTTP is accepted for loopback IP addresses in local setups. AMQPS requires a trusted certificate and a broker with the [AMQP listener enabled](amqp.md). Configure both AMQP origins to reach the same broker instance. The control address is the HTTP **data** listener and uses the same role credentials and resource permissions. Forward `Spool-Amqp-Instance` through any reverse proxy on that endpoint. The SDK verifies that both endpoints support the required capability and agree on the broker instance, namespace and application before the first transfer on a link.
+Use HTTPS for deployed HTTP endpoints. HTTP is accepted for loopback IP addresses in local setups. Either AMQP transport requires a trusted certificate and the corresponding [broker endpoint](amqp.md). To use WSS, choose broker and SDK builds that include WebSocket support.
+
+```json
+{
+  "Spool": {
+    "Transport": "AmqpWebSockets",
+    "BaseAddress": "wss://spool.example.org/amqp",
+    "Namespace": "demo"
+  }
+}
+```
+
+WSS uses the exact path `/amqp` without credentials, query or fragment. The SDK derives the HTTPS data origin from the same host and port. It rejects a separate control address, plaintext `ws://`, redirects and upgrades without the `amqp` subprotocol. Configure the [TLS proxy](amqp.md#amqp-over-secure-websockets) to forward the upgrade and HTTPS data calls to the same broker.
+
+Both AMQP transports use the HTTP **data** listener for receipt reads and confirmed settlements with the same role credentials and resource permissions. Forward `Spool-Amqp-Instance` through any reverse proxy on that endpoint. The SDK verifies that both endpoints support the required capability and agree on the broker instance, namespace and application before the first transfer on a link.
 
 ### Run the example
 
-Provision `demo/jobs` using the [quickstart](quickstart.md). Provide `Spool__PublisherApiKey` and `Spool__WorkerApiKeys__jobs` with publish and consume permission respectively. Start a broker with AMQP enabled for the second profile and use a certificate trusted by the host. The [example](../sdk/dotnet/examples/Worker) uses one publisher and handler, with the transport selected by its configuration file.
+Provision `demo/jobs` using the [standalone setup](auth-profiles.md#standalone-setup). Provide `Spool__PublisherApiKey` and `Spool__WorkerApiKeys__jobs` with publish and consume permission respectively. For the AMQP profiles enable the selected endpoint and use a certificate trusted by the host. The [example](../sdk/dotnet/examples/Worker) uses one publisher and handler, with the transport selected by its configuration file.
 
 ```sh
 dotnet run --project sdk/dotnet/examples/Worker -- http
 dotnet run --project sdk/dotnet/examples/Worker -- amqp
+dotnet run --project sdk/dotnet/examples/Worker -- wss
 ```
 
-Each run publishes a demo job, prints its receipt and confirms that the handler processed that job. Override the origins or namespace with `Spool__BaseAddress`, `Spool__AmqpControlAddress` and `Spool__Namespace`.
+Each run publishes a demo job, prints its receipt and confirms that the handler processed that job. Override the endpoint or namespace with `Spool__BaseAddress` and `Spool__Namespace`. Set `Spool__AmqpControlAddress` only for the `amqp` profile.
 
 ## Publishing and retry
 
-`MessagePublisher.PublishJsonAsync<T>` serializes typed values with .NET JSON web defaults. To supply bytes or use your own serialization, call `PublishAsync` with the content type and payload. `PublishOptions` carries headers, a correlation ID, an ordering key, a deduplication key, a TTL and an optional first delivery time. Set `PublishOptions.DeduplicationKey` for deduplication. The reserved `spool-deduplication-key` header is rejected on both transports, regardless of letter case.
+`MessagePublisher.PublishJsonAsync<T>` serializes typed values with .NET JSON web defaults. To supply bytes or use your own serialization, call `PublishAsync` with the content type and payload. `PublishOptions` carries headers, a correlation ID, an ordering key, a deduplication key, a TTL and an optional first delivery time. Set `PublishOptions.DeduplicationKey` for deduplication. The reserved `spool-deduplication-key` header is rejected on all transports, regardless of letter case.
 
 Use the same `PublishOptions.OrderingKey` for related events over HTTP or AMQP. SPOOL [leases events for that key in order](messaging.md#ordering-in-queues-and-subscriptions) within each queue or matching subscription. Handlers can read `context.OrderingKey` without any extra registration.
 
@@ -59,7 +74,7 @@ A successful publish returns a `PublishReceipt` with the actual outcome, the ori
 
 The SDK snapshots the envelope for retries. A submitted publish without a definitive result has an `Unknown` outcome. On AMQP the SDK can make up to three transfer attempts within 20 seconds when a deduplication key makes retry safe. After acceptance, retry is limited to reading the receipt. `SpoolPublishReceiptUnavailableException` carries `Outcome = Accepted` and a `ReceiptId`. After the control endpoint recovers, call `MessagePublisher.RecoverPublishReceiptAsync(receiptId)` within the five-minute retention window with the same publishing identity. The SDK reads the stored receipt over HTTP, including after a broker restart on the same database. Recovery also works for messages published without a deduplication key. After cancellation, `SpoolOperationCanceledException` reports `Accepted` with a `ReceiptId` when the AMQP acceptance was already confirmed and `Unknown` when a submitted transfer still had no confirmed outcome. For caller-initiated retry, keep the target, key, payload bytes and metadata together, for example in an outbox entry.
 
-The same publish schedules a delivery over HTTP or AMQPS. Set the timestamp once for a logical job and keep it when retrying the publish.
+The same publish schedules a delivery on all transports. Set the timestamp once for a logical job and keep it when retrying the publish.
 
 ```csharp
 var sendAt = DateTimeOffset.UtcNow.AddHours(1);
@@ -94,11 +109,11 @@ public async Task HandleAsync(MessageContext<Job> context, CancellationToken ct)
 }
 ```
 
-Use an SDK build that exposes `DeadLetterAsync` and upgrade the broker to support the [dead-letter endpoint](http-api.md) before enabling this path. HTTP and AMQPS use the same handler. The call waits for the broker to commit `consumer_rejected` for this queue or subscription. Other subscriptions continue independently.
+Use an SDK build that exposes `DeadLetterAsync` and upgrade the broker to support the [dead-letter endpoint](http-api.md) before enabling this path. All transports use the same handler. The call waits for the broker to commit `consumer_rejected` for this queue or subscription. Other subscriptions continue independently.
 
 Return after confirmation. Repeated or concurrent calls share the first call's cancellation token and result. Once rejection is requested, the SDK skips automatic completion and abandonment, even if the handler throws. If confirmation is lost, the call fails and the broker recovers any remaining lease. Design side effects to tolerate redelivery.
 
-| `ConsumerOptions` | HTTP default | AMQP |
+| `ConsumerOptions` | HTTP default | AMQP (TLS or WSS) |
 | --- | --- | --- |
 | `MaxConcurrency` | 4, range 1–16 | One delivery per hosted consumer |
 | `LongPollWait` | 10 seconds, range 0–30 seconds | AMQP link credit drives delivery |
@@ -151,7 +166,7 @@ await admin.CreateQueueAsync("demo", "jobs");
 | [Consumption](../sdk/dotnet/Spool.Client/Consumption) | Typed dispatch, lease coordination and graceful shutdown |
 | [Models](../sdk/dotnet/Spool.Client/Models) | Targets, messages, receipts and management data |
 | [Protocol](../sdk/dotnet/Spool.Client/Protocol) | HTTP, time budgets and wire validation |
-| [AMQP](../sdk/dotnet/Spool.Client/Amqp) | AMQPS connection, link lifecycle, capabilities and receipt coordination |
+| [AMQP](../sdk/dotnet/Spool.Client/Amqp) | AMQPS and WebSocket connections, link lifecycle, capabilities and receipt coordination |
 | [Authentication](../sdk/dotnet/Spool.Client/Authentication) | API keys, OAuth2 credentials and token caching |
 
 [SDK conventions](sdk-conventions.md) · [HTTP API](http-api.md) · [AMQP listener](amqp.md)

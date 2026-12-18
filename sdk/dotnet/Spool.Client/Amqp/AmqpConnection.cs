@@ -15,7 +15,9 @@ internal sealed class AmqpConnection
 
     internal AmqpConnection(Uri address, ICredentialProvider credentials, ConnectionFactory factory)
     {
-        _address = SpoolTransportSettings.ValidateAmqpOrigin(address);
+        _address = address is { IsAbsoluteUri: true, Scheme: "wss" }
+            ? SpoolTransportSettings.ValidateWebSocketAddress(address)
+            : SpoolTransportSettings.ValidateAmqpOrigin(address);
         ArgumentNullException.ThrowIfNull(credentials);
         _credentials = credentials;
         _factory = factory;
@@ -48,9 +50,12 @@ internal sealed class AmqpConnection
     {
         var credential = await BearerCredentials.ReadAsync(_credentials, token).ConfigureAwait(false);
         var address = new Address(_address.IdnHost, _address.Port < 0 ? 5671 : _address.Port,
-            "spool", credential, "/", "amqps");
+            "spool", credential, "/", _address.Scheme);
         try
         {
+            if (_address.Scheme == "wss")
+                return await AmqpWebSocket.ConnectAsync(_address, address, observer,
+                    _factory.SSL.RemoteCertificateValidationCallback, token).ConfigureAwait(false);
             return await _factory.CreateAsync(address, token, observer).ConfigureAwait(false);
         }
         catch (AmqpException error) when (error.Error?.Condition == ErrorCode.UnauthorizedAccess

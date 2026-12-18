@@ -2,6 +2,8 @@
 
 The [HTTP router](../src/broker/api.rs) exposes unauthenticated health probes and Bearer-protected application and administration routes. For remote clients use HTTPS. The versioned API uses JSON request and response bodies. Pass `Content-Type: application/json` for JSON requests and `Authorization: Bearer <credential>` for protected operations.
 
+The optional [AMQP WebSocket endpoint](amqp.md#amqp-over-secure-websockets) upgrades `GET /amqp` on the data listener. It uses binary AMQP 1.0 with SASL. The JSON conventions below apply to the versioned HTTP API.
+
 ## Wire conventions
 
 [`api::dto`](../src/broker/api/dto.rs) maps incoming JSON to validated domain types and serializes broker outcomes. [`api::error`](../src/broker/api/error.rs) maps domain and storage failures to HTTP statuses with stable error codes.
@@ -51,7 +53,7 @@ Set `scheduledAtUnixMs` to an integer UTC Unix timestamp in milliseconds to dela
 2. Send `{"target":{"kind":"queue","name":"jobs"},"limit":1,"waitMs":5000}` to `POST /v1/namespaces/demo/receive`. Read `deliveries[0].deliveryId` and `deliveries[0].lease.token` from the response.
 3. Process the payload. Before the lease expires, send `{"leaseToken":"<token from receive>"}` to `POST /v1/namespaces/demo/deliveries/{id}/complete` using the returned delivery ID. HTTP 204 confirms the delivery is completed.
 
-The example assumes the queue and application exist. [Provision them in the quickstart](quickstart.md#2-create-the-queue-and-issue-a-key)
+The [standalone setup](auth-profiles.md#standalone-setup) provisions `demo/jobs` and separate publisher and worker keys. If you followed the [local quickstart](quickstart.md#2-open-the-console), substitute `default` for `demo` and use the `starter` key.
 
 ## Administration endpoints
 
