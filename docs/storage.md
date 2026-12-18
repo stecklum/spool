@@ -97,7 +97,7 @@ The broker supports schema version **25**. All pending scripts, including the `P
 | 022 | Per-delivery attempts, upgrade boundary and reverse redrive lookup |
 | 023 | Queue and subscription retry policies, delivery snapshots and up to ten attempts |
 | 024 | Explicit consumer rejection on deliveries and their attempt histories |
-| 025 | Queue ordering keys and indexed head promotion |
+| 025 | Ordering keys and indexed head promotion per queue or subscription |
 
 SDK publishes over AMQP write their short-lived receipt in the same SQLite transaction as the publish. Receipts retain the original result, delivery count and publishing identity without storing payloads or credentials. Subsequent AMQP publishes through the SDK remove expired rows in bounded batches.
 
@@ -105,11 +105,13 @@ Keep verified backups for upgrades. Restore from a compatible backup when revert
 
 ### Upgrading from schema 24
 
-Migration 025 adds nullable ordering keys and three partial indexes for pending work by key, available queue heads and heads whose TTL expires before or at the next retry. Existing deliveries remain independent, including leased and scheduled work. Allow time and space for the index build and keep a verified pre-upgrade backup for rollback.
+Migration 025 adds nullable ordering keys and three partial indexes for pending work by key, available heads and heads whose TTL expires before or at the next retry. Existing deliveries remain independent, including leased and scheduled work. Allow time and space for the index build and keep a verified pre-upgrade backup for rollback.
 
-The publish transaction checks an index of pending deliveries scoped by namespace, queue and key. It marks followers as blocked before commit. Receive filters on this flag before the batch limit. A SQLite trigger promotes the oldest still-pending delivery by ID when the head becomes terminal, including in batch settlement and TTL recovery. A follower expiring out of turn never promotes other work. Promotion sets the earliest availability to the later of the original schedule and the promotion time on the queue's active clock. The original TTL deadline stays in place.
+The publish transaction checks pending deliveries by namespace, target kind, queue or topic name, subscription name and ordering key. A topic publish performs the check separately for each matching subscription. The transaction marks followers as blocked before commit. Receive filters on this flag before the batch limit.
 
-An empty receive looks up the next lease expiry, availability and relevant retry expiry separately. Blocked followers do not set a wake-up deadline. After a successful completion or explicit dead-letter commit, the broker wakes consumers of queues where a new head was promoted. A batch wakes each affected queue once.
+A SQLite trigger promotes the oldest still-pending delivery by ID for that target and key when the head becomes terminal, including in batch settlement and TTL recovery. A follower expiring out of turn never promotes other work. Promotion sets the earliest availability to the later of the original schedule and the promotion time on the target's active clock. The original TTL deadline stays in place.
+
+An empty receive looks up the next lease expiry, availability and relevant retry expiry separately. Blocked followers do not set a wake-up deadline. After a successful completion or explicit dead-letter commit, the broker wakes consumers of each queue or subscription where a new head was promoted. A batch wakes each affected target once.
 
 ### Upgrading from schema 23
 

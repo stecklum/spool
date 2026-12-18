@@ -32,7 +32,7 @@ Use OpenTelemetry target gauges to monitor configured queues and subscriptions. 
 | --- | --- |
 | `available`, `leased`, `completed`, `deadLettered` | Counts by persisted delivery state. Dead letters removed during redrive are excluded. |
 | `ready` | Immediately leasable on an active target, before TTL expiry and below the attempt limit. |
-| `orderingBlocked` | Due deliveries waiting for the current head of their ordering key. Included in `available`. Exported as `state=ordering_blocked` without individual keys as labels. |
+| `orderingBlocked` | Due deliveries waiting for the current head of their ordering key on this queue or subscription. Included in `available`. Exported as `state=ordering_blocked` without individual keys as labels. |
 | `paused` | Whether the queue or subscription is paused. |
 | `readyAfterResume` | Deliveries that would be immediately leasable if the target resumed now. Exported as `state=ready_after_resume` on the target delivery gauge. |
 | `delayed` | Available at a future time, still within TTL and under the attempt limit. Includes scheduled deliveries and delayed retries. |

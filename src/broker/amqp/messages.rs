@@ -243,7 +243,7 @@ fn invalid_metadata() -> AmqpError {
 
 #[cfg(test)]
 #[test]
-fn ordering_annotation_requires_a_queue_and_a_string() {
+fn ordering_annotation_requires_a_valid_string_on_queues_and_topics() {
     let transfer = |value: Variant| {
         let mut message = Message::with_body(Bytes::from_static(b"body"));
         message.set_properties(|props| *props.subject_mut() = Some("job".into()));
@@ -257,15 +257,18 @@ fn ordering_annotation_requires_a_queue_and_a_string() {
     let queue = PublishTarget::Queue("jobs".parse().unwrap());
     let topic = PublishTarget::Topic("jobs".parse().unwrap());
     let wire = transfer(Variant::String("order:42".into()));
-    assert_eq!(
-        decode(&wire, queue.clone(), false)
-            .unwrap()
-            .0
-            .ordering_key(),
-        Some("order:42")
-    );
-    assert!(decode(&wire, topic, false).is_err());
-    assert!(decode(&transfer(Variant::Long(42)), queue, false).is_err());
+    for target in [queue, topic] {
+        assert_eq!(
+            decode(&wire, target.clone(), false)
+                .unwrap()
+                .0
+                .ordering_key(),
+            Some("order:42")
+        );
+        for invalid in [Variant::Long(42), Variant::String("not valid".into())] {
+            assert!(decode(&transfer(invalid), target.clone(), false).is_err());
+        }
+    }
 }
 
 #[cfg(test)]

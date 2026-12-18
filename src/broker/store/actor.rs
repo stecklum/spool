@@ -798,8 +798,8 @@ impl MessageStoreHandle {
     ) -> Result<(), StoreError> {
         self.execute_with_availability("dead_letter", move |store| {
             let promoted = store.dead_letter(&access, &settlement)?;
-            let wake = promoted.map_or(Availability::Unchanged, |queue| {
-                Availability::Target(settlement.namespace, DeliveryTarget::Queue(queue))
+            let wake = promoted.map_or(Availability::Unchanged, |target| {
+                Availability::Target(settlement.namespace, target)
             });
             Ok(((), wake))
         })
@@ -1468,9 +1468,8 @@ fn run_command(
             let result = check_access(store)
                 .and_then(|()| store.complete(&access, &settlement))
                 .map(|promoted| {
-                    if let Some(queue) = promoted {
-                        availability
-                            .notify_target(&settlement.namespace, DeliveryTarget::Queue(queue));
+                    if let Some(target) = promoted {
+                        availability.notify_target(&settlement.namespace, target);
                     }
                 });
             reply!(response, result);
@@ -1484,8 +1483,8 @@ fn run_command(
             let result = check_access(store)
                 .and_then(|()| store.complete_batch(&access, &namespace, &settlements))
                 .map(|batch| {
-                    for queue in batch.promoted_queues {
-                        availability.notify_target(&namespace, DeliveryTarget::Queue(queue));
+                    for target in batch.promoted_targets {
+                        availability.notify_target(&namespace, target);
                     }
                     batch.results
                 });

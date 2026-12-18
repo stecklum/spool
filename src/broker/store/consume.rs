@@ -19,7 +19,7 @@ use super::history::{self, Transport};
 use super::{
     RawStoredMessage, ReceiveBatchResult, SqliteMessageStore, StoreError, delivery_id_from_sql,
     delivery_pause::{TargetClock, target_clock},
-    message_id_from_sql,
+    delivery_target_params, message_id_from_sql,
     recovery::{abandon_on, dead_letter_exhausted_on, expire_deliveries_on, recover_expired_on},
     resources::require_delivery_target,
     system_time_to_unix_ms, unix_ms_to_system_time,
@@ -33,19 +33,16 @@ mod tests;
 pub(super) const RECOVERY_BUDGET: usize = 32;
 use crate::broker::limits::LEASE_DURATION_MS;
 const MAX_RECEIVE_BATCH_SIZE: usize = 100;
-const SELECT_AVAILABLE_QUEUE: &str = include_str!("scripts/select_available_queue_delivery.sql");
-const SELECT_AVAILABLE_SUBSCRIPTION: &str =
-    include_str!("scripts/select_available_subscription_delivery.sql");
+const SELECT_AVAILABLE: &str = include_str!("scripts/select_available_delivery.sql");
 const RESERVE_DELIVERY: &str = include_str!("scripts/reserve_delivery.sql");
 const COMPLETE_DELIVERY: &str = include_str!("scripts/complete_delivery.sql");
 const DEAD_LETTER_DELIVERY: &str = include_str!("scripts/dead_letter_delivery.sql");
 const RENEW_DELIVERY: &str = include_str!("scripts/renew_delivery.sql");
-const NEXT_QUEUE_WAKEUP: &str = include_str!("scripts/next_queue_wakeup.sql");
-const NEXT_SUBSCRIPTION_WAKEUP: &str = include_str!("scripts/next_subscription_wakeup.sql");
+const NEXT_WAKEUP: &str = include_str!("scripts/next_receive_wakeup.sql");
 
 pub(super) struct CompletedBatch {
     pub(super) results: Vec<CompleteResult>,
-    pub(super) promoted_queues: HashSet<EntityName>,
+    pub(super) promoted_targets: HashSet<DeliveryTarget>,
 }
 
 impl SqliteMessageStore {
@@ -53,7 +50,7 @@ impl SqliteMessageStore {
         &mut self,
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
-    ) -> Result<Option<EntityName>, StoreError> {
+    ) -> Result<Option<DeliveryTarget>, StoreError> {
         let result = self.complete_with_clock(access, settlement, SystemTime::now);
         self.record_settlement(&result, &self.metrics.completed, &[]);
         result
@@ -64,7 +61,7 @@ impl SqliteMessageStore {
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
         now: impl FnOnce() -> SystemTime,
-    ) -> Result<Option<EntityName>, StoreError> {
+    ) -> Result<Option<DeliveryTarget>, StoreError> {
         let (tx, now_ms) = self.begin_settlement(now, StoreError::Complete)?;
         let promoted = finish_on(
             &tx,
@@ -106,7 +103,7 @@ impl SqliteMessageStore {
 
         let (tx, now_ms) = self.begin_settlement(now, StoreError::Complete)?;
         let mut results = Vec::with_capacity(settlements.len());
-        let mut promoted_queues = HashSet::new();
+        let mut promoted_targets = HashSet::new();
         #[cfg(test)]
         let mut first = true;
         for settlement in settlements {
@@ -118,8 +115,8 @@ impl SqliteMessageStore {
                 COMPLETE_DELIVERY,
                 StoreError::Complete,
             ) {
-                Ok(queue) => {
-                    promoted_queues.extend(queue);
+                Ok(target) => {
+                    promoted_targets.extend(target);
                     CompleteStatus::Completed
                 }
                 Err(StoreError::LeaseLost) => CompleteStatus::LeaseLost,
@@ -151,7 +148,7 @@ impl SqliteMessageStore {
         }
         Ok(CompletedBatch {
             results,
-            promoted_queues,
+            promoted_targets,
         })
     }
 
@@ -207,7 +204,7 @@ impl SqliteMessageStore {
         &mut self,
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
-    ) -> Result<Option<EntityName>, StoreError> {
+    ) -> Result<Option<DeliveryTarget>, StoreError> {
         let result = self.dead_letter_with_clock(access, settlement, SystemTime::now);
         self.record_settlement(
             &result,
@@ -225,7 +222,7 @@ impl SqliteMessageStore {
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
         now: impl FnOnce() -> SystemTime,
-    ) -> Result<Option<EntityName>, StoreError> {
+    ) -> Result<Option<DeliveryTarget>, StoreError> {
         let (tx, now_ms) = self.begin_settlement(now, StoreError::DeadLetter)?;
         let promoted = finish_on(
             &tx,
@@ -519,26 +516,11 @@ fn available_candidates(
     now_ms: i64,
     limit: i64,
 ) -> Result<Vec<ReceiveCandidate>, StoreError> {
-    let (sql, bindings) = match target {
-        DeliveryTarget::Queue(queue) => (
-            SELECT_AVAILABLE_QUEUE,
-            params![namespace.as_str(), queue.as_str(), now_ms, limit],
-        ),
-        DeliveryTarget::Subscription {
-            topic,
-            subscription,
-        } => (
-            SELECT_AVAILABLE_SUBSCRIPTION,
-            params![
-                namespace.as_str(),
-                topic.as_str(),
-                subscription.as_str(),
-                now_ms,
-                limit
-            ],
-        ),
-    };
-    let mut statement = tx.prepare(sql).map_err(StoreError::Receive)?;
+    let (kind, name, subscription) = delivery_target_params(target);
+    let bindings = params![namespace.as_str(), kind, name, subscription, now_ms, limit];
+    let mut statement = tx
+        .prepare_cached(SELECT_AVAILABLE)
+        .map_err(StoreError::Receive)?;
     statement
         .query_map(bindings, ReceiveCandidate::from_row)
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
@@ -554,31 +536,16 @@ fn next_wakeup_at(
     // NULL disables the target-clock seeks during a pause. Lease deadlines
     // use wall time and continue to wake receivers even while paused.
     let active_now = (!clock.paused).then_some(clock.logical_ms());
-    let (sql, bindings) = match target {
-        DeliveryTarget::Queue(queue) => (
-            NEXT_QUEUE_WAKEUP,
-            params![
-                namespace.as_str(),
-                queue.as_str(),
-                clock.wall_ms,
-                active_now
-            ],
-        ),
-        DeliveryTarget::Subscription {
-            topic,
-            subscription,
-        } => (
-            NEXT_SUBSCRIPTION_WAKEUP,
-            params![
-                namespace.as_str(),
-                topic.as_str(),
-                clock.wall_ms,
-                active_now,
-                subscription.as_str()
-            ],
-        ),
-    };
-    tx.prepare_cached(sql)
+    let (kind, name, subscription) = delivery_target_params(target);
+    let bindings = params![
+        namespace.as_str(),
+        kind,
+        name,
+        subscription,
+        clock.wall_ms,
+        active_now
+    ];
+    tx.prepare_cached(NEXT_WAKEUP)
         .and_then(|mut statement| {
             statement.query_row(bindings, |row| {
                 let lease: Option<i64> = row.get(0)?;
@@ -687,7 +654,7 @@ fn delivery_id_to_sql(id: DeliveryId) -> rusqlite::Result<i64> {
 
 // A terminal update can expose a new head. Check the indexed pending set
 // after the trigger has run, and only for an ordered lease. Callers must
-// commit before passing the affected queue to waiting receivers.
+// commit before passing the affected target to waiting receivers.
 fn finish_on(
     tx: &Transaction<'_>,
     access: &ConsumerAccess,
@@ -695,7 +662,7 @@ fn finish_on(
     now_ms: i64,
     sql: &str,
     map_error: fn(rusqlite::Error) -> StoreError,
-) -> Result<Option<EntityName>, StoreError> {
+) -> Result<Option<DeliveryTarget>, StoreError> {
     let id = authorized_settlement_id(tx, settlement, now_ms, access, map_error)?;
     let namespace = settlement.namespace.as_str();
     let ordered = tx
@@ -710,7 +677,7 @@ fn finish_on(
                 ],
                 |row| {
                     let key: Option<String> = row.get(0)?;
-                    key.map(|key| Ok((key, row.get::<_, String>(1)?)))
+                    key.map(|key| Ok((key, row.get(1)?, row.get(2)?, row.get(3)?)))
                         .transpose()
                 },
             )
@@ -718,19 +685,23 @@ fn finish_on(
         .optional()
         .map_err(map_error)?
         .ok_or(StoreError::LeaseLost)?;
-    let Some((key, name)) = ordered else {
+    let Some((key, kind, name, subscription)) = ordered else {
         return Ok(None);
     };
-    let promoted = tx.prepare_cached(
-        "SELECT 1 FROM deliveries INDEXED BY deliveries_ordering_pending WHERE namespace=?1 AND target_name=?2
-         AND ordering_key=?3 AND state IN ('available', 'leased') AND ordering_blocked=0"
-    ).and_then(|mut statement| statement.exists(params![namespace, name, key])).map_err(map_error)?;
+    let promoted = tx
+        .prepare_cached(
+            "SELECT 1 FROM deliveries INDEXED BY deliveries_ordering_pending
+             WHERE namespace=?1 AND target_kind=?2 AND target_name=?3 AND subscription_name IS ?4
+               AND ordering_key=?5 AND state IN ('available', 'leased') AND ordering_blocked=0",
+        )
+        .and_then(|mut statement| {
+            statement.exists(params![namespace, kind, name, subscription, key])
+        })
+        .map_err(map_error)?;
     if !promoted {
         return Ok(None);
     }
-    name.parse()
-        .map(Some)
-        .map_err(|error| StoreError::invalid_stored_data("deliveries.target_name", Some(error)))
+    stored_target(kind, name, subscription).map(Some)
 }
 
 fn authorized_settlement_id(

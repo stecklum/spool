@@ -3,10 +3,12 @@ use std::time::{Duration, UNIX_EPOCH};
 use crate::broker::{
     delivery::{LeaseSettlement, LeasedDelivery},
     message::{MessageTtl, PublishTarget},
-    resource::{EntityKey, SubscriptionDefinition, SubscriptionKey},
+    resource::EntityKey,
     security::authorization::ConsumerAccess,
     store::{
-        ReceiveBatchResult, insert_message_at, publish::insert_deliveries, tests::message_with_key,
+        ReceiveBatchResult, insert_message_at,
+        publish::insert_deliveries,
+        tests::{message_with_key, subscription},
     },
 };
 
@@ -55,6 +57,13 @@ fn set(
         .unwrap()
 }
 
+fn source(target: &DeliveryTarget) -> PublishTarget {
+    match target {
+        DeliveryTarget::Queue(name) => PublishTarget::Queue(name.clone()),
+        DeliveryTarget::Subscription { topic, .. } => PublishTarget::Topic(topic.clone()),
+    }
+}
+
 fn seed(
     store: &mut SqliteMessageStore,
     ns: &EntityName,
@@ -63,10 +72,7 @@ fn seed(
     scheduled: Option<i64>,
     ttl: Option<u64>,
 ) -> crate::broker::message::MessageId {
-    let target = match &targets[0] {
-        DeliveryTarget::Queue(name) => PublishTarget::Queue(name.clone()),
-        DeliveryTarget::Subscription { topic, .. } => PublishTarget::Topic(topic.clone()),
-    };
+    let target = source(&targets[0]);
     let mut message = message_with_key(target, bytes::Bytes::from_static(b"test"), None);
     if let Some(at) = scheduled {
         message = message.with_schedule(at);
@@ -100,67 +106,98 @@ fn settlement(delivery: &LeasedDelivery) -> LeaseSettlement {
     )
 }
 
+fn subscriptions(store: &mut SqliteMessageStore, ns: &EntityName) -> [DeliveryTarget; 2] {
+    let topic: EntityName = "events".parse().unwrap();
+    store
+        .create_entity(&EntityKey::new(
+            ns.clone(),
+            PublishTarget::Topic(topic.clone()),
+        ))
+        .unwrap();
+    ["audit", "worker"].map(|name| {
+        store
+            .create_subscription(&subscription(ns.as_str(), topic.as_str(), name, &["*"]))
+            .unwrap();
+        DeliveryTarget::Subscription {
+            topic: topic.clone(),
+            subscription: name.parse().unwrap(),
+        }
+    })
+}
+
 #[test]
 fn ordered_successor_uses_active_time_for_promotion_and_retry_expiry() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = SqliteMessageStore::open(&dir.path().join("spool.db")).unwrap();
-    let (ns, target) = queue(&mut store);
-    let message = message_with_key(
-        PublishTarget::Queue("jobs".parse().unwrap()),
-        bytes::Bytes::from_static(b"job"),
-        None,
-    )
-    .with_ordering_key("x".into())
-    .unwrap();
+    let (ns, queue) = queue(&mut store);
+    let subscriptions = subscriptions(&mut store, &ns);
+    assert_ordered_promotion(&mut store, &ns, &[queue]);
+    assert_ordered_promotion(&mut store, &ns, &subscriptions);
+}
+
+fn assert_ordered_promotion(
+    store: &mut SqliteMessageStore,
+    ns: &EntityName,
+    targets: &[DeliveryTarget],
+) {
+    let target = &targets[0];
+    let message = message_with_key(source(target), bytes::Bytes::from_static(b"job"), None)
+        .with_ordering_key("x".into())
+        .unwrap();
     let expiring = message
         .clone()
         .with_ttl(MessageTtl::try_from(1000).unwrap());
     let tx = store.connection.transaction().unwrap();
     for msg in [&expiring, &message, &message] {
-        let inserted = insert_message_at(&tx, &ns, msg, time(1000)).unwrap();
-        insert_deliveries(&tx, &ns, &inserted, std::slice::from_ref(&target)).unwrap();
+        let inserted = insert_message_at(&tx, ns, msg, time(1000)).unwrap();
+        insert_deliveries(&tx, ns, &inserted, targets).unwrap();
     }
     tx.commit().unwrap();
-    let head = receive(&mut store, &ns, &target, 1000)
-        .deliveries
-        .pop()
-        .unwrap();
+    let head = receive(store, ns, target, 1000).deliveries.pop().unwrap();
     store
         .abandon_with_clock(&ConsumerAccess::Trusted, &settlement(&head), || time(1500))
         .unwrap();
     // The retry would start at 2500, but its TTL expires at 2000.
     assert_eq!(
-        receive(&mut store, &ns, &target, 1599).next_wakeup_at_unix_ms,
+        receive(store, ns, target, 1599).next_wakeup_at_unix_ms,
         Some(2000)
     );
-    set(&mut store, &ns, &target, true, 1600);
+    set(store, ns, target, true, 1600);
     assert_eq!(
-        receive(&mut store, &ns, &target, 6500).next_wakeup_at_unix_ms,
+        receive(store, ns, target, 6500).next_wakeup_at_unix_ms,
         None
     );
-    set(&mut store, &ns, &target, false, 6600);
+    set(store, ns, target, false, 6600);
     assert_eq!(
-        receive(&mut store, &ns, &target, 6999).next_wakeup_at_unix_ms,
+        receive(store, ns, target, 6999).next_wakeup_at_unix_ms,
         Some(7000)
     );
-    let mut due = receive(&mut store, &ns, &target, 7000);
+    let mut due = receive(store, ns, target, 7000);
     assert_eq!(due.deliveries.len(), 1);
     let second = due.deliveries.pop().unwrap();
-    assert_eq!(second.id().as_u64(), 2);
-    set(&mut store, &ns, &target, true, 7100);
+    assert_eq!(
+        second.message().id().as_u64(),
+        head.message().id().as_u64() + 1
+    );
+    set(store, ns, target, true, 7100);
+    if let Some(sibling) = targets.get(1) {
+        // A more recent pause on the sibling must not change this target's clock.
+        set(store, ns, sibling, true, 7150);
+    }
     store
         .complete_with_clock(&ConsumerAccess::Trusted, &settlement(&second), || {
             time(7200)
         })
         .unwrap();
-    set(&mut store, &ns, &target, false, 8100);
-    let clock = target_clock(&store.connection, &ns, &target, 8200).unwrap();
+    set(store, ns, target, false, 8100);
+    let clock = target_clock(&store.connection, ns, target, 8200).unwrap();
+    let (kind, name, sub) = delivery_target_params(target);
     let stats = super::super::projection::target_counts(
         &store.connection,
-        "demo",
-        "queue",
-        "jobs",
-        None,
+        ns.as_str(),
+        kind,
+        name,
+        sub,
         clock,
     )
     .unwrap();
@@ -173,32 +210,7 @@ fn pause_preserves_schedule_and_ttl_per_subscription_across_restart() {
     let db = dir.path().join("spool.db");
     let mut store = SqliteMessageStore::open(&db).unwrap();
     let (ns, _) = queue(&mut store);
-    let topic: EntityName = "events".parse().unwrap();
-    store
-        .create_entity(&EntityKey::new(
-            ns.clone(),
-            PublishTarget::Topic(topic.clone()),
-        ))
-        .unwrap();
-    let targets: Vec<_> = ["audit", "worker"]
-        .into_iter()
-        .map(|name| {
-            let subscription: EntityName = name.parse().unwrap();
-            store
-                .create_subscription(
-                    &SubscriptionDefinition::try_new(
-                        SubscriptionKey::new(ns.clone(), topic.clone(), subscription.clone()),
-                        vec!["*".into()],
-                    )
-                    .unwrap(),
-                )
-                .unwrap();
-            DeliveryTarget::Subscription {
-                topic: topic.clone(),
-                subscription,
-            }
-        })
-        .collect();
+    let targets = subscriptions(&mut store, &ns);
     let existing = seed(&mut store, &ns, &targets, 1000, Some(5000), Some(2000));
     assert!(set(&mut store, &ns, &targets[0], true, 2000).1);
     assert!(!set(&mut store, &ns, &targets[0], true, 2500).1);

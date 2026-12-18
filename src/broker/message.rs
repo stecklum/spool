@@ -51,7 +51,7 @@ impl Display for MessageError {
             MessageError::HeadersTooLarge => write!(f, "headers too large"),
             MessageError::InvalidCorrelationId => write!(f, "invalid correlation id"),
             MessageError::InvalidDeduplicationKey => write!(f, "invalid deduplication key"),
-            MessageError::InvalidOrderingKey => write!(f, "invalid queue ordering key"),
+            MessageError::InvalidOrderingKey => write!(f, "invalid ordering key"),
             MessageError::InvalidTtl => {
                 write!(f, "message TTL must be between 1 second and 7 days")
             }
@@ -368,10 +368,7 @@ impl NewMessage {
     }
 
     pub(crate) fn with_ordering_key(mut self, key: String) -> Result<Self, MessageError> {
-        if !matches!(self.target, PublishTarget::Queue(_))
-            || !(1..=128).contains(&key.len())
-            || !key.bytes().all(|byte| byte.is_ascii_graphic())
-        {
+        if !(1..=128).contains(&key.len()) || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
             return Err(MessageError::InvalidOrderingKey);
         }
         self.ordering_key = Some(key);

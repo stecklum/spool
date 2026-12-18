@@ -1,4 +1,5 @@
 use super::*;
+use crate::broker::message::PublishTarget;
 use crate::broker::scope::messages::MessageQuery;
 use crate::broker::store::SqliteMessageStore;
 use serde_json::{Value, json};
@@ -25,13 +26,27 @@ fn list(db: &mut Connection, fields: Value) -> Value {
 
 #[test]
 fn ordering_blocked_matches_list_detail_and_scoped_counts() {
-    use crate::broker::message::PublishTarget;
+    assert_blocked_view(
+        PublishTarget::Queue("jobs".parse().unwrap()),
+        json!({"namespace":"demo","kind":"queue","name":"jobs"}),
+    );
+    assert_blocked_view(
+        PublishTarget::Topic("events".parse().unwrap()),
+        json!({"namespace":"demo","kind":"subscription","name":"events","subscription":"audit"}),
+    );
+}
+
+fn assert_blocked_view(target: PublishTarget, scope: Value) {
     use crate::broker::store::{projection::scope_counts, tests::message_with_key};
 
     let (dir, mut db) = database();
+    db.execute(
+        "INSERT INTO subscription_filters VALUES ('demo','events','audit',0,'*')",
+        [],
+    )
+    .unwrap();
     let mut store = SqliteMessageStore::open(&dir.path().join("broker.db")).unwrap();
     let namespace = "demo".parse().unwrap();
-    let target = PublishTarget::Queue("jobs".parse().unwrap());
     let job = message_with_key(target, bytes::Bytes::from_static(b"job"), None)
         .with_ordering_key("order:42".into())
         .unwrap();
@@ -41,12 +56,11 @@ fn ordering_blocked_matches_list_detail_and_scoped_counts() {
         .publish(&namespace, job.with_schedule(now_ms() + 60_000))
         .unwrap();
 
-    let queue = json!({"namespace":"demo","kind":"queue","name":"jobs"});
     let totals = json!(
         scope_counts(
             &db,
             now_ms(),
-            &serde_json::from_value(queue.clone()).unwrap()
+            &serde_json::from_value(scope.clone()).unwrap()
         )
         .unwrap()
     );
@@ -59,7 +73,7 @@ fn ordering_blocked_matches_list_detail_and_scoped_counts() {
         ("ordering_blocked", "2"),
         ("scheduled", "3"),
     ] {
-        let mut query = queue.clone();
+        let mut query = scope.clone();
         query["state"] = json!(state);
         let results = list(&mut db, query);
         let rows = results["items"].as_array().unwrap();
@@ -76,6 +90,13 @@ fn ordering_blocked_matches_list_detail_and_scoped_counts() {
     assert_eq!(detail["orderingKey"], "order:42");
     assert_eq!(detail["deliveries"][0]["status"], "ordering_blocked");
     assert!(detail["deliveries"][0]["availableAtMs"].is_null());
+    if scope["kind"] == "subscription" {
+        let topic =
+            json!({"namespace":"demo","kind":"topic","name":"events","state":"ordering_blocked"});
+        let matches = list(&mut db, topic);
+        assert_eq!(matches["items"].as_array().unwrap().len(), 1);
+        assert_eq!(matches["items"][0]["messageId"], "2");
+    }
 }
 
 #[test]

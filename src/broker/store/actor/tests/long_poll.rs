@@ -63,6 +63,73 @@ async fn join(handle: MessageStoreHandle, worker: MessageStoreWorker) {
 }
 
 #[tokio::test]
+async fn ordered_batch_only_wakes_subscriptions_with_a_promoted_successor() {
+    let (_directory, handle, worker, ns, _, queue) = start().await;
+    let topic = PublishTarget::Topic("jobs".parse().unwrap());
+    handle
+        .create_entity(EntityKey::new(ns.clone(), topic.clone()))
+        .await
+        .unwrap();
+    let names = ["audit", "billing", "mail"];
+    for name in names {
+        handle
+            .create_subscription(subscription("veyra", "jobs", name, &["work.*"]))
+            .await
+            .unwrap();
+    }
+    for _ in 0..2 {
+        let item = message_with_key(topic.clone(), Bytes::from_static(b"job"), None)
+            .with_ordering_key("x".into())
+            .unwrap();
+        handle.publish(ns.clone(), item).await.unwrap();
+    }
+    let targets = names.map(|name| DeliveryTarget::Subscription {
+        topic: "jobs".parse().unwrap(),
+        subscription: name.parse().unwrap(),
+    });
+    let mut leases = Vec::new();
+    for target in &targets {
+        let item = handle
+            .receive(ns.clone(), target.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        leases.push(LeaseSettlement::new(
+            ns.clone(),
+            item.id(),
+            item.lease().token(),
+        ));
+    }
+    let mail_lease = leases.pop().unwrap();
+    {
+        let [audit, billing, mail] = targets.map(|target| handle.availability.listen(&ns, &target));
+        let unrelated = handle.availability.listen(&ns, &queue);
+        let mut wake_audit = std::pin::pin!(audit.notified());
+        let mut wake_billing = std::pin::pin!(billing.notified());
+        let mut wake_mail = std::pin::pin!(mail.notified());
+        let mut wake_queue = std::pin::pin!(unrelated.notified());
+        handle
+            .complete_batch(ConsumerAccess::Trusted, ns, leases)
+            .await
+            .unwrap();
+        assert!(wake_audit.as_mut().enable());
+        assert!(wake_billing.as_mut().enable());
+        assert!(!wake_mail.as_mut().enable());
+        assert!(!wake_queue.as_mut().enable());
+
+        let mut wake_audit = std::pin::pin!(audit.notified());
+        handle
+            .dead_letter(ConsumerAccess::Trusted, mail_lease)
+            .await
+            .unwrap();
+        assert!(wake_mail.as_mut().enable());
+        assert!(!wake_audit.as_mut().enable());
+        assert!(!wake_queue.as_mut().enable());
+    }
+    join(handle, worker).await;
+}
+
+#[tokio::test]
 async fn ordering_only_wakes_the_promoted_queue_after_commit() {
     let (directory, handle, worker, ns, target, queue) = start().await;
     let access = ConsumerAccess::Trusted;

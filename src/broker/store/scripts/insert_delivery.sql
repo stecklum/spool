@@ -8,7 +8,8 @@ SELECT ?1, ?2, ?3, ?4, ?5, 'available', 0, ?6, ?7, ?8,
        initial_delay_ms, multiplier_tenths, max_delay_ms, max_attempts,
        ?9, CASE WHEN ?9 IS NULL THEN 0 ELSE EXISTS (
            SELECT 1 FROM deliveries
-           WHERE namespace = ?1 AND target_name = ?4 AND ordering_key = ?9
+           WHERE namespace = ?1 AND target_kind = ?3 AND target_name = ?4
+             AND subscription_name IS ?5 AND ordering_key = ?9
              AND state IN ('available', 'leased')
        ) END
 FROM retry_policies
