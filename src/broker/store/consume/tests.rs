@@ -1304,7 +1304,7 @@ fn complete_batch_returns_individual_lease_outcomes() {
     let batch = store
         .complete_batch_with_clock(&access, &ns, &requests, at)
         .unwrap();
-    assert!(batch.promoted_queues.is_empty());
+    assert!(batch.promoted_targets.is_empty());
     let results = batch.results;
     assert_eq!(
         results

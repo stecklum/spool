@@ -54,6 +54,7 @@ export const deliveryEligibility = [
   { key: 'ready', label: 'Ready' },
   { key: 'scheduled', label: 'Scheduled' },
   { key: 'retryDelayed', label: 'Delayed retry' },
+  { key: 'orderingBlocked', label: 'Blocked by ordering key' },
 ]
 export const waitLatency = [
   { key: 'http.receive.duration.p95Ms', label: 'Receive p95' },

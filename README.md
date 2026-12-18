@@ -12,6 +12,7 @@ SPOOL keeps background jobs and application events in a durable queue while your
 | --- | --- |
 | **Move slow work out of a request** | Put report generation, imports, or notifications on a queue. Workers reserve jobs and acknowledge them after processing. |
 | **Send an event to multiple services** | Publish once to a topic. Each matching subscription receives its own delivery and tracks its own progress. |
+| **Keep related events in order** | Set an [ordering key](docs/messaging.md#ordering-in-queues-and-subscriptions) per order or account. Each queue or subscription leases one event at a time for that key. Other keys can run concurrently. |
 | **Give each worker its own recovery window** | Set retry delays and attempt limits per queue or subscription. Preview the waits before saving. [Retry policies](docs/messaging.md#retry-policies) |
 | **Pause consumers during maintenance** | Pause a queue or subscription while publishers continue. Scheduled deliveries, retry waits, and TTL resume with their remaining time. [Delivery pause](docs/messaging.md#pause-delivery) |
 | **Retry when a response goes missing** | Publish again with the same deduplication key and content to recover the original receipt. |

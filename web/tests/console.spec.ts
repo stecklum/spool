@@ -428,54 +428,62 @@ test('administer resources, inspect live deliveries and apply configuration', as
   }
 })
 
-test('inspect a blocked delivery and see it become ready when the head completes', async ({ page, request }) => {
-  const { broker, recovery, stop } = await startConsoleBroker(request)
-  const target = { kind: 'queue', name: 'jobs' }
-  const headers = { Authorization: 'Bearer ' + token }
-  const demo = broker + '/v1/namespaces/demo'
-  try {
-    expect((await request.post(broker + '/v1/namespaces', { headers, data: { name: 'demo' } })).status()).toBe(201)
-    expect((await request.post(demo + '/queues', { headers, data: { name: 'jobs' } })).status()).toBe(201)
-    for (const subject of ['job.first', 'job.blocked']) {
-      const publish = await request.post(demo + '/publish', { headers, data: {
-        target, subject, orderingKey: 'order:42', contentType: 'text/plain', payloadBase64: 'aGVsbG8=',
-      } })
-      expect(publish.status(), await publish.text()).toBe(201)
+for (const kind of ['queue', 'subscription']) {
+  test(`inspect a blocked ${kind} delivery and see it become ready when the head completes`, async ({ page, request }) => {
+    const { broker, recovery, stop } = await startConsoleBroker(request)
+    const target = kind === 'queue' ? { kind, name: 'jobs' } : { kind: 'topic', name: 'events' }
+    const receiveTarget = kind === 'queue' ? target : { kind, topic: 'events', subscription: 'audit' }
+    const route = kind === 'queue' ? 'queues?namespace=demo&name=jobs' : 'subscriptions?namespace=demo&topic=events&name=audit'
+    const headers = { Authorization: 'Bearer ' + token }
+    const demo = broker + '/v1/namespaces/demo'
+    try {
+      expect((await request.post(broker + '/v1/namespaces', { headers, data: { name: 'demo' } })).status()).toBe(201)
+      expect((await request.post(demo + '/' + target.kind + 's', { headers, data: { name: target.name } })).status()).toBe(201)
+      if (kind === 'subscription') {
+        expect((await request.post(demo + '/topics/events/subscriptions',
+          { headers, data: { name: 'audit', filters: ['job.*'] } })).status()).toBe(201)
+      }
+      for (const subject of ['job.first', 'job.blocked']) {
+        const publish = await request.post(demo + '/publish', { headers, data: {
+          target, subject, orderingKey: 'order:42', contentType: 'text/plain', payloadBase64: 'aGVsbG8=',
+        } })
+        expect(publish.status(), await publish.text()).toBe(201)
+      }
+
+      const login = await page.request.post(recovery + '/admin/api/v1/session/bootstrap',
+        { headers: { Origin: recovery }, data: { token } })
+      expect(login.status()).toBe(204)
+      await page.goto(recovery + '/admin/#' + route)
+      const blocked = page.getByLabel('Delivery lifecycle totals').locator('div').filter({ hasText: /^Blocked by ordering key/ })
+      await expect(blocked.locator('dd')).toHaveText('1', { timeout: 12_000 })
+      await page.getByRole('button', { name: 'View blocked' }).click()
+      const rows = page.getByRole('region', { name: 'Deliveries', exact: true })
+      await expect(rows.getByRole('combobox', { name: 'State', exact: true })).toHaveValue('ordering_blocked')
+      await expect(rows.getByRole('button', { name: /^job\./ })).toHaveText(['job.blocked'])
+      await expect(rows.locator('.state.ordering_blocked')).toHaveText('Blocked by ordering key')
+      await rows.getByRole('button', { name: 'job.blocked' }).click()
+      const detail = page.getByRole('dialog')
+      await expect(detail).toContainText('order:42')
+      await expect(detail).toContainText('Waiting for an earlier delivery with the same key.')
+      await expect(detail).not.toContainText('Available since')
+      await page.keyboard.press('Escape')
+
+      const receive = await request.post(demo + '/receive', { headers, data: { target: receiveTarget, limit: 2 } })
+      const { deliveries } = await receive.json()
+      expect(deliveries).toHaveLength(1)
+      const [lease] = deliveries
+      expect((await request.post(demo + '/deliveries/' + lease.deliveryId + '/complete',
+        { headers, data: { leaseToken: lease.lease.token } })).status()).toBe(204)
+      await rows.getByRole('button', { name: 'Refresh' }).click()
+      await expect(rows.getByText('No entries match the applied filters.')).toBeVisible()
+      await rows.getByRole('button', { name: 'Clear filters' }).click()
+      await expect(rows.getByRole('row').filter({ hasText: 'job.blocked' }).locator('.state.ready')).toBeVisible()
+      await expect(blocked.locator('dd')).toHaveText('0', { timeout: 12_000 })
+    } finally {
+      await stop()
     }
-
-    const login = await page.request.post(recovery + '/admin/api/v1/session/bootstrap',
-      { headers: { Origin: recovery }, data: { token } })
-    expect(login.status()).toBe(204)
-    await page.goto(recovery + '/admin/#queues?namespace=demo&name=jobs')
-    const blocked = page.getByLabel('Delivery lifecycle totals').locator('div').filter({ hasText: /^Blocked by ordering key/ })
-    await expect(blocked.locator('dd')).toHaveText('1', { timeout: 12_000 })
-    await page.getByRole('button', { name: 'View blocked' }).click()
-    const rows = page.getByRole('region', { name: 'Deliveries', exact: true })
-    await expect(rows.getByRole('combobox', { name: 'State', exact: true })).toHaveValue('ordering_blocked')
-    await expect(rows.getByRole('button', { name: /^job\./ })).toHaveText(['job.blocked'])
-    await expect(rows.locator('.state.ordering_blocked')).toHaveText('Blocked by ordering key')
-    await rows.getByRole('button', { name: 'job.blocked' }).click()
-    const detail = page.getByRole('dialog')
-    await expect(detail).toContainText('order:42')
-    await expect(detail).toContainText('Waiting for an earlier delivery with the same key.')
-    await expect(detail).not.toContainText('Available since')
-    await page.keyboard.press('Escape')
-
-    const receive = await request.post(demo + '/receive', { headers, data: { target, limit: 2 } })
-    const { deliveries } = await receive.json()
-    expect(deliveries).toHaveLength(1)
-    const [lease] = deliveries
-    expect((await request.post(demo + '/deliveries/' + lease.deliveryId + '/complete',
-      { headers, data: { leaseToken: lease.lease.token } })).status()).toBe(204)
-    await rows.getByRole('button', { name: 'Refresh' }).click()
-    await expect(rows.getByText('No entries match the applied filters.')).toBeVisible()
-    await rows.getByRole('button', { name: 'Clear filters' }).click()
-    await expect(rows.getByRole('row').filter({ hasText: 'job.blocked' }).locator('.state.ready')).toBeVisible()
-    await expect(blocked.locator('dd')).toHaveText('0', { timeout: 12_000 })
-  } finally {
-    await stop()
-  }
-})
+  })
+}
 
 test('discover scheduled deliveries and distinguish retry, readiness and missing statistics', async ({ page, request }) => {
   test.setTimeout(55_000)

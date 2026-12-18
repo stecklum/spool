@@ -44,7 +44,16 @@ Each run publishes a demo job, prints its receipt and confirms that the handler 
 
 ## Publishing and retry
 
-`MessagePublisher.PublishJsonAsync<T>` serializes typed values with .NET JSON web defaults. To supply bytes or use your own serialization, call `PublishAsync` with the content type and payload. `PublishOptions` carries headers, a correlation ID, a deduplication key, a TTL and an optional first delivery time. Set `PublishOptions.OrderingKey` (for example `"order:42"`) for [sequential leasing on queues](messaging.md#queue-ordering) over HTTP or AMQP. Consumers can read `OrderingKey`. Set `PublishOptions.DeduplicationKey` for deduplication. The reserved `spool-deduplication-key` header is rejected on both transports, regardless of letter case.
+`MessagePublisher.PublishJsonAsync<T>` serializes typed values with .NET JSON web defaults. To supply bytes or use your own serialization, call `PublishAsync` with the content type and payload. `PublishOptions` carries headers, a correlation ID, an ordering key, a deduplication key, a TTL and an optional first delivery time. Set `PublishOptions.DeduplicationKey` for deduplication. The reserved `spool-deduplication-key` header is rejected on both transports, regardless of letter case.
+
+Use the same `PublishOptions.OrderingKey` for related events over HTTP or AMQP. SPOOL [leases events for that key in order](messaging.md#ordering-in-queues-and-subscriptions) within each queue or matching subscription. Handlers can read `context.OrderingKey` without any extra registration.
+
+```csharp
+var orders = PublishTarget.Topic("orders");
+var options = new PublishOptions { OrderingKey = "order:42" };
+await publisher.PublishJsonAsync(orders, "orders.created", new { OrderId = 42 }, options);
+await publisher.PublishJsonAsync(orders, "orders.paid", new { OrderId = 42 }, options);
+```
 
 A successful publish returns a `PublishReceipt` with the actual outcome, the original message ID and accepted time, and the number of deliveries created for that message. A topic with no matching subscription rejects the publish. AMQP persists its receipt in the same transaction as the message and deliveries. After wire acceptance, the SDK retrieves the receipt through the authenticated control endpoint. The publishing identity can read the receipt for five minutes while it has access to the target.
 

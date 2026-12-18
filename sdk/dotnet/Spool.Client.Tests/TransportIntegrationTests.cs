@@ -87,7 +87,7 @@ public sealed partial class BrokerIntegrationTests
         {
             var amqp = transport == "Amqp";
             await using var app = BuildApplication(transport, amqp ? new Uri($"amqps://127.0.0.1:{port}") : broker.Address,
-                amqp ? broker.Address : null, factory, producer.Secret, worker.Secret, includeSubscription: false);
+                amqp ? broker.Address : null, factory, producer.Secret, worker.Secret, onlyTarget: Queue);
             var publisher = app.GetRequiredService<MessagePublisher>();
             var seen = app.GetRequiredService<Observations>();
             var target = PublishTarget.Queue("jobs");
@@ -132,7 +132,7 @@ public sealed partial class BrokerIntegrationTests
         var amqp = new Uri($"amqps://127.0.0.1:{port}");
         await using var httpApp = BuildApplication("Http", http, null, factory, producer.Secret, worker.Secret);
         await using var amqpApp = BuildApplication("Amqp", amqp, http, factory, producer.Secret, worker.Secret,
-            includeSubscription: false);
+            onlyTarget: Queue);
         var httpPublisher = httpApp.GetRequiredService<MessagePublisher>();
         var amqpPublisher = amqpApp.GetRequiredService<MessagePublisher>();
         var amqpServices = amqpApp.GetServices<IHostedService>().ToArray();
@@ -176,6 +176,61 @@ public sealed partial class BrokerIntegrationTests
         finally
         {
             await Task.WhenAll(amqpServices.Select(service => service.StopAsync(CancellationToken.None)));
+        }
+    }
+
+    [AmqpFact]
+    [Trait("Category", "Integration")]
+    public async Task Keyed_topic_preserves_order_independently_for_http_and_amqps_subscribers()
+    {
+        await using var environment = await StartAmqpBrokerAsync();
+        var (broker, scratch, certificate, port, _, _) = environment;
+        var (producer, worker, _, factory) = await ConfigureAmqpBrokerAsync(scratch, environment.Control, certificate);
+        var audit = DeliveryTarget.Subscription("events", "audit");
+        await using var app = BuildApplication("Amqp", new Uri($"amqps://127.0.0.1:{port}"),
+            broker.Address, factory, producer.Secret, worker.Secret, onlyTarget: audit);
+        var amqp = app.GetRequiredService<MessagePublisher>();
+        var http = new MessagePublisher(new SpoolClient(broker.Address, "demo", new ApiKeyCredentialProvider(producer.Secret)));
+        var receiver = new SpoolClient(broker.Address, "demo", new ApiKeyCredentialProvider(worker.Secret));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+        var ct = deadline.Token;
+        var topic = PublishTarget.Topic("events");
+        var report = DeliveryTarget.Subscription("events", "report");
+        var options = new PublishOptions { OrderingKey = "order:42", DeduplicationKey = "event-1" };
+        var first = await http.PublishJsonAsync(topic, "job.first", new TestJob(21), options, ct);
+        var replay = await amqp.PublishJsonAsync(topic, "job.first", new TestJob(21), options, ct);
+        Assert.Equal(first with { Outcome = PublishOutcome.Existing }, replay);
+        Assert.Equal(2, first.DeliveryCount);
+        var second = await amqp.PublishJsonAsync(topic, "job.next", new TestJob(22),
+            new PublishOptions { OrderingKey = options.OrderingKey }, ct);
+        Assert.Equal(2, second.DeliveryCount);
+
+        // Keep the HTTP lease open while the AMQPS handler settles both copies in audit.
+        var head = Assert.Single(await receiver.ReceiveAsync(report, new() { Limit = 2 }, ct));
+        Assert.Equal(first.MessageId, head.Message.MessageId);
+        Assert.Equal(options.OrderingKey, head.Message.OrderingKey);
+        var consumer = Assert.Single(app.GetServices<IHostedService>());
+        await consumer.StartAsync(ct);
+        try
+        {
+            var seen = app.GetRequiredService<Observations>().Deliveries.Reader;
+            foreach (var expected in new[] { first, second })
+            {
+                var delivered = await seen.ReadAsync(ct);
+                Assert.Equal(audit, delivered.Target);
+                Assert.Equal(expected.MessageId, delivered.MessageId);
+                Assert.Equal(options.OrderingKey, delivered.OrderingKey);
+                await WaitForCompletionAsync(Path.Combine(scratch.Path, "broker.db"), delivered.DeliveryId, ct);
+            }
+            Assert.Empty(await receiver.ReceiveAsync(report, new(), ct));
+            await receiver.CompleteAsync(head.Lease, ct);
+            var next = Assert.Single(await receiver.ReceiveAsync(report, new(), ct));
+            Assert.Equal(second.MessageId, next.Message.MessageId);
+            await receiver.CompleteAsync(next.Lease, ct);
+        }
+        finally
+        {
+            await consumer.StopAsync(ct);
         }
     }
 
@@ -594,7 +649,7 @@ public sealed partial class BrokerIntegrationTests
 
     private static ServiceProvider BuildApplication(string transport, Uri address, Uri? control, AmqpFactory? factory,
         string publisherKey, string workerKey, string scope = "demo", Action<IServiceCollection>? configure = null,
-        bool includeSubscription = true)
+        DeliveryTarget? onlyTarget = null)
     {
         var configuration = new ConfigurationManager();
         configuration["Transport"] = transport;
@@ -607,11 +662,10 @@ public sealed partial class BrokerIntegrationTests
             services.AddSingleton(new AmqpTransport(() => factory));
         configuration["PublisherApiKey"] = publisherKey;
         configuration["WorkerApiKeys:worker"] = workerKey;
-        var builder = services.AddSpool(configuration)
-            .AddConsumer<TestJob, TestHandler>(DeliveryTarget.Queue("jobs"), options => options.CredentialName = "worker");
-        if (includeSubscription)
-            builder.AddConsumer<TestJob, TestHandler>(DeliveryTarget.Subscription("events", "audit"),
-                options => options.CredentialName = "worker");
+        var builder = services.AddSpool(configuration);
+        DeliveryTarget[] targets = onlyTarget is null ? [Queue, DeliveryTarget.Subscription("events", "audit")] : [onlyTarget];
+        foreach (var target in targets)
+            builder.AddConsumer<TestJob, TestHandler>(target, options => options.CredentialName = "worker");
         configure?.Invoke(services);
         return services.BuildServiceProvider();
     }

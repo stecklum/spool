@@ -54,7 +54,7 @@ Install `Spool.Client` for .NET 10 and configure the AMQP transport in the [work
 | String `properties.correlation-id` | Correlation ID |
 | String application properties | SPOOL message headers |
 | String `spool-deduplication-key` application property | Optional publish deduplication key |
-| Symbol `x-opt-spool-ordering-key` message annotation | Optional AMQP string for [queue ordering](messaging.md#queue-ordering), also included on received messages. Invalid keys or topic use return `amqp:invalid-field`. |
+| Symbol `x-opt-spool-ordering-key` message annotation | Optional AMQP string on queue and topic publishes for [ordering per queue or subscription](messaging.md#ordering-in-queues-and-subscriptions). Received messages include the key when set. Invalid keys return `amqp:invalid-field`. |
 | Symbol `x-opt-spool-scheduled-at` message annotation | Optional UTC Unix timestamp in milliseconds, encoded as an AMQP signed `long`. A new schedule must be within the next 30 days. Invalid schedules return `amqp:invalid-field`. |
 | `header.ttl` | TTL in milliseconds, between 1 second and 7 days. TTL starts at the scheduled time or at acceptance for immediate messages. Publishes with `properties.absolute-expiry-time` are rejected. |
 

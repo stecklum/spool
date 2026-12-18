@@ -89,7 +89,6 @@ export function Messages({ scope, auth, view, dead = false }: {
           onChange={event => setFilter('subject', event.target.value)} /></Field>
         {!dead && <Field label={labels.state}><select value={filters.state} onChange={event => setFilter('state', event.target.value)}>
           <option value="">All states</option>{Object.entries(deliveryStates)
-            .filter(([value]) => value !== 'ordering_blocked' || scope.kind === 'queue' || !scope.kind)
             .map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></Field>}
         <button type="button" className="button secondary" aria-expanded={advanced} aria-controls="delivery-date-fields"
           onClick={() => dispatch({ type: 'toggleDates' })}><SlidersHorizontal size={15} aria-hidden /> Dates</button>
