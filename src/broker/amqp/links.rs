@@ -299,6 +299,7 @@ async fn consume(
     sdk: bool,
 ) -> Result<(), AmqpError> {
     let namespace = context.application.namespace();
+    let listener = context.store.listen(namespace, &target);
     while link.ready().await {
         // Reserve budget for both the receive and its eventual settlement. A
         // delivery already on the wire must not compete with new work for tokens.
@@ -314,7 +315,7 @@ async fn consume(
         let mut settlement_budget = SettlementBudget(Some(context));
         // Register before the storage read so that a publish or flow update
         // concurrent with an empty read is still observed.
-        let available = context.store.availability_changed();
+        let available = listener.notified();
         let credit_updated = link.on_credit_update();
         let maximum = link.max_message_size();
         let mut batch = tokio::select! {

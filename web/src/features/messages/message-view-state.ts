@@ -35,7 +35,7 @@ type MessageViewAction =
   | { type: 'editFilter'; key: keyof Filters; value: string }
   | { type: 'applyFilters' }
   | { type: 'clearFilters' }
-  | { type: 'showScheduled' }
+  | { type: 'showState'; state: 'scheduled' | 'ordering_blocked' }
   | { type: 'toggleDates' }
   | { type: 'changePage'; cursors: string[] }
   | { type: 'setFollow'; follow: boolean }
@@ -59,8 +59,8 @@ export function messageViewReducer(state: MessageViewState, action: MessageViewA
       return { ...state, draft: { ...state.draft, [action.key]: action.value } }
     case 'applyFilters':
     case 'clearFilters':
-    case 'showScheduled': {
-      const draft = action.type === 'showScheduled' ? { ...emptyFilters, state: 'scheduled' }
+    case 'showState': {
+      const draft = action.type === 'showState' ? { ...emptyFilters, state: action.state }
         : action.type === 'clearFilters' ? emptyFilters : state.draft
       if (draft.from && draft.to && new Date(draft.from) > new Date(draft.to)) {
         return { ...state, filterError: 'The start of the date range must be before its end.' }

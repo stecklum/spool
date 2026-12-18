@@ -17,13 +17,34 @@ CREATE INDEX deliveries_receive_queue_heads
 ON deliveries (namespace, target_name, available_at_unix_ms, id)
 WHERE state = 'available' AND target_kind = 'queue' AND ordering_blocked = 0;
 
+-- A retry can outlive its TTL. Only these heads need an earlier wake-up
+-- to unblock a successor. Do not scan the TTLs of blocked followers.
+CREATE INDEX deliveries_ordering_retry_expiry
+ON deliveries (namespace, target_name, message_expires_at_unix_ms)
+WHERE state = 'available' AND target_kind = 'queue' AND ordering_blocked = 0
+    AND ordering_key IS NOT NULL AND message_expires_at_unix_ms <= available_at_unix_ms;
+
 -- All settlement and recovery paths advance the head in the same transaction.
 -- A blocked follower can itself expire; it must never promote its successor.
 CREATE TRIGGER advance_queue_order AFTER UPDATE OF state ON deliveries
 WHEN OLD.ordering_key IS NOT NULL AND OLD.ordering_blocked = 0
     AND OLD.state IN ('available', 'leased') AND NEW.state IN ('completed', 'dead_lettered')
 BEGIN
-    UPDATE deliveries SET ordering_blocked = 0 WHERE id = (
+    -- Eligibility starts at promotion or the original schedule, whichever
+    -- comes later. Convert the terminal wall time to active queue time.
+    UPDATE deliveries SET ordering_blocked = 0,
+        available_at_unix_ms = MAX(available_at_unix_ms, (
+            SELECT released_ms - COALESCE((
+                SELECT prior_paused_ms + (MIN(released_ms, COALESCE(resumed_at_ms, released_ms)) - started_at_ms)
+                FROM delivery_pause_periods
+                WHERE namespace = OLD.namespace AND target_kind = 'queue'
+                  AND target_name = OLD.target_name AND subscription_name IS NULL
+                  AND started_at_ms <= released_ms
+                ORDER BY started_at_ms DESC, id DESC LIMIT 1
+            ), 0)
+            FROM (SELECT COALESCE(NEW.completed_at_unix_ms, NEW.dead_lettered_at_unix_ms) AS released_ms)
+        ))
+    WHERE id = (
         SELECT id FROM deliveries
         WHERE namespace = OLD.namespace AND target_name = OLD.target_name
           AND ordering_key = OLD.ordering_key AND state IN ('available', 'leased')

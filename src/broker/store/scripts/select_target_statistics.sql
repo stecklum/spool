@@ -13,7 +13,8 @@ SELECT
     max(({logical_now}) - d.available_at_unix_ms) FILTER (WHERE {ready}),
     count(*) FILTER (WHERE {paused}),
     min(m.accepted_at_unix_ms) FILTER (WHERE d.state IN ('available', 'leased')),
-    {next_schedule}
+    {next_schedule},
+    count(*) FILTER (WHERE {ordering_blocked})
 FROM deliveries d JOIN messages m ON m.id = d.message_id
 {pause_join}
 WHERE ?1 >= 0 {conditions}

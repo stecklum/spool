@@ -44,7 +44,7 @@ async fn broker_readiness_tracks_storage_and_shutdown() {
     let store = MessageStoreHandle {
         retention_enabled: Arc::default(),
         sender,
-        availability: Arc::new(Notify::new()),
+        availability: Arc::new(Waiters::default()),
         access_guard: None,
     };
     let health = Health::default();
@@ -289,7 +289,7 @@ fn broker_metrics_record_committed_transitions_only() {
         let (response, mut result) = oneshot::channel();
         run_command(
             &mut store,
-            &Notify::new(),
+            &Waiters::default(),
             MessageStoreCommand::Publish(PublishCommand {
                 namespace: namespace.clone(),
                 message: Box::new(message(payload, key)),
@@ -348,6 +348,7 @@ fn broker_metrics_record_committed_transitions_only() {
         store
             .complete_batch(&access, &namespace, &settlements)
             .unwrap()
+            .results
             .len(),
         3
     );
@@ -396,7 +397,7 @@ fn broker_metrics_record_committed_transitions_only() {
             .is_ok()
     );
     drop(sender);
-    run_commands(store, receiver, &Notify::new());
+    run_commands(store, receiver, &Waiters::default());
 
     provider.force_flush().unwrap();
     let exported = exporter.get_finished_metrics().unwrap();
@@ -635,7 +636,7 @@ async fn retention_worker_skips_pressure_and_cancels_one_outstanding_tick() {
     let store = MessageStoreHandle {
         sender: sender.clone(),
         retention_enabled: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-        availability: Arc::new(Notify::new()),
+        availability: Arc::new(Waiters::default()),
         access_guard: None,
     };
     let permit = sender.try_reserve().unwrap();

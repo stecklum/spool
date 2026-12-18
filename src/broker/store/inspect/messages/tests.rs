@@ -24,6 +24,61 @@ fn list(db: &mut Connection, fields: Value) -> Value {
 }
 
 #[test]
+fn ordering_blocked_matches_list_detail_and_scoped_counts() {
+    use crate::broker::message::PublishTarget;
+    use crate::broker::store::{projection::scope_counts, tests::message_with_key};
+
+    let (dir, mut db) = database();
+    let mut store = SqliteMessageStore::open(&dir.path().join("broker.db")).unwrap();
+    let namespace = "demo".parse().unwrap();
+    let target = PublishTarget::Queue("jobs".parse().unwrap());
+    let job = message_with_key(target, bytes::Bytes::from_static(b"job"), None)
+        .with_ordering_key("order:42".into())
+        .unwrap();
+    store.publish(&namespace, job.clone()).unwrap();
+    store.publish(&namespace, job.clone()).unwrap();
+    store
+        .publish(&namespace, job.with_schedule(now_ms() + 60_000))
+        .unwrap();
+
+    let queue = json!({"namespace":"demo","kind":"queue","name":"jobs"});
+    let totals = json!(
+        scope_counts(
+            &db,
+            now_ms(),
+            &serde_json::from_value(queue.clone()).unwrap()
+        )
+        .unwrap()
+    );
+    assert_eq!(totals["available"], 3);
+    assert_eq!(totals["ready"], 1);
+    assert_eq!(totals["orderingBlocked"], 1);
+    assert_eq!(totals["scheduled"], 1);
+    for (state, id) in [
+        ("ready", "1"),
+        ("ordering_blocked", "2"),
+        ("scheduled", "3"),
+    ] {
+        let mut query = queue.clone();
+        query["state"] = json!(state);
+        let results = list(&mut db, query);
+        let rows = results["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["messageId"], id);
+        assert_eq!(rows[0]["state"], "available");
+        assert_eq!(rows[0]["status"], state);
+        assert_eq!(
+            rows[0]["availableAtMs"].is_null(),
+            state == "ordering_blocked"
+        );
+    }
+    let detail = json!(message(&mut db, 2, false, i64::MAX, None).unwrap().unwrap());
+    assert_eq!(detail["orderingKey"], "order:42");
+    assert_eq!(detail["deliveries"][0]["status"], "ordering_blocked");
+    assert!(detail["deliveries"][0]["availableAtMs"].is_null());
+}
+
+#[test]
 fn scheduled_topic_filter_and_ttl_follow_subscription_clock() {
     let (_dir, mut db) = database();
     let now = now_ms();

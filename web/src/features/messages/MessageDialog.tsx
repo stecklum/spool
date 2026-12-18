@@ -84,7 +84,8 @@ export function MessageDialog({ item, auth, close, open }: { item: MessageRefere
           'Original schedule': message.scheduledAtMs != null ? <MessageTime value={message.scheduledAtMs} /> : null,
           'Original expiry': message.expiresAtMs != null ? <MessageTime value={message.expiresAtMs} /> : null,
           'TTL (ms)': message.ttlMs, 'Content type': message.contentType,
-          Correlation: message.correlationId, Deduplication: message.deduplicationKey }).filter(([, value]) => value != null)
+          'Ordering key': message.orderingKey, Correlation: message.correlationId,
+          Deduplication: message.deduplicationKey }).filter(([, value]) => value != null)
           .map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
       </dl>
       {message.headers.length > 0 && <details className="drawer-section"><summary>Headers ({message.headers.length})</summary>
@@ -121,7 +122,8 @@ export function MessageDialog({ item, auth, close, open }: { item: MessageRefere
             <td><span className="mono">#{delivery.id}</span><br />{toggle(delivery.id)}</td><td>{delivery.target}{delivery.subscription ? '/' + delivery.subscription : ''}</td>
             <td><DeliveryState state={delivery.state} status={delivery.removedAtMs ? 'removed_after_redrive' : delivery.status} />
               {delivery.reason && <small>{deadLetterReason(delivery.reason)}</small>}</td><td><Attempts count={delivery.attempt} limit={delivery.maxAttempts} /></td>
-            <td>{(delivery.status === 'scheduled' || delivery.status === 'delayed') && delivery.availableInMs != null
+            <td>{delivery.status === 'ordering_blocked' && <div>Waiting for an earlier delivery with the same key.</div>}
+              {(delivery.status === 'scheduled' || delivery.status === 'delayed') && delivery.availableInMs != null
               && <div><FrozenWait ms={delivery.availableInMs} /></div>}
               {delivery.availableAtMs != null && ['scheduled', 'delayed', 'ready'].includes(delivery.status) &&
                 <div>{delivery.status === 'scheduled' ? 'Scheduled for'

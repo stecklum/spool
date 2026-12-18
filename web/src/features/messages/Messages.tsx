@@ -22,6 +22,7 @@ import { Redrive } from './Redrive'
 
 const deliveryStates: Record<string, string> = {
   ready: 'Ready now', paused: 'Ready after resume', scheduled: 'Scheduled', retry_delayed: 'Delayed retry', available: 'Stored as available', leased: 'Stored as leased',
+  ordering_blocked: 'Blocked by ordering key',
   expired_lease: 'Expired lease', completed: 'Completed', dead_lettered: 'Dead lettered', ttl_due: 'TTL due',
   attempts_exhausted: 'Attempts exhausted',
 }
@@ -87,8 +88,9 @@ export function Messages({ scope, auth, view, dead = false }: {
         <Field label="Subject prefix"><input value={filters.subject} placeholder="e.g. orders."
           onChange={event => setFilter('subject', event.target.value)} /></Field>
         {!dead && <Field label={labels.state}><select value={filters.state} onChange={event => setFilter('state', event.target.value)}>
-          <option value="">All states</option>{Object.entries(deliveryStates).map(([value, label]) =>
-            <option value={value} key={value}>{label}</option>)}</select></Field>}
+          <option value="">All states</option>{Object.entries(deliveryStates)
+            .filter(([value]) => value !== 'ordering_blocked' || scope.kind === 'queue' || !scope.kind)
+            .map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></Field>}
         <button type="button" className="button secondary" aria-expanded={advanced} aria-controls="delivery-date-fields"
           onClick={() => dispatch({ type: 'toggleDates' })}><SlidersHorizontal size={15} aria-hidden /> Dates</button>
         <Button type="submit" variant="primary">Apply filters</Button>

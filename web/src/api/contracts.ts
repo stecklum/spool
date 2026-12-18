@@ -23,7 +23,8 @@ export type Delivery = { id: string; kind: string; target: string; subscription?
   deadLetteredAtMs?: number | null; reason?: string | null; leaseOwner?: string | null; removedAtMs?: number | null }
 export type Message = { messageId: string; namespace: string; subject: string; contentType: string;
   headers: [string, string][]; acceptedAtMs: number; expiresAtMs?: number | null; scheduledAtMs?: number | null; ttlMs?: number | null;
-  correlationId?: string | null; deduplicationKey?: string | null; payloadBase64?: string | null; deliveries: Delivery[]; nextBefore?: string | null }
+  correlationId?: string | null; deduplicationKey?: string | null; orderingKey?: string | null;
+  payloadBase64?: string | null; deliveries: Delivery[]; nextBefore?: string | null }
 export type Values = Record<string, number | null>
 export type Point = { timeMs: number; values: Values }
 export type Sample = { timeMs: number; scope: string; ready?: boolean; readinessReason?: string | null; amqpEnabled?: boolean; global?: Point | null;

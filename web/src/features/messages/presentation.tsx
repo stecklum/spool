@@ -30,6 +30,7 @@ export function MessageTime({ value }: { value?: number | null }) {
 }
 
 export function DeliveryState({ state, status }: { state?: string | null; status: string }) {
-  return <><Status value={status} label={status === 'delayed' ? 'Delayed retry' : undefined} />
+  const label = status === 'delayed' ? 'Delayed retry' : status === 'ordering_blocked' ? 'Blocked by ordering key' : undefined
+  return <><Status value={status} label={label} />
     {state && state !== status && <small>Stored as {state.replaceAll('_', ' ')}</small>}</>
 }

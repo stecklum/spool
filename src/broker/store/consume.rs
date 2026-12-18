@@ -19,7 +19,7 @@ use super::history::{self, Transport};
 use super::{
     RawStoredMessage, ReceiveBatchResult, SqliteMessageStore, StoreError, delivery_id_from_sql,
     delivery_pause::{TargetClock, target_clock},
-    delivery_target_params, message_id_from_sql,
+    message_id_from_sql,
     recovery::{abandon_on, dead_letter_exhausted_on, expire_deliveries_on, recover_expired_on},
     resources::require_delivery_target,
     system_time_to_unix_ms, unix_ms_to_system_time,
@@ -40,14 +40,20 @@ const RESERVE_DELIVERY: &str = include_str!("scripts/reserve_delivery.sql");
 const COMPLETE_DELIVERY: &str = include_str!("scripts/complete_delivery.sql");
 const DEAD_LETTER_DELIVERY: &str = include_str!("scripts/dead_letter_delivery.sql");
 const RENEW_DELIVERY: &str = include_str!("scripts/renew_delivery.sql");
-const NEXT_WAKEUP_AT: &str = include_str!("scripts/next_receive_wakeup.sql");
+const NEXT_QUEUE_WAKEUP: &str = include_str!("scripts/next_queue_wakeup.sql");
+const NEXT_SUBSCRIPTION_WAKEUP: &str = include_str!("scripts/next_subscription_wakeup.sql");
+
+pub(super) struct CompletedBatch {
+    pub(super) results: Vec<CompleteResult>,
+    pub(super) promoted_queues: HashSet<EntityName>,
+}
 
 impl SqliteMessageStore {
-    pub(crate) fn complete(
+    pub(super) fn complete(
         &mut self,
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Option<EntityName>, StoreError> {
         let result = self.complete_with_clock(access, settlement, SystemTime::now);
         self.record_settlement(&result, &self.metrics.completed, &[]);
         result
@@ -58,18 +64,26 @@ impl SqliteMessageStore {
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
         now: impl FnOnce() -> SystemTime,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Option<EntityName>, StoreError> {
         let (tx, now_ms) = self.begin_settlement(now, StoreError::Complete)?;
-        complete_on(&tx, access, settlement, now_ms)?;
-        tx.commit().map_err(StoreError::Complete)
+        let promoted = finish_on(
+            &tx,
+            access,
+            settlement,
+            now_ms,
+            COMPLETE_DELIVERY,
+            StoreError::Complete,
+        )?;
+        tx.commit().map_err(StoreError::Complete)?;
+        Ok(promoted)
     }
 
-    pub(crate) fn complete_batch(
+    pub(super) fn complete_batch(
         &mut self,
         access: &ConsumerAccess,
         namespace: &EntityName,
         settlements: &[LeaseSettlement],
-    ) -> Result<Vec<CompleteResult>, StoreError> {
+    ) -> Result<CompletedBatch, StoreError> {
         self.complete_batch_with_clock(access, namespace, settlements, SystemTime::now)
     }
 
@@ -79,7 +93,7 @@ impl SqliteMessageStore {
         namespace: &EntityName,
         settlements: &[LeaseSettlement],
         now: impl FnOnce() -> SystemTime,
-    ) -> Result<Vec<CompleteResult>, StoreError> {
+    ) -> Result<CompletedBatch, StoreError> {
         if !(1..=100).contains(&settlements.len()) {
             return Err(StoreError::InvalidCompleteBatch);
         }
@@ -92,11 +106,22 @@ impl SqliteMessageStore {
 
         let (tx, now_ms) = self.begin_settlement(now, StoreError::Complete)?;
         let mut results = Vec::with_capacity(settlements.len());
+        let mut promoted_queues = HashSet::new();
         #[cfg(test)]
         let mut first = true;
         for settlement in settlements {
-            let status = match complete_on(&tx, access, settlement, now_ms) {
-                Ok(()) => CompleteStatus::Completed,
+            let status = match finish_on(
+                &tx,
+                access,
+                settlement,
+                now_ms,
+                COMPLETE_DELIVERY,
+                StoreError::Complete,
+            ) {
+                Ok(queue) => {
+                    promoted_queues.extend(queue);
+                    CompleteStatus::Completed
+                }
                 Err(StoreError::LeaseLost) => CompleteStatus::LeaseLost,
                 Err(error) => return Err(error),
             };
@@ -124,14 +149,17 @@ impl SqliteMessageStore {
                 .lease_lost
                 .add((results.len() - completed) as u64, &[]);
         }
-        Ok(results)
+        Ok(CompletedBatch {
+            results,
+            promoted_queues,
+        })
     }
 
     pub(crate) fn renew(
         &mut self,
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
-    ) -> Result<Lease, StoreError> {
+    ) -> Result<(Lease, DeliveryTarget), StoreError> {
         let result = self.renew_with_clock(access, settlement, SystemTime::now);
         self.record_settlement(&result, &self.metrics.renewed, &[]);
         result
@@ -142,13 +170,14 @@ impl SqliteMessageStore {
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
         now: impl FnOnce() -> SystemTime,
-    ) -> Result<Lease, StoreError> {
+    ) -> Result<(Lease, DeliveryTarget), StoreError> {
         let (tx, now_ms) = self.begin_settlement(now, StoreError::Renew)?;
         let minimum_expiration = now_ms
             .checked_add(LEASE_DURATION_MS)
             .ok_or(StoreError::TimestampOutOfRange)?;
         let id = authorized_settlement_id(&tx, settlement, now_ms, access, StoreError::Renew)?;
-        let clock = leased_delivery_clock(&tx, settlement, id, now_ms, StoreError::Renew)?;
+        let (target, clock) =
+            leased_delivery_clock(&tx, settlement, id, now_ms, StoreError::Renew)?;
 
         let expires_at_ms = tx
             .query_row(
@@ -171,14 +200,14 @@ impl SqliteMessageStore {
         let lease = Lease::new(settlement.token, unix_ms_to_system_time(expires_at_ms)?);
 
         tx.commit().map_err(StoreError::Renew)?;
-        Ok(lease)
+        Ok((lease, target))
     }
 
-    pub(crate) fn dead_letter(
+    pub(super) fn dead_letter(
         &mut self,
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Option<EntityName>, StoreError> {
         let result = self.dead_letter_with_clock(access, settlement, SystemTime::now);
         self.record_settlement(
             &result,
@@ -196,31 +225,25 @@ impl SqliteMessageStore {
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
         now: impl FnOnce() -> SystemTime,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Option<EntityName>, StoreError> {
         let (tx, now_ms) = self.begin_settlement(now, StoreError::DeadLetter)?;
-        let id = authorized_settlement_id(&tx, settlement, now_ms, access, StoreError::DeadLetter)?;
-        let changed = tx
-            .execute(
-                DEAD_LETTER_DELIVERY,
-                params![
-                    now_ms,
-                    settlement.namespace.as_str(),
-                    id,
-                    settlement.token.as_bytes().as_slice()
-                ],
-            )
-            .map_err(StoreError::DeadLetter)?;
-        if changed != 1 {
-            return Err(StoreError::LeaseLost);
-        }
-        tx.commit().map_err(StoreError::DeadLetter)
+        let promoted = finish_on(
+            &tx,
+            access,
+            settlement,
+            now_ms,
+            DEAD_LETTER_DELIVERY,
+            StoreError::DeadLetter,
+        )?;
+        tx.commit().map_err(StoreError::DeadLetter)?;
+        Ok(promoted)
     }
 
     pub(crate) fn abandon(
         &mut self,
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
-    ) -> Result<(), StoreError> {
+    ) -> Result<DeliveryTarget, StoreError> {
         let result = self.abandon_with_clock(access, settlement, SystemTime::now);
         self.record_settlement(&result, &self.metrics.abandoned, &[]);
         result
@@ -231,14 +254,15 @@ impl SqliteMessageStore {
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
         now: impl FnOnce() -> SystemTime,
-    ) -> Result<(), StoreError> {
+    ) -> Result<DeliveryTarget, StoreError> {
         let (tx, now_ms) = self.begin_settlement(now, StoreError::Abandon)?;
         let id = authorized_settlement_id(&tx, settlement, now_ms, access, StoreError::Abandon)?;
-        let clock = leased_delivery_clock(&tx, settlement, id, now_ms, StoreError::Abandon)?;
+        let (target, clock) =
+            leased_delivery_clock(&tx, settlement, id, now_ms, StoreError::Abandon)?;
         let delta = abandon_on(&tx, &settlement.namespace, id, settlement.token, clock)?;
         tx.commit().map_err(StoreError::Abandon)?;
         delta.emit(&self.metrics);
-        Ok(())
+        Ok(target)
     }
 
     #[cfg(all(unix, feature = "amqp"))]
@@ -246,7 +270,7 @@ impl SqliteMessageStore {
         &mut self,
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
-    ) -> Result<(), StoreError> {
+    ) -> Result<DeliveryTarget, StoreError> {
         let result = self.release_with_clock(access, settlement, SystemTime::now);
         if matches!(result, Err(StoreError::LeaseLost)) {
             self.metrics.lease_lost.add(1, &[]);
@@ -260,10 +284,11 @@ impl SqliteMessageStore {
         access: &ConsumerAccess,
         settlement: &LeaseSettlement,
         now: impl FnOnce() -> SystemTime,
-    ) -> Result<(), StoreError> {
+    ) -> Result<DeliveryTarget, StoreError> {
         let (tx, now_ms) = self.begin_settlement(now, StoreError::Release)?;
         let id = authorized_settlement_id(&tx, settlement, now_ms, access, StoreError::Release)?;
-        let clock = leased_delivery_clock(&tx, settlement, id, now_ms, StoreError::Release)?;
+        let (target, clock) =
+            leased_delivery_clock(&tx, settlement, id, now_ms, StoreError::Release)?;
         let changed = tx
             .execute(
                 include_str!("scripts/release_delivery.sql"),
@@ -280,7 +305,8 @@ impl SqliteMessageStore {
             return Err(StoreError::LeaseLost);
         }
         history::release(&tx, id, now_ms).map_err(StoreError::Release)?;
-        tx.commit().map_err(StoreError::Release)
+        tx.commit().map_err(StoreError::Release)?;
+        Ok(target)
     }
 
     fn record_settlement<T>(
@@ -525,43 +551,45 @@ fn next_wakeup_at(
     target: &DeliveryTarget,
     clock: TargetClock,
 ) -> Result<Option<i64>, StoreError> {
-    if clock.paused {
-        // Only wall-clock lease expiry can wake a paused target before a resume.
-        // Match the existing partial lease indexes even when its backlog is large.
-        let (sql, bindings) = match target {
-            DeliveryTarget::Queue(queue) => (
-                "SELECT min(lease_expires_at_unix_ms) FROM deliveries
-                 WHERE namespace=?1 AND target_kind='queue' AND target_name=?2
-                 AND state='leased' AND lease_expires_at_unix_ms>?3",
-                params![namespace.as_str(), queue.as_str(), clock.wall_ms],
-            ),
-            DeliveryTarget::Subscription { topic, subscription } => (
-                "SELECT min(lease_expires_at_unix_ms) FROM deliveries
-                 WHERE namespace=?1 AND target_kind='topic' AND target_name=?2 AND subscription_name=?3
-                 AND state='leased' AND lease_expires_at_unix_ms>?4",
-                params![namespace.as_str(), topic.as_str(), subscription.as_str(), clock.wall_ms],
-            ),
-        };
-        return tx
-            .prepare_cached(sql)
-            .and_then(|mut statement| statement.query_row(bindings, |row| row.get(0)))
-            .map_err(StoreError::Receive);
-    }
-    let (kind, name, subscription) = delivery_target_params(target);
-    tx.query_row(
-        NEXT_WAKEUP_AT,
-        params![
-            namespace.as_str(),
-            kind,
-            name,
+    // NULL disables the target-clock seeks during a pause. Lease deadlines
+    // use wall time and continue to wake receivers even while paused.
+    let active_now = (!clock.paused).then_some(clock.logical_ms());
+    let (sql, bindings) = match target {
+        DeliveryTarget::Queue(queue) => (
+            NEXT_QUEUE_WAKEUP,
+            params![
+                namespace.as_str(),
+                queue.as_str(),
+                clock.wall_ms,
+                active_now
+            ],
+        ),
+        DeliveryTarget::Subscription {
+            topic,
             subscription,
-            clock.wall_ms,
-            clock.logical_ms(),
-            clock.offset_ms,
-        ],
-        |row| row.get(0),
-    )
-    .map_err(StoreError::Receive)
+        } => (
+            NEXT_SUBSCRIPTION_WAKEUP,
+            params![
+                namespace.as_str(),
+                topic.as_str(),
+                clock.wall_ms,
+                active_now,
+                subscription.as_str()
+            ],
+        ),
+    };
+    tx.prepare_cached(sql)
+        .and_then(|mut statement| {
+            statement.query_row(bindings, |row| {
+                let lease: Option<i64> = row.get(0)?;
+                let deadline: Option<i64> = row.get(1)?;
+                Ok(lease
+                    .into_iter()
+                    .chain(deadline.map(|at| clock.to_wall(at)))
+                    .min())
+            })
+        })
+        .map_err(StoreError::Receive)
 }
 
 fn reserve_delivery<T>(
@@ -657,25 +685,52 @@ fn delivery_id_to_sql(id: DeliveryId) -> rusqlite::Result<i64> {
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
 
-fn complete_on(
+// A terminal update can expose a new head. Check the indexed pending set
+// after the trigger has run, and only for an ordered lease. Callers must
+// commit before passing the affected queue to waiting receivers.
+fn finish_on(
     tx: &Transaction<'_>,
     access: &ConsumerAccess,
     settlement: &LeaseSettlement,
     now_ms: i64,
-) -> Result<(), StoreError> {
-    let id = authorized_settlement_id(tx, settlement, now_ms, access, StoreError::Complete)?;
-    let token_bytes: &[u8] = settlement.token.as_bytes();
-    let affected = tx
-        .execute(
-            COMPLETE_DELIVERY,
-            params![now_ms, settlement.namespace.as_str(), id, token_bytes],
-        )
-        .map_err(StoreError::Complete)?;
-    match affected {
-        0 => Err(StoreError::LeaseLost),
-        1 => Ok(()),
-        _ => Err(StoreError::invalid_stored_data("deliveries.complete", None)),
+    sql: &str,
+    map_error: fn(rusqlite::Error) -> StoreError,
+) -> Result<Option<EntityName>, StoreError> {
+    let id = authorized_settlement_id(tx, settlement, now_ms, access, map_error)?;
+    let namespace = settlement.namespace.as_str();
+    let ordered = tx
+        .prepare_cached(sql)
+        .and_then(|mut statement| {
+            statement.query_row(
+                params![
+                    now_ms,
+                    namespace,
+                    id,
+                    settlement.token.as_bytes().as_slice()
+                ],
+                |row| {
+                    let key: Option<String> = row.get(0)?;
+                    key.map(|key| Ok((key, row.get::<_, String>(1)?)))
+                        .transpose()
+                },
+            )
+        })
+        .optional()
+        .map_err(map_error)?
+        .ok_or(StoreError::LeaseLost)?;
+    let Some((key, name)) = ordered else {
+        return Ok(None);
+    };
+    let promoted = tx.prepare_cached(
+        "SELECT 1 FROM deliveries INDEXED BY deliveries_ordering_pending WHERE namespace=?1 AND target_name=?2
+         AND ordering_key=?3 AND state IN ('available', 'leased') AND ordering_blocked=0"
+    ).and_then(|mut statement| statement.exists(params![namespace, name, key])).map_err(map_error)?;
+    if !promoted {
+        return Ok(None);
     }
+    name.parse()
+        .map(Some)
+        .map_err(|error| StoreError::invalid_stored_data("deliveries.target_name", Some(error)))
 }
 
 fn authorized_settlement_id(
@@ -742,7 +797,7 @@ fn leased_delivery_clock(
     id: i64,
     now_ms: i64,
     map_error: fn(rusqlite::Error) -> StoreError,
-) -> Result<TargetClock, StoreError> {
+) -> Result<(DeliveryTarget, TargetClock), StoreError> {
     let (kind, name, subscription) = tx
         .query_row(
             "SELECT target_kind,target_name,subscription_name FROM deliveries
@@ -759,10 +814,7 @@ fn leased_delivery_clock(
         .optional()
         .map_err(map_error)?
         .ok_or(StoreError::LeaseLost)?;
-    target_clock(
-        tx,
-        &settlement.namespace,
-        &stored_target(kind, name, subscription)?,
-        now_ms,
-    )
+    let target = stored_target(kind, name, subscription)?;
+    let clock = target_clock(tx, &settlement.namespace, &target, now_ms)?;
+    Ok((target, clock))
 }

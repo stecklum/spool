@@ -101,6 +101,73 @@ fn settlement(delivery: &LeasedDelivery) -> LeaseSettlement {
 }
 
 #[test]
+fn ordered_successor_uses_active_time_for_promotion_and_retry_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteMessageStore::open(&dir.path().join("spool.db")).unwrap();
+    let (ns, target) = queue(&mut store);
+    let message = message_with_key(
+        PublishTarget::Queue("jobs".parse().unwrap()),
+        bytes::Bytes::from_static(b"job"),
+        None,
+    )
+    .with_ordering_key("x".into())
+    .unwrap();
+    let expiring = message
+        .clone()
+        .with_ttl(MessageTtl::try_from(1000).unwrap());
+    let tx = store.connection.transaction().unwrap();
+    for msg in [&expiring, &message, &message] {
+        let inserted = insert_message_at(&tx, &ns, msg, time(1000)).unwrap();
+        insert_deliveries(&tx, &ns, &inserted, std::slice::from_ref(&target)).unwrap();
+    }
+    tx.commit().unwrap();
+    let head = receive(&mut store, &ns, &target, 1000)
+        .deliveries
+        .pop()
+        .unwrap();
+    store
+        .abandon_with_clock(&ConsumerAccess::Trusted, &settlement(&head), || time(1500))
+        .unwrap();
+    // The retry would start at 2500, but its TTL expires at 2000.
+    assert_eq!(
+        receive(&mut store, &ns, &target, 1599).next_wakeup_at_unix_ms,
+        Some(2000)
+    );
+    set(&mut store, &ns, &target, true, 1600);
+    assert_eq!(
+        receive(&mut store, &ns, &target, 6500).next_wakeup_at_unix_ms,
+        None
+    );
+    set(&mut store, &ns, &target, false, 6600);
+    assert_eq!(
+        receive(&mut store, &ns, &target, 6999).next_wakeup_at_unix_ms,
+        Some(7000)
+    );
+    let mut due = receive(&mut store, &ns, &target, 7000);
+    assert_eq!(due.deliveries.len(), 1);
+    let second = due.deliveries.pop().unwrap();
+    assert_eq!(second.id().as_u64(), 2);
+    set(&mut store, &ns, &target, true, 7100);
+    store
+        .complete_with_clock(&ConsumerAccess::Trusted, &settlement(&second), || {
+            time(7200)
+        })
+        .unwrap();
+    set(&mut store, &ns, &target, false, 8100);
+    let clock = target_clock(&store.connection, &ns, &target, 8200).unwrap();
+    let stats = super::super::projection::target_counts(
+        &store.connection,
+        "demo",
+        "queue",
+        "jobs",
+        None,
+        clock,
+    )
+    .unwrap();
+    assert_eq!(stats.counts.oldest_ready_age_ms, Some(100));
+}
+
+#[test]
 fn pause_preserves_schedule_and_ttl_per_subscription_across_restart() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("spool.db");
@@ -289,7 +356,7 @@ fn pause_keeps_settlement_available_and_audit_failure_rolls_back() {
         .unwrap();
     assert_eq!(leased.next().unwrap().message().id(), expired);
     set(&mut store, &ns, &target, true, 2000);
-    let renewed = store
+    let (renewed, _) = store
         .renew_with_clock(&ConsumerAccess::Trusted, &settlement(&completing), || {
             time(5000)
         })

@@ -63,6 +63,122 @@ async fn join(handle: MessageStoreHandle, worker: MessageStoreWorker) {
 }
 
 #[tokio::test]
+async fn ordering_only_wakes_the_promoted_queue_after_commit() {
+    let (directory, handle, worker, ns, target, queue) = start().await;
+    let access = ConsumerAccess::Trusted;
+    let lease =
+        |item: &LeasedDelivery| LeaseSettlement::new(ns.clone(), item.id(), item.lease().token());
+    publish(&handle, &ns, &target).await;
+    let plain = handle
+        .receive(ns.clone(), queue.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..4 {
+        let item = message_with_key(target.clone(), Bytes::from_static(b"job"), None)
+            .with_ordering_key("x".into())
+            .unwrap();
+        handle.publish(ns.clone(), item).await.unwrap();
+    }
+    let first = handle
+        .receive(ns.clone(), queue.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    {
+        let here = handle.availability.listen(&ns, &queue);
+        let other = handle
+            .availability
+            .listen(&ns, &DeliveryTarget::Queue("elsewhere".parse().unwrap()));
+        let foreign = handle
+            .availability
+            .listen(&"another".parse().unwrap(), &queue);
+        let mut unrelated = std::pin::pin!(other.notified());
+        let mut other_ns = std::pin::pin!(foreign.notified());
+        let mut wake = std::pin::pin!(here.notified());
+
+        // The first update promotes a successor, then the second fails.
+        // Rolling back the batch must also discard the pending notification.
+        let db = Connection::open(directory.path().join("spool.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_plain BEFORE UPDATE OF state ON deliveries
+             WHEN NEW.state='completed' AND OLD.ordering_key IS NULL
+             BEGIN SELECT RAISE(ABORT, 'forced completion failure'); END;",
+        )
+        .unwrap();
+        assert!(matches!(
+            handle
+                .complete_batch(
+                    access.clone(),
+                    ns.clone(),
+                    vec![lease(&first), lease(&plain)]
+                )
+                .await,
+            Err(StoreError::Complete(_))
+        ));
+        assert!(!wake.as_mut().enable());
+        db.execute_batch("DROP TRIGGER reject_plain").unwrap();
+
+        handle
+            .complete(access.clone(), lease(&plain))
+            .await
+            .unwrap();
+        let stale = handle
+            .complete_batch(access.clone(), ns.clone(), vec![lease(&plain)])
+            .await
+            .unwrap();
+        assert_eq!(
+            stale[0].status,
+            crate::broker::delivery::CompleteStatus::LeaseLost
+        );
+        assert!(!wake.as_mut().enable());
+
+        handle
+            .complete(access.clone(), lease(&first))
+            .await
+            .unwrap();
+        assert!(wake.as_mut().enable());
+        let second = handle
+            .receive(ns.clone(), queue.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut wake = std::pin::pin!(here.notified());
+        handle
+            .complete_batch(
+                access.clone(),
+                ns.clone(),
+                vec![lease(&first), lease(&second)],
+            )
+            .await
+            .unwrap();
+        assert!(wake.as_mut().enable());
+        let third = handle
+            .receive(ns.clone(), queue.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut wake = std::pin::pin!(here.notified());
+        handle
+            .dead_letter(access.clone(), lease(&third))
+            .await
+            .unwrap();
+        assert!(wake.as_mut().enable());
+        let last = handle
+            .receive(ns.clone(), queue.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut wake = std::pin::pin!(here.notified());
+        handle.complete(access, lease(&last)).await.unwrap();
+        assert!(!wake.as_mut().enable());
+        assert!(!unrelated.as_mut().enable());
+        assert!(!other_ns.as_mut().enable());
+    }
+    join(handle, worker).await;
+}
+
+#[tokio::test]
 async fn guarded_receive_waits_stop_on_key_revocation_policy_change_and_expiry() {
     let (_directory, handle, worker, namespace, target, queue) = start().await;
     let admitted = Arc::new(Snapshot::empty());
