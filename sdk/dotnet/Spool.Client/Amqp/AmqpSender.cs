@@ -152,6 +152,11 @@ internal sealed class AmqpSender : IAsyncDisposable
             throw new AmqpTransferException(error.Message, SpoolFailureOutcome.NotSubmitted,
                 "amqp:internal-error");
         }
+        catch (AmqpWebSocketUpgradeException error)
+        {
+            await ResetAsync().ConfigureAwait(false);
+            throw new AmqpTransferException(error.Message, SpoolFailureOutcome.NotSubmitted);
+        }
         catch (Exception error) when (error is IOException or TimeoutException or SocketException or AuthenticationException
             || error is OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {

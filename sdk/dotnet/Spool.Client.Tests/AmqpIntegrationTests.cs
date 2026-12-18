@@ -192,7 +192,8 @@ public sealed partial class BrokerIntegrationTests
             "PRAGMA query_only = ON; SELECT lease_owner_application, attempt_count FROM deliveries WHERE state = 'leased'")).Trim());
     }
 
-    private static async Task<AmqpEnvironment> StartAmqpBrokerAsync(string? binary = null)
+    private static async Task<AmqpEnvironment> StartAmqpBrokerAsync(string? binary = null,
+        bool native = true, bool webSockets = false)
     {
         var scratch = new TempDirectory();
         using var rsa = RSA.Create(2048);
@@ -208,11 +209,11 @@ public sealed partial class BrokerIntegrationTests
             string keyPath = Path.Combine(scratch.Path, "tls.key");
             string configPath = Path.Combine(scratch.Path, "access.toml");
             string socket = Path.Combine(scratch.Path, "control.sock");
-            int port = GetLoopbackPort();
+            int port = native ? GetLoopbackPort() : 0;
             await File.WriteAllTextAsync(certPath, certificate.ExportCertificatePem());
             await File.WriteAllTextAsync(keyPath, rsa.ExportPkcs8PrivateKeyPem());
             string uid = (await RunCommandAsync("/usr/bin/id", "-u")).Trim();
-            await File.WriteAllTextAsync(configPath, $"""
+            var config = $"""
                 version = 1
 
                 [data.api_keys]
@@ -223,11 +224,22 @@ public sealed partial class BrokerIntegrationTests
                 socket = "{socket}"
                 allowed_uids = [{uid}]
 
-                [amqp]
-                bind_addr = "127.0.0.1:{port}"
-                tls_cert_file = "{certPath}"
-                tls_key_file = "{keyPath}"
-                """);
+                """;
+            if (native)
+                config += $"""
+
+                    [amqp]
+                    bind_addr = "127.0.0.1:{port}"
+                    tls_cert_file = "{certPath}"
+                    tls_key_file = "{keyPath}"
+                    """;
+            if (webSockets)
+                config += """
+
+                    [amqp_websockets]
+                    trusted_proxies = ["127.0.0.1"]
+                    """;
+            await File.WriteAllTextAsync(configPath, config);
             binary ??= Environment.GetEnvironmentVariable("SPOOL_AMQP_INTEGRATION_BINARY")!;
             string control = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(binary))!, "spoolctl");
             var broker = await BrokerProcess.StartAsync(scratch.Path, access: configPath, binary: binary);

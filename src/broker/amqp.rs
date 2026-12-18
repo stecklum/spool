@@ -1,7 +1,6 @@
 use std::{
     cell::{Cell, RefCell, RefMut},
     io,
-    net::TcpListener,
     rc::Rc,
     sync::{
         Arc,
@@ -15,18 +14,13 @@ use ntex_amqp::{
     codec::protocol::SaslCode,
     server::{Handshake, HandshakeAck, HandshakeError, Server},
 };
-use ntex_io::IoBoxed;
 use ntex_service::{Pipeline, cfg::SharedCfg, fn_service_st};
 use opentelemetry::{
     KeyValue,
     metrics::{Counter, Meter, ObservableGauge, UpDownCounter},
 };
-use rustls::{
-    ServerConfig,
-    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-};
 use tokio::{
-    sync::{Semaphore, oneshot},
+    sync::{Semaphore, mpsc, oneshot},
     task::JoinSet,
     time::{sleep, timeout_at},
 };
@@ -34,13 +28,17 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     access::authentication::{AuthenticationError, DataAccess, DataIdentity},
-    access::{Access, AmqpConfig, Snapshot},
+    access::{Access, AccessConfig, AmqpConfig, Snapshot},
     security::{Principal, authorization::ApplicationIdentity, rate_limit::TokenBucket},
     store::actor::MessageStoreHandle,
 };
 
 mod links;
 mod messages;
+mod transport;
+mod websocket;
+
+use transport::{Incoming, Limits, Native, Reservation};
 
 const CONNECTIONS: usize = 32;
 const HANDSHAKES: usize = 8;
@@ -51,32 +49,33 @@ const MAX_MESSAGE_SIZE: u64 = 272 * 1024;
 const MAX_CREDENTIAL_BYTES: usize = 16 * 1024;
 
 pub(super) struct Listener {
-    listener: TcpListener,
-    tls: Arc<ServerConfig>,
+    native: Option<Native>,
+    upgrades: mpsc::Receiver<(Incoming, Reservation)>,
+    limits: Limits,
     authentication: DataAccess,
 }
 
 impl Listener {
     pub(super) fn bind(
-        config: &AmqpConfig,
+        config: &AccessConfig,
         authentication: DataAccess,
-    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let certs =
-            CertificateDer::pem_file_iter(&config.tls_cert_file)?.collect::<Result<Vec<_>, _>>()?;
-        let key = PrivateKeyDer::from_pem_file(&config.tls_key_file)?;
-        let tls = ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
+    ) -> Result<(Self, axum::Router), Box<dyn std::error::Error + Send + Sync>> {
+        let native = config.amqp.as_ref().map(Native::bind).transpose()?;
+        let limits = Limits::new(AmqpMetrics::new(&super::metrics::meter()));
+        let (sender, upgrades) = mpsc::channel(HANDSHAKES);
+        let routes = match &config.amqp_websockets {
+            Some(ws) => websocket::routes(&ws.trusted_proxies, limits.clone(), sender),
+            None => axum::Router::new(),
+        };
+        Ok((
+            Self {
+                native,
+                upgrades,
+                limits,
+                authentication,
+            },
+            routes,
         ))
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
-        let listener = TcpListener::bind(config.bind_addr)?;
-        listener.set_nonblocking(true)?;
-        Ok(Self {
-            listener,
-            tls: Arc::new(tls),
-            authentication,
-        })
     }
 
     pub(super) async fn serve(
@@ -94,16 +93,12 @@ impl Listener {
     }
 
     async fn run(
-        self,
+        mut self,
         access: Access,
         store: MessageStoreHandle,
         shutdown: CancellationToken,
     ) -> io::Result<()> {
-        let listener = tokio::net::TcpListener::from_std(self.listener)?;
-        let tls = Rc::new(Pipeline::new(
-            (),
-            ntex_tls::rustls::TlsAcceptor::new(self.tls),
-        ));
+        let native = self.native.map(Native::start).transpose()?;
         let config = SharedCfg::new("spool-amqp")
             .add(
                 AmqpServiceConfig::default()
@@ -117,11 +112,8 @@ impl Listener {
             .build();
         let budget = Rc::new(RefCell::new(TokenBucket::new(25, 25, Instant::now())));
         let mut connections = JoinSet::new();
-        let handshake_slots = Arc::new(Semaphore::new(HANDSHAKES));
-        let metrics = AmqpMetrics::new(&super::metrics::meter());
-        tracing::info!(address = %listener.local_addr()?, "AMQP listener started");
         let result = loop {
-            let accepted = tokio::select! {
+            let (incoming, slots) = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => break Ok(()),
                 result = connections.join_next(), if !connections.is_empty() => {
@@ -130,46 +122,33 @@ impl Listener {
                     }
                     continue;
                 }
-                result = listener.accept() => result,
+                Some(request) = self.upgrades.recv() => request,
+                result = Incoming::accept(native.as_ref()) => match result {
+                    Ok(incoming) => {
+                        let Some(slots) = self.limits.reserve() else { continue };
+                        (incoming, slots)
+                    }
+                    Err(error) => {
+                        super::diagnostics::warn("amqp", "accept");
+                        break Err(error);
+                    }
+                },
             };
-            let (socket, _) = match accepted {
-                Ok(pair) => pair,
-                Err(error) => {
-                    super::diagnostics::warn("amqp", "accept");
-                    break Err(error);
-                }
-            };
-            if connections.len() >= CONNECTIONS {
-                metrics.refused("connections");
-                continue;
-            }
-            let Ok(handshake_slot) = handshake_slots.clone().try_acquire_owned() else {
-                metrics.refused("handshakes");
-                continue;
-            };
-            let tls = tls.clone();
             let config = config.clone();
             let access = access.clone();
             let authentication = self.authentication.clone();
             let store = store.clone();
             let shutdown = shutdown.clone();
             let budget = budget.clone();
-            let metrics = metrics.clone();
+            let metrics = self.limits.metrics.clone();
             connections.spawn_local(async move {
-                let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
-                let Ok(io) = socket
-                    .into_std()
-                    .and_then(|socket| ntex_net::from_tcp_stream(socket, config))
-                else {
-                    metrics.handshake("failed", "socket");
-                    return;
-                };
-                let io = tokio::select! {
+                let Reservation { connection: _slot, handshake: handshake_slot, deadline } = slots;
+                let (io, bridge) = tokio::select! {
                     _ = shutdown.cancelled() => return,
-                    result = timeout_at(deadline, tls.call(io)) => match result {
-                        Ok(Ok(io)) => IoBoxed::from(io),
-                        Ok(Err(_)) => {
-                            metrics.handshake("failed", "tls");
+                    result = timeout_at(deadline, incoming.open(config)) => match result {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(reason)) => {
+                            metrics.handshake("failed", reason);
                             return;
                         }
                         Err(_) => {
@@ -215,20 +194,32 @@ impl Listener {
                         Err(_) => metrics.finish_handshake(&outcome_recorded, "failed", "timeout"),
                     }
                 };
-                tokio::select! {
+                let websocket = bridge.is_some();
+                let pump = websocket::pump(bridge);
+                tokio::pin!(pump);
+                let drain = tokio::select! {
                     biased;
-                    _ = shutdown.cancelled() => {}
-                    _ = lifetime => {}
+                    _ = shutdown.cancelled() => false,
+                    _ = lifetime => false,
+                    _ = &mut pump => {
+                        metrics.finish_handshake(&outcome_recorded, "failed", "websocket");
+                        false
+                    }
                     // Errors from the protocol library can contain frame contents.
                     _ = service.call(((), io)) => {
                         metrics.finish_handshake(&outcome_recorded, "failed", "protocol");
+                        websocket
                     }
-                }
+                };
                 if let Some(connection) = connection.borrow_mut().take() {
                     connection.force_close();
                     metrics.connection_delta(-1);
                 } else {
                     io_ref.terminate();
+                }
+                if drain {
+                    // Forward the final SASL outcome or AMQP Close before dropping the socket.
+                    let _ = tokio::time::timeout(Duration::from_millis(250), pump).await;
                 }
                 let mut link_tasks = std::mem::take(&mut *tasks.borrow_mut());
                 while link_tasks.join_next().await.is_some() {}

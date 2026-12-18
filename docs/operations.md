@@ -98,11 +98,13 @@ Group `spool.broker.deliveries.dead_lettered` by `reason` to distinguish explici
 | `http.request.duration` | Histogram in seconds | HTTP elapsed time, including long polling. |
 | `webhook.attempts`, `webhook.attempt.duration` | Counter and histogram in seconds | Outbound attempts and latency by outcome. |
 | `webhook.failures` | Counter | Failed attempts by response class or technical reason. |
-| `amqp.connections.current`, `amqp.connections.active` | Gauge and UpDownCounter | Current admitted connections and the existing signed connection accounting. Present when the AMQP listener is enabled. |
+| `amqp.connections.current`, `amqp.connections.active` | Gauge and UpDownCounter | Current admitted connections and the existing signed connection accounting. Present when either AMQP endpoint is enabled. The totals combine AMQPS and WSS. |
 | `amqp.handshakes`, `amqp.connections.refused` | Counter | Handshake outcomes and connection or handshake-slot capacity refusals. |
 | `amqp.publish.outcomes` | Counter | Transfer outcomes `accepted\|rejected\|unknown`. An unknown outcome indicates the broker closed the connection because it could not confirm the commit result. |
 | `ready`, `statistics.fresh` | Gauge | Broker readiness, and whether an enabled sampler has a current snapshot. |
 | `target.deliveries`, `target.oldest_pending_age`, `target.oldest_ready_age` | Gauge | Fresh per-target delivery counts and ages in seconds. Each age is omitted when its corresponding set is empty. |
+
+For [AMQP over WebSockets](amqp.md#amqp-over-secure-websockets), inspect the proxy's `/amqp` status first. Check the subprotocol on 400, the immediate proxy address and forwarded TLS signal on 403, the route and `[amqp_websockets]` configuration on 404, and shared AMQP capacity on 503. After 101, check the AMQP handshake counters. Delivery history records `amqp` for both AMQP transports.
 
 The storage histograms and command spans identify AMQP publishes that create a receipt as `operation=publish_amqp_with_receipt` and receipt lookups as `operation=read_amqp_publish_receipt`. Other publishes use `operation=publish`.
 

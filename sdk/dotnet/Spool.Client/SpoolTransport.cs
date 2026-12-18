@@ -5,7 +5,8 @@ namespace Spool.Client;
 public enum SpoolTransport
 {
     Http,
-    Amqp
+    Amqp,
+    AmqpWebSockets
 }
 
 public sealed class SpoolOptions
@@ -30,8 +31,31 @@ internal sealed record SpoolTransportSettings(SpoolTransport Transport, Uri Addr
             SpoolTransport.Amqp when options.AmqpControlAddress is { } control =>
                 new(SpoolTransport.Amqp, ValidateAmqpOrigin(address), scope, BrokerValue.Address(control)),
             SpoolTransport.Amqp => throw new ArgumentException("Specify AmqpControlAddress for AMQP receipts and settlement."),
-            _ => throw new ArgumentException("Select the Http or Amqp transport.")
+            SpoolTransport.AmqpWebSockets when options.AmqpControlAddress is null =>
+                WebSocketSettings(address, scope),
+            SpoolTransport.AmqpWebSockets => throw new ArgumentException(
+                "Omit AmqpControlAddress for AmqpWebSockets. The control endpoint uses the same host and port over HTTPS."),
+            _ => throw new ArgumentException("Select the Http, Amqp or AmqpWebSockets transport.")
         };
+    }
+
+    private static SpoolTransportSettings WebSocketSettings(Uri address, string scope)
+    {
+        ValidateWebSocketAddress(address);
+        var control = new UriBuilder(address) { Scheme = Uri.UriSchemeHttps, Path = "/" }.Uri;
+        return new(SpoolTransport.AmqpWebSockets, address, scope, BrokerValue.Address(control));
+    }
+
+    internal static Uri ValidateWebSocketAddress(Uri address)
+    {
+        ArgumentNullException.ThrowIfNull(address);
+        var parts = address.OriginalString.Split('/', 4);
+        if (!address.IsAbsoluteUri || address.Scheme != "wss" || string.IsNullOrEmpty(address.Host)
+            || address.UserInfo.Length != 0 || address.Port == 0 || address.AbsolutePath != "/amqp"
+            || address.Query.Length != 0 || address.Fragment.Length != 0 || !address.IsWellFormedOriginalString()
+            || parts.Length != 4 || parts[2].Contains('@') || parts[3] != "amqp")
+            throw new ArgumentException("Use wss://host[:port]/amqp without credentials, query or fragment.", nameof(address));
+        return address;
     }
 
     internal static Uri ValidateAmqpOrigin(Uri address)

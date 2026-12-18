@@ -51,7 +51,9 @@ impl<S: tracing::Subscriber> Layer<S> for ProtocolLogFilter {
             .as_ref()
             .unwrap_or_else(|| event.metadata())
             .target();
-        !(target == "ntex" || target.starts_with("ntex_") || target.starts_with("ntex::"))
+        let library = target.split("::").next().unwrap_or_default();
+        !(matches!(library, "ntex" | "tungstenite" | "tokio_tungstenite")
+            || library.starts_with("ntex_"))
     }
 }
 

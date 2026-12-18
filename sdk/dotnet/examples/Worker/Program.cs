@@ -4,8 +4,8 @@ using Microsoft.Extensions.Hosting;
 using Spool.Client;
 
 string profile = args.FirstOrDefault() ?? "http";
-if (profile is not ("http" or "amqp"))
-    throw new ArgumentException("Choose the http or amqp profile.");
+if (profile is not ("http" or "amqp" or "wss"))
+    throw new ArgumentException("Choose the http, amqp or wss profile.");
 
 var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
 {

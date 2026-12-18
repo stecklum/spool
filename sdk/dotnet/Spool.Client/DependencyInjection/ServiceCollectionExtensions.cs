@@ -20,12 +20,13 @@ public static class ServiceCollectionExtensions
             {
                 null or "http" => SpoolTransport.Http,
                 "amqp" => SpoolTransport.Amqp,
-                _ => throw new ArgumentException("Spool:Transport must be Http or Amqp.")
+                "amqpwebsockets" => SpoolTransport.AmqpWebSockets,
+                _ => throw new ArgumentException("Spool:Transport must be Http, Amqp or AmqpWebSockets.")
             };
             if (configuration["BaseAddress"] is { } address)
                 options.BaseAddress = ParseOrigin(address, "BaseAddress");
-            else if (options.Transport == SpoolTransport.Amqp)
-                throw new ArgumentException("Set Spool:BaseAddress to the AMQPS origin.");
+            else if (options.Transport != SpoolTransport.Http)
+                throw new ArgumentException("Set Spool:BaseAddress to the AMQP endpoint.");
             if (configuration["AmqpControlAddress"] is { } control)
                 options.AmqpControlAddress = ParseOrigin(control, "AmqpControlAddress");
             if (configuration["Namespace"] is { } scope)
@@ -153,7 +154,7 @@ public sealed class SpoolBuilder
         {
             var scopes = provider.GetRequiredService<IServiceScopeFactory>();
             var time = provider.GetRequiredService<TimeProvider>();
-            if (_settings.Transport == SpoolTransport.Amqp)
+            if (_settings.Transport != SpoolTransport.Http)
             {
                 var credential = WorkerCredential(provider, selected);
                 var consumer = provider.GetRequiredService<AmqpTransport>().CreateConsumer(

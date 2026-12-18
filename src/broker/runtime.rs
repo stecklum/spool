@@ -259,7 +259,7 @@ async fn serve_target(
                     database: network.database_path.clone(),
                     telemetry,
                     version: env!("CARGO_PKG_VERSION"),
-                    amqp_enabled: auth.amqp.is_some(),
+                    amqp_enabled: auth.amqp_enabled(),
                 },
             )
             .await?
@@ -281,15 +281,18 @@ async fn serve_target(
     };
 
     #[cfg(feature = "amqp")]
-    if let Some(config) = &auth.amqp {
-        let amqp = super::amqp::Listener::bind(config, authentication)?;
+    let data_router = if auth.amqp_enabled() {
+        let (amqp, routes) = super::amqp::Listener::bind(&auth, authentication)?;
         let access = access.clone();
         let store = store.clone();
         let stop = shutdown.clone();
         tasks.spawn("AMQP listener", async move {
             amqp.serve(access, store, stop).await.map_err(Into::into)
         });
-    }
+        data_router.merge(routes)
+    } else {
+        data_router
+    };
     tasks.start_background_monitors(store.clone(), health);
     tasks.start_managed_services(
         statistics,
@@ -679,10 +682,13 @@ impl RuntimeTasks {
     fn serve_http(&mut self, name: &'static str, listener: TcpListener, router: axum::Router) {
         let stop = self.shutdown.clone();
         self.spawn(name, async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(stop.cancelled_owned())
-                .await
-                .map_err(Into::into)
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(stop.cancelled_owned())
+            .await
+            .map_err(Into::into)
         });
     }
 
