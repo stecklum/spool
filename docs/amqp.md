@@ -31,7 +31,7 @@ trusted_proxies = ["172.20.0.5"]
 ```
 
 1. Replace the example with the proxy's exact source IP as seen by SPOOL. Specify 1–32 distinct addresses. Keep the upstream private and isolate it from other clients. Avoid a shared NAT address that also represents untrusted callers. Only trust loopback on a host where all local processes are trusted.
-2. Terminate TLS at the proxy with a certificate trusted by workers. Accept only secure traffic for `/amqp`. Overwrite any client-supplied `X-Forwarded-Proto` with a single `https` value on this TLS route. Preserve the request path, host, `Origin` if present, and the WebSocket handshake headers. Forward the upgrade using HTTP/1.1 with `Connection: Upgrade` and `Upgrade: websocket`. Allow long-lived duplex connections.
+2. Terminate TLS at the proxy with a certificate trusted by workers. Accept only secure traffic for `/amqp`. Overwrite any client-supplied `X-Forwarded-Proto` with a single `https` value on this TLS route. Preserve the request path, query string, host, `Origin` if present, and the WebSocket handshake headers. Forward the upgrade using HTTP/1.1 with `Connection: Upgrade` and `Upgrade: websocket`. Allow long-lived duplex connections and relay WebSocket Close frames in both directions.
 3. Route HTTPS `/v1/` calls on the same host and port to the same SPOOL data listener. Preserve `Authorization` and `Spool-Amqp-Instance`. The .NET SDK uses these calls for broker identity, publish receipts and confirmed settlement.
 4. Configure the worker with `Transport = AmqpWebSockets` and `BaseAddress = wss://spool.example.org/amqp`. Supply credentials as usual. [Run the .NET example](dotnet-sdk.md#run-the-example)
 

@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use axum::extract::ws::close_code;
 use ntex_amqp::{
     AmqpServiceConfig, ConnectionRef,
     codec::protocol::SaslCode,
@@ -143,7 +144,7 @@ impl Listener {
             let metrics = self.limits.metrics.clone();
             connections.spawn_local(async move {
                 let Reservation { connection: _slot, handshake: handshake_slot, deadline } = slots;
-                let (io, bridge) = tokio::select! {
+                let (io, mut bridge) = tokio::select! {
                     _ = shutdown.cancelled() => return,
                     result = timeout_at(deadline, incoming.open(config)) => match result {
                         Ok(Ok(pair)) => pair,
@@ -194,32 +195,44 @@ impl Listener {
                         Err(_) => metrics.finish_handshake(&outcome_recorded, "failed", "timeout"),
                     }
                 };
-                let websocket = bridge.is_some();
-                let pump = websocket::pump(bridge);
-                tokio::pin!(pump);
-                let drain = tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => false,
-                    _ = lifetime => false,
-                    _ = &mut pump => {
-                        metrics.finish_handshake(&outcome_recorded, "failed", "websocket");
-                        false
+                let code = {
+                    let websocket = bridge.is_some();
+                    let pump = websocket::pump(bridge.as_mut());
+                    tokio::pin!(pump);
+                    let end = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => Some(close_code::AWAY),
+                        _ = lifetime => Some(close_code::AWAY),
+                        code = &mut pump => {
+                            metrics.finish_handshake(&outcome_recorded, "failed", "websocket");
+                            Some(code)
+                        }
+                        // Errors from the protocol library can contain frame contents.
+                        _ = service.call(((), io)) => {
+                            metrics.finish_handshake(&outcome_recorded, "failed", "protocol");
+                            None
+                        }
+                    };
+                    if let Some(connection) = connection.borrow_mut().take() {
+                        connection.force_close();
+                        metrics.connection_delta(-1);
+                    } else {
+                        io_ref.terminate();
                     }
-                    // Errors from the protocol library can contain frame contents.
-                    _ = service.call(((), io)) => {
-                        metrics.finish_handshake(&outcome_recorded, "failed", "protocol");
-                        websocket
+                    // Release an unfinished handshake's permit before waiting
+                    // for a WebSocket peer to acknowledge the close.
+                    drop(service);
+                    match end {
+                        Some(code) => code,
+                        // Forward the final SASL outcome or AMQP Close if ntex finished first.
+                        None if websocket => tokio::time::timeout(Duration::from_millis(250), pump)
+                            .await
+                            .unwrap_or(close_code::NORMAL),
+                        None => close_code::NORMAL,
                     }
                 };
-                if let Some(connection) = connection.borrow_mut().take() {
-                    connection.force_close();
-                    metrics.connection_delta(-1);
-                } else {
-                    io_ref.terminate();
-                }
-                if drain {
-                    // Forward the final SASL outcome or AMQP Close before dropping the socket.
-                    let _ = tokio::time::timeout(Duration::from_millis(250), pump).await;
+                if let Some(bridge) = bridge {
+                    bridge.close(code).await;
                 }
                 let mut link_tasks = std::mem::take(&mut *tasks.borrow_mut());
                 while link_tasks.join_next().await.is_some() {}

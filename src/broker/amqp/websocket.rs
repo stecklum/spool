@@ -11,10 +11,10 @@ use axum::{
     Router,
     body::Bytes,
     extract::{
-        ConnectInfo, State,
+        ConnectInfo, FromRequestParts, Request, State,
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code},
     },
-    http::{HeaderMap, StatusCode, Uri, Version, header},
+    http::{HeaderMap, HeaderValue, StatusCode, Version, header},
     response::Response,
     routing::get,
 };
@@ -71,22 +71,39 @@ fn trusted_request(proxies: &[IpAddr], peer: IpAddr, headers: &HeaderMap) -> boo
         && !headers.contains_key(header::ORIGIN)
 }
 
+// Axum 0.8 searches only the first Connection field for a substring. Check
+// the complete token list before handing the upgrade to the extractor.
+fn normalize_connection(headers: &mut HeaderMap) -> Result<(), StatusCode> {
+    let upgrade = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|&b| b == b','))
+        .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"));
+    if !upgrade {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    Ok(())
+}
+
 async fn upgrade(
     State(endpoint): State<Endpoint>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    uri: Uri,
-    version: Version,
-    headers: HeaderMap,
-    ws: WebSocketUpgrade,
+    request: Request,
 ) -> Result<Response, StatusCode> {
-    if !trusted_request(&endpoint.proxies, peer.ip(), &headers) {
+    let (mut parts, _) = request.into_parts();
+    if !trusted_request(&endpoint.proxies, peer.ip(), &parts.headers) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let ws = ws.protocols(["amqp"]);
-    let mut keys = headers.get_all(header::SEC_WEBSOCKET_KEY).iter();
+    normalize_connection(&mut parts.headers)?;
+    let ws = WebSocketUpgrade::from_request_parts(&mut parts, &())
+        .await
+        .map_err(|error| error.status())?
+        .protocols(["amqp"]);
+    let mut keys = parts.headers.get_all(header::SEC_WEBSOCKET_KEY).iter();
     if ws.selected_protocol().is_none()
-        || uri.query().is_some()
-        || version != Version::HTTP_11
+        || parts.uri.query().is_some()
+        || parts.version != Version::HTTP_11
         || !keys.next().is_some_and(|key| {
             key.len() == 24 && STANDARD.decode(key).is_ok_and(|bytes| bytes.len() == 16)
         })
@@ -115,7 +132,8 @@ async fn upgrade(
 }
 
 pub(super) struct Bridge {
-    socket: WebSocket,
+    input: SplitStream<WebSocket>,
+    output: SplitSink<WebSocket, Message>,
     stream: UnixStream,
 }
 
@@ -127,40 +145,57 @@ impl Bridge {
         engine.set_nonblocking(true)?;
         stream.set_nonblocking(true)?;
         let io = ntex_net::from_unix_stream(engine, config)?;
+        let (output, input) = socket.split();
         Ok((
             IoBoxed::from(io),
             Self {
-                socket,
+                input,
+                output,
                 stream: UnixStream::from_std(stream)?,
             },
         ))
     }
+
+    pub async fn close(mut self, code: u16) {
+        // Keep reading until the peer acknowledges our Close. No more bytes
+        // are forwarded to AMQP once the session has ended.
+        let _ = timeout(Duration::from_millis(250), async {
+            if code == close_code::NORMAL {
+                // Also flush the automatic reply if the peer initiated Close.
+                self.output.close().await?;
+            } else {
+                self.output
+                    .send(Message::Close(Some(CloseFrame {
+                        code,
+                        reason: "".into(),
+                    })))
+                    .await?;
+            }
+            while let Some(Ok(message)) = self.input.next().await {
+                if matches!(message, Message::Close(_)) {
+                    break;
+                }
+            }
+            Ok::<_, axum::Error>(())
+        })
+        .await;
+    }
 }
 
-pub(super) async fn pump(bridge: Option<Bridge>) {
-    let Some(Bridge { socket, mut stream }) = bridge else {
+pub(super) async fn pump(bridge: Option<&mut Bridge>) -> u16 {
+    let Some(Bridge {
+        input,
+        output,
+        stream,
+    }) = bridge
+    else {
         return std::future::pending().await;
     };
-    let (mut output, input) = socket.split();
     let (reader, writer) = stream.split();
-    let code = tokio::select! {
+    tokio::select! {
         result = from_websocket(input, writer) => result.err().unwrap_or(close_code::NORMAL),
-        result = to_websocket(&mut output, reader) => result,
-    };
-    let _ = timeout(Duration::from_millis(250), async {
-        if code == close_code::NORMAL {
-            // Also flush the automatic reply if the peer initiated Close.
-            output.close().await
-        } else {
-            output
-                .send(Message::Close(Some(CloseFrame {
-                    code,
-                    reason: "".into(),
-                })))
-                .await
-        }
-    })
-    .await;
+        result = to_websocket(output, reader) => result,
+    }
 }
 
 async fn binary(input: &mut SplitStream<WebSocket>) -> Result<Bytes, u16> {
@@ -199,12 +234,12 @@ async fn sasl_init(input: &mut SplitStream<WebSocket>) -> Result<Vec<u8>, u16> {
 }
 
 async fn from_websocket(
-    mut input: SplitStream<WebSocket>,
+    input: &mut SplitStream<WebSocket>,
     mut writer: tokio::net::unix::WriteHalf<'_>,
 ) -> Result<(), u16> {
     // The binding requires each protocol header in its own binary message.
     for header in [SASL_HEADER, AMQP_HEADER] {
-        if binary(&mut input).await?.as_ref() != header {
+        if binary(input).await?.as_ref() != header {
             return Err(close_code::PROTOCOL);
         }
         writer
@@ -212,7 +247,7 @@ async fn from_websocket(
             .await
             .map_err(|_| close_code::NORMAL)?;
         if header == SASL_HEADER {
-            let init = sasl_init(&mut input).await?;
+            let init = sasl_init(input).await?;
             writer
                 .write_all(&init)
                 .await
@@ -221,7 +256,7 @@ async fn from_websocket(
     }
     // Ordinary AMQP frames may be split or coalesced without re-framing.
     loop {
-        let bytes = binary(&mut input).await?;
+        let bytes = binary(input).await?;
         writer
             .write_all(&bytes)
             .await
@@ -250,6 +285,31 @@ async fn to_websocket(
         }
         if output.send(Message::Binary(frame.into())).await.is_err() {
             return close_code::NORMAL;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn connection_upgrade_must_be_a_whole_token_in_any_field_line() {
+    for (fields, valid) in [
+        (vec![], false),
+        (vec!["no-upgrade"], false),
+        (vec!["upgrader, keep-alive"], false),
+        (vec!["keep-alive, uPgRaDe"], true),
+        (vec!["keep-alive", " Upgrade\t"], true),
+    ] {
+        let mut headers = HeaderMap::new();
+        for field in &fields {
+            headers.append(header::CONNECTION, field.parse().unwrap());
+        }
+        assert_eq!(
+            normalize_connection(&mut headers).is_ok(),
+            valid,
+            "{fields:?}"
+        );
+        if valid {
+            assert_eq!(headers[header::CONNECTION], "Upgrade");
         }
     }
 }

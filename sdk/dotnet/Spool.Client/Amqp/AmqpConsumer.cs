@@ -58,13 +58,20 @@ internal sealed class AmqpConsumer(AmqpConnection connection, SpoolTransportSett
                     await AmqpConnection.CloseAsync(receiver?.Connection).ConfigureAwait(false);
                     receiver = null;
                     failures = Math.Min(5, failures + 1);
-                    logger.LogWarning("AMQP receive will reconnect after {FailureType}. Broker condition {Condition}.",
-                        error.GetType().Name, AmqpDiagnostics.Condition((error as AmqpException)?.Error?.Condition?.ToString()));
+                    if (error is AmqpWebSocketUpgradeException upgrade)
+                        logger.LogWarning("AMQP receive will reconnect. {UpgradeFailure}", upgrade.Message);
+                    else
+                        logger.LogWarning("AMQP receive will reconnect after {FailureType}. Broker condition {Condition}.",
+                            error.GetType().Name, AmqpDiagnostics.Condition((error as AmqpException)?.Error?.Condition?.ToString()));
                     await Task.Delay(RetryPolicy.Delay(failures), time, stopping).ConfigureAwait(false);
                 }
                 catch (Exception error) when (stopping.IsCancellationRequested && IsTransient(error))
                 {
                     break;
+                }
+                catch (AmqpWebSocketUpgradeException error)
+                {
+                    throw new SpoolProtocolException(error.Message, SpoolFailureOutcome.ReadFailed);
                 }
                 catch (AmqpException error)
                 {
@@ -112,6 +119,7 @@ internal sealed class AmqpConsumer(AmqpConnection connection, SpoolTransportSett
 
     private static bool IsTransient(Exception error) =>
         error is IOException or TimeoutException or SocketException or ObjectDisposedException
+            or AmqpWebSocketUpgradeException { IsTransient: true }
         || AmqpCapability.IsTemporary(error)
         || error is AmqpException amqp && AmqpTransferException.ErrorCondition(amqp) is
             "amqp:connection:forced" or "amqp:link:detach-forced" or "amqp:resource-limit-exceeded" or "amqp:internal-error";
