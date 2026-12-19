@@ -11,6 +11,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Spool.Client.Protocol;
+using AmqpFactory = Amqp.ConnectionFactory;
 using static Spool.Client.Tests.TestSupport;
 
 namespace Spool.Client.Tests;
@@ -63,6 +64,126 @@ public sealed partial class BrokerIntegrationTests
 
     [AmqpFact]
     [Trait("Category", "Integration")]
+    public async Task WebSocket_consumer_retries_busy_upgrades_and_reports_permanent_rejection()
+    {
+        await using var environment = await StartAmqpBrokerAsync(native: false, webSockets: true);
+        var (_, scratch, certificate, _, _, _) = environment;
+        var (producer, worker, _, factory) = await ConfigureAmqpBrokerAsync(scratch, environment.Control, certificate);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = deadline.Token;
+        var attempts = 0;
+        await using var proxy = CreateTlsServer(certificate);
+        proxy.Run(context =>
+        {
+            context.Response.StatusCode = Interlocked.Increment(ref attempts) == 1 ? 503 : 403;
+            return Task.CompletedTask;
+        });
+        await proxy.StartAsync(ct);
+        var endpoint = new UriBuilder(proxy.Urls.Single()) { Scheme = "wss", Path = "/amqp" }.Uri;
+        await using var app = WebSocketApplication(endpoint, factory, producer.Secret, worker.Secret);
+        var consumer = Assert.IsAssignableFrom<BackgroundService>(Assert.Single(app.GetServices<IHostedService>()));
+        await consumer.StartAsync(ct);
+        try
+        {
+            var error = await Assert.ThrowsAsync<SpoolProtocolException>(() => consumer.ExecuteTask!.WaitAsync(ct));
+            Assert.Equal(SpoolFailureOutcome.ReadFailed, error.Outcome);
+            Assert.Contains("HTTP 403", error.Message);
+            Assert.DoesNotContain(worker.Secret, error.Message);
+            Assert.Equal(2, Volatile.Read(ref attempts));
+        }
+        finally
+        {
+            await consumer.StopAsync(ct);
+        }
+    }
+
+    [AmqpFact]
+    [Trait("Category", "Integration")]
+    public async Task WebSocket_publisher_closes_before_sasl_if_the_server_changes_the_subprotocol_case()
+    {
+        await using var environment = await StartAmqpBrokerAsync(native: false, webSockets: true);
+        var (_, scratch, certificate, _, _, _) = environment;
+        var (producer, worker, _, factory) = await ConfigureAmqpBrokerAsync(scratch, environment.Control, certificate);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = deadline.Token;
+        var firstFrame = new TaskCompletionSource<WebSocketMessageType>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var proxy = CreateTlsServer(certificate);
+        proxy.UseWebSockets();
+        proxy.Run(async context =>
+        {
+            using var socket = await context.WebSockets.AcceptWebSocketAsync("AMQP");
+            var frame = await socket.ReceiveAsync(new ArraySegment<byte>(new byte[128]), ct);
+            firstFrame.SetResult(frame.MessageType);
+            await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, ct);
+        });
+        await proxy.StartAsync(ct);
+        var endpoint = new UriBuilder(proxy.Urls.Single()) { Scheme = "wss", Path = "/amqp" }.Uri;
+        await using var app = WebSocketApplication(endpoint, factory, producer.Secret, worker.Secret);
+        var error = await Assert.ThrowsAsync<SpoolProtocolException>(() => app.GetRequiredService<MessagePublisher>()
+            .PublishJsonAsync(PublishTarget.Queue("jobs"), "job.protocol", new TestJob(80), cancellationToken: ct));
+        Assert.Equal(SpoolFailureOutcome.NotSubmitted, error.Outcome);
+        Assert.Contains("HTTP 101", error.Message);
+        Assert.Equal(WebSocketMessageType.Close, await firstFrame.Task.WaitAsync(ct));
+    }
+
+    [AmqpFact]
+    [Trait("Category", "Integration")]
+    public async Task WebSocket_consumer_recovers_when_the_proxy_stops_forwarding_without_closing()
+    {
+        await using var environment = await StartAmqpBrokerAsync(native: false, webSockets: true);
+        var (broker, scratch, certificate, _, _, _) = environment;
+        var (producer, worker, _, factory) = await ConfigureAmqpBrokerAsync(scratch, environment.Control, certificate);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var ct = deadline.Token;
+        var stall = false;
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task FirstConnection(Stream source, Stream destination, CancellationToken stop)
+        {
+            var buffer = new byte[8192];
+            int count;
+            while ((count = await source.ReadAsync(buffer, stop)) > 0)
+            {
+                if (Volatile.Read(ref stall))
+                {
+                    blocked.TrySetResult();
+                    await release.Task.WaitAsync(stop);
+                    return;
+                }
+                await destination.WriteAsync(buffer.AsMemory(0, count), stop);
+            }
+        }
+
+        await using var proxy = CreateTlsProxy(broker, certificate, FirstConnection);
+        await proxy.StartAsync(ct);
+        var endpoint = new UriBuilder(proxy.Urls.Single()) { Scheme = "wss", Path = "/amqp" }.Uri;
+        await using var app = WebSocketApplication(endpoint, factory, producer.Secret, worker.Secret);
+        var consumer = Assert.Single(app.GetServices<IHostedService>());
+        var http = new MessagePublisher(new SpoolClient(broker.Address, "demo", new ApiKeyCredentialProvider(producer.Secret)));
+        var seen = app.GetRequiredService<Observations>();
+        var db = Path.Combine(scratch.Path, "broker.db");
+        await consumer.StartAsync(ct);
+        try
+        {
+            await http.PublishJsonAsync(PublishTarget.Queue("jobs"), "job.first", new TestJob(71), cancellationToken: ct);
+            var first = await ReadJobAsync(seen, 71, 1, ct);
+            await WaitForCompletionAsync(db, first.DeliveryId, ct);
+            Volatile.Write(ref stall, true);
+            var next = await http.PublishJsonAsync(PublishTarget.Queue("jobs"), "job.next", new TestJob(72), cancellationToken: ct);
+            await blocked.Task.WaitAsync(ct);
+            var recovered = await seen.Deliveries.Reader.ReadAsync(ct);
+            Assert.Equal(next.MessageId, recovered.MessageId);
+            await WaitForCompletionAsync(db, recovered.DeliveryId, ct);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await consumer.StopAsync(ct);
+        }
+    }
+
+    [AmqpFact]
+    [Trait("Category", "Integration")]
     public async Task WebSocket_only_broker_uses_the_same_publisher_consumer_and_confirmed_settlement()
     {
         await using var environment = await StartAmqpBrokerAsync(native: false, webSockets: true);
@@ -75,23 +196,15 @@ public sealed partial class BrokerIntegrationTests
         var endpoint = new UriBuilder(proxy.Urls.Single()) { Scheme = "wss", Path = "/amqp" }.Uri;
         var target = PublishTarget.Queue("jobs");
         var db = Path.Combine(scratch.Path, "broker.db");
-        ServiceProvider Application(string publisherKey, bool trustProxy = true) =>
-            BuildApplication("AmqpWebSockets", endpoint, null, trustProxy ? factory : null,
-                publisherKey, worker.Secret, onlyTarget: Queue,
-                configure: services => services.AddHttpClient(HttpResources.BrokerClient)
-                    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
-                    {
-                        SslOptions = { RemoteCertificateValidationCallback = factory.SSL.RemoteCertificateValidationCallback }
-                    }));
-        await using var untrusted = Application(producer.Secret, trustProxy: false);
+        await using var untrusted = WebSocketApplication(endpoint, null, producer.Secret, worker.Secret);
         var tls = await Assert.ThrowsAsync<SpoolProtocolException>(() => untrusted.GetRequiredService<MessagePublisher>()
             .PublishJsonAsync(target, "job.tls", new TestJob(80), cancellationToken: ct));
         Assert.Equal(SpoolFailureOutcome.NotSubmitted, tls.Outcome);
-        await using var denied = Application(ApiKey);
+        await using var denied = WebSocketApplication(endpoint, factory, ApiKey, worker.Secret);
         var sasl = await Assert.ThrowsAsync<SpoolForbiddenException>(() => denied.GetRequiredService<MessagePublisher>()
             .PublishJsonAsync(target, "job.auth", new TestJob(80), cancellationToken: ct));
         Assert.Equal(SpoolFailureOutcome.NotSubmitted, sasl.Outcome);
-        await using var app = Application(producer.Secret);
+        await using var app = WebSocketApplication(endpoint, factory, producer.Secret, worker.Secret);
         var publisher = app.GetRequiredService<MessagePublisher>();
         var options = new PublishOptions { DeduplicationKey = "wss-job", OrderingKey = "order:42" };
         // The payload must cross the 64 KiB AMQP frame boundary in both directions.
@@ -122,6 +235,34 @@ public sealed partial class BrokerIntegrationTests
         {
             await consumer.StopAsync(ct);
         }
+    }
+
+    [AmqpFact]
+    [Trait("Category", "Integration")]
+    public async Task WebSocket_proxy_preserves_origin_and_query_for_the_broker_to_reject()
+    {
+        await using var environment = await StartAmqpBrokerAsync(native: false, webSockets: true);
+        var (broker, scratch, certificate, _, _, _) = environment;
+        var (_, _, _, factory) = await ConfigureAmqpBrokerAsync(scratch, environment.Control, certificate);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using var proxy = CreateTlsProxy(broker, certificate);
+        await proxy.StartAsync(deadline.Token);
+        var endpoint = new UriBuilder(proxy.Urls.Single()) { Scheme = "wss", Path = "/amqp" };
+        async Task ExpectFailure(HttpStatusCode expected, string? origin = null)
+        {
+            using var socket = new ClientWebSocket();
+            socket.Options.RemoteCertificateValidationCallback = factory.SSL.RemoteCertificateValidationCallback;
+            socket.Options.AddSubProtocol("amqp");
+            socket.Options.CollectHttpResponseDetails = true;
+            if (origin is not null)
+                socket.Options.SetRequestHeader("Origin", origin);
+            await Assert.ThrowsAsync<WebSocketException>(() => socket.ConnectAsync(endpoint.Uri, deadline.Token));
+            Assert.Equal(expected, socket.HttpStatusCode);
+        }
+
+        await ExpectFailure(HttpStatusCode.Forbidden, "https://example.test");
+        endpoint.Query = "probe=1";
+        await ExpectFailure(HttpStatusCode.BadRequest);
     }
 
     [AmqpFact]
@@ -184,10 +325,16 @@ public sealed partial class BrokerIntegrationTests
             await peer.SendAsync("invalid"u8.ToArray(), WebSocketMessageType.Text, true, ct);
             var close = await peer.ReceiveAsync(bytes, ct);
             Assert.Equal(WebSocketCloseStatus.InvalidMessageType, close.CloseStatus);
+            // A pending Close reply must not keep the handshake pool full.
+            using var replacement = Upgrade();
+            await replacement.ConnectAsync(endpoint, ct);
+            await peer.CloseOutputAsync(WebSocketCloseStatus.InvalidMessageType, null, ct);
 
             var withoutSasl = sockets[1];
             await withoutSasl.SendAsync("AMQP\0\u0001\0\0"u8.ToArray(), WebSocketMessageType.Binary, true, ct);
             Assert.Equal(WebSocketCloseStatus.ProtocolError, (await withoutSasl.ReceiveAsync(bytes, ct)).CloseStatus);
+            await sockets[2].CloseAsync(WebSocketCloseStatus.NormalClosure, null, ct);
+            Assert.Equal(WebSocketCloseStatus.NormalClosure, sockets[2].CloseStatus);
         }
         finally
         {
@@ -196,8 +343,16 @@ public sealed partial class BrokerIntegrationTests
         }
     }
 
-    // One TLS origin for the HTTP control calls and the unmodified WebSocket byte stream.
-    private static WebApplication CreateTlsProxy(BrokerProcess broker, X509Certificate2 certificate)
+    private static ServiceProvider WebSocketApplication(Uri endpoint, AmqpFactory? factory,
+        string publisherKey, string workerKey) =>
+        BuildApplication("AmqpWebSockets", endpoint, null, factory, publisherKey, workerKey, onlyTarget: Queue,
+            configure: services => services.AddHttpClient(HttpResources.BrokerClient)
+                .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+                {
+                    SslOptions = { RemoteCertificateValidationCallback = factory?.SSL.RemoteCertificateValidationCallback }
+                }));
+
+    private static WebApplication CreateTlsServer(X509Certificate2 certificate)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -209,18 +364,29 @@ public sealed partial class BrokerIntegrationTests
             UseCookies = false,
             UseProxy = false
         }));
-        var proxy = builder.Build();
+        return builder.Build();
+    }
+
+    // One TLS origin for the HTTP control calls and the unmodified WebSocket byte stream.
+    private static WebApplication CreateTlsProxy(BrokerProcess broker, X509Certificate2 certificate,
+        Func<Stream, Stream, CancellationToken, Task>? firstConnection = null)
+    {
+        var proxy = CreateTlsServer(certificate);
         proxy.Run(async context =>
         {
             var ct = context.RequestAborted;
-            var target = new UriBuilder(broker.Address) { Path = context.Request.Path }.Uri;
+            var target = new UriBuilder(broker.Address)
+            {
+                Path = context.Request.Path,
+                Query = context.Request.QueryString.Value
+            }.Uri;
             using var request = new HttpRequestMessage(new HttpMethod(context.Request.Method), target);
             if (context.Request.Method == "POST")
             {
                 request.Content = new StreamContent(context.Request.Body);
                 request.Content.Headers.TryAddWithoutValidation("Content-Type", context.Request.ContentType);
             }
-            foreach (var header in new[] { "Authorization", "Spool-Amqp-Instance", "Connection", "Upgrade",
+            foreach (var header in new[] { "Authorization", "Spool-Amqp-Instance", "Connection", "Upgrade", "Origin",
                 "Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Protocol" })
                 if (context.Request.Headers.TryGetValue(header, out var value))
                     request.Headers.TryAddWithoutValidation(header, value.ToString());
@@ -240,8 +406,10 @@ public sealed partial class BrokerIntegrationTests
             await using var downstream = await context.Features.Get<IHttpUpgradeFeature>()!.UpgradeAsync();
             await using var upstream = await response.Content.ReadAsStreamAsync(ct);
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var send = downstream.CopyToAsync(upstream, stop.Token);
-            var receive = upstream.CopyToAsync(downstream, stop.Token);
+            var forward = Interlocked.Exchange(ref firstConnection, null)
+                ?? ((Stream source, Stream destination, CancellationToken token) => source.CopyToAsync(destination, token));
+            var send = forward(downstream, upstream, stop.Token);
+            var receive = forward(upstream, downstream, stop.Token);
             await Task.WhenAny(send, receive);
             await stop.CancelAsync();
             try { await Task.WhenAll(send, receive); }

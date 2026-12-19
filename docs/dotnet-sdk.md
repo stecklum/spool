@@ -41,7 +41,11 @@ Use HTTPS for deployed HTTP endpoints. HTTP is accepted for loopback IP addresse
 }
 ```
 
-WSS uses the exact path `/amqp` without credentials, query or fragment. The SDK derives the HTTPS data origin from the same host and port. It rejects a separate control address, plaintext `ws://`, redirects and upgrades without the `amqp` subprotocol. Configure the [TLS proxy](amqp.md#amqp-over-secure-websockets) to forward the upgrade and HTTPS data calls to the same broker.
+WSS uses the exact path `/amqp` without credentials, query or fragment. The SDK derives the HTTPS data origin from the same host and port. It rejects a separate control address, plaintext `ws://` and redirects. The server must return the exact lowercase `amqp` subprotocol before the SDK starts SASL. Configure the [TLS proxy](amqp.md#amqp-over-secure-websockets) to forward the upgrade and HTTPS data calls to the same broker.
+
+WSS connections use AMQP heartbeats with a 30-second idle timeout. An empty queue keeps its connection. If the proxy stops forwarding traffic, the consumer reconnects with backoff. Recovery can take longer than the idle timeout, especially when an earlier delivery still has an active lease.
+
+The consumer retries temporary upgrade failures such as HTTP 408, 429 and 5xx. A permanent rejection such as HTTP 403 or 404 stops the consumer with a `SpoolProtocolException` and outcome `ReadFailed`. Check the status in the exception, the proxy route and the broker's trusted proxy list. A failed upgrade leaves a publish at `NotSubmitted`.
 
 Both AMQP transports use the HTTP **data** listener for receipt reads and confirmed settlements with the same role credentials and resource permissions. Forward `Spool-Amqp-Instance` through any reverse proxy on that endpoint. The SDK verifies that both endpoints support the required capability and agree on the broker instance, namespace and application before the first transfer on a link.
 

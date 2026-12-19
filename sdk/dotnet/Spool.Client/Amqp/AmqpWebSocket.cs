@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Security;
 using System.Net.WebSockets;
 using System.Security.Authentication;
@@ -11,6 +12,7 @@ namespace Spool.Client.Amqp;
 internal sealed class AmqpWebSocket(ClientWebSocket socket, HttpMessageInvoker http) : IAsyncTransport
 {
     private const int MaxMessageBytes = (272 + 64) * 1024;
+    private const string Subprotocol = "amqp";
     private int _received;
     private int _closed;
 
@@ -18,7 +20,7 @@ internal sealed class AmqpWebSocket(ClientWebSocket socket, HttpMessageInvoker h
         RemoteCertificateValidationCallback? validate, CancellationToken token)
     {
         var client = new ClientWebSocket();
-        client.Options.AddSubProtocol("amqp");
+        client.Options.AddSubProtocol(Subprotocol);
         client.Options.CollectHttpResponseDetails = true;
         var invoker = new HttpMessageInvoker(new SocketsHttpHandler
         {
@@ -31,29 +33,35 @@ internal sealed class AmqpWebSocket(ClientWebSocket socket, HttpMessageInvoker h
         try
         {
             await client.ConnectAsync(endpoint, invoker, token).ConfigureAwait(false);
-            if (client.SubProtocol != "amqp")
-                throw new AmqpWebSocketUpgradeException("The WebSocket endpoint did not negotiate the amqp protocol.");
+            // ClientWebSocket.SubProtocol returns our requested spelling even
+            // when the response differs in case. Validate the wire value before SASL.
+            if (client.HttpStatusCode != HttpStatusCode.SwitchingProtocols
+                || client.HttpResponseHeaders is not { } headers
+                || !headers.TryGetValue("Sec-WebSocket-Protocol", out var selected)
+                || !selected.SequenceEqual([Subprotocol], StringComparer.Ordinal))
+                throw new AmqpWebSocketUpgradeException(client.HttpStatusCode);
 
             // The library's SASL exchange precedes its cancellation registration.
             using var cancel = token.Register(client.Abort);
             using var provider = new Provider(transport);
             var factory = new ConnectionFactory([provider]);
             factory.AMQP.MaxFrameSize = 64 * 1024;
+            // Negotiate AMQP heartbeats end to end. A proxy can keep the
+            // WebSocket open even after it stops forwarding broker traffic.
+            factory.AMQP.IdleTimeout = 30_000;
             return await factory.CreateAsync(address, token, observer).ConfigureAwait(false);
         }
         catch (Exception error)
         {
-            var status = (int)client.HttpStatusCode;
-            transport.Close();
+            var status = client.HttpStatusCode;
+            await transport.CloseAsync().ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             if (error is WebSocketException or HttpRequestException)
             {
                 if (error.GetBaseException() is AuthenticationException
                     || error.InnerException is HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError })
                     throw new AuthenticationException("The WebSocket TLS handshake failed.");
-                throw new AmqpWebSocketUpgradeException(status > 0
-                    ? $"The AMQP WebSocket upgrade failed with HTTP {status}."
-                    : "The AMQP WebSocket upgrade failed.");
+                throw new AmqpWebSocketUpgradeException(status);
             }
             throw;
         }
@@ -110,7 +118,10 @@ internal sealed class AmqpWebSocket(ClientWebSocket socket, HttpMessageInvoker h
                 var chunk = await socket.ReceiveAsync(buffer.AsMemory(offset, count), CancellationToken.None)
                     .ConfigureAwait(false);
                 if (chunk.MessageType == WebSocketMessageType.Close)
+                {
+                    await CloseAsync().ConfigureAwait(false);
                     return 0;
+                }
                 if (chunk.MessageType != WebSocketMessageType.Binary || chunk.Count > MaxMessageBytes - _received)
                     throw new IOException("Invalid AMQP WebSocket message.");
                 _received = chunk.EndOfMessage ? 0 : _received + chunk.Count;
@@ -125,13 +136,41 @@ internal sealed class AmqpWebSocket(ClientWebSocket socket, HttpMessageInvoker h
         }
     }
 
-    public void Close()
+    // AMQPNetLite calls this synchronous hook after the AMQP close exchange.
+    public void Close() => CloseAsync().GetAwaiter().GetResult();
+
+    private async Task CloseAsync()
     {
         if (Interlocked.Exchange(ref _closed, 1) != 0)
             return;
-        socket.Dispose();
-        http.Dispose();
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+            if (socket.State == WebSocketState.CloseReceived)
+                await socket.CloseOutputAsync(socket.CloseStatus ?? WebSocketCloseStatus.NormalClosure,
+                    null, timeout.Token).ConfigureAwait(false);
+            else if (socket.State == WebSocketState.Open)
+                await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is WebSocketException or OperationCanceledException
+            or IOException or ObjectDisposedException)
+        {
+            // A lost peer must not delay reconnect or mask the original failure.
+        }
+        finally
+        {
+            socket.Dispose();
+            http.Dispose();
+        }
     }
 }
 
-internal sealed class AmqpWebSocketUpgradeException(string message) : IOException(message);
+internal sealed class AmqpWebSocketUpgradeException(HttpStatusCode status) : Exception(status switch
+{
+    0 => "The AMQP WebSocket upgrade failed.",
+    HttpStatusCode.SwitchingProtocols => "The WebSocket endpoint did not negotiate the amqp protocol (HTTP 101).",
+    _ => $"The AMQP WebSocket upgrade failed with HTTP {(int)status}."
+})
+{
+    internal bool IsTransient { get; } = (int)status is 0 or 408 or 429 or >= 500 and <= 599;
+}
