@@ -1,6 +1,6 @@
-use super::Console;
 use super::session::{Identity, Role, Settings};
-use crate::broker::access::Access;
+use super::{Console, authorization::PrivilegedAuthentication};
+use crate::broker::access::{Access, AccessConfig};
 use crate::broker::configuration::{self, Configuration, Document};
 use crate::broker::health::Health;
 use crate::broker::now_ms;
@@ -21,6 +21,8 @@ use crate::{
     broker::{api, operations::Statistics, store::actor::start_message_store},
     test_support::TestServer,
 };
+
+mod privileged_auth;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -91,6 +93,7 @@ async fn administration_roles_inspection_redrive_and_revisions() {
         outbound: Vec::new(),
         idle: Duration::from_secs(30 * 60),
         absolute: Duration::from_secs(8 * 60 * 60),
+        privileged_auth: PrivilegedAuthentication::StepUp,
     };
     let token: ApiToken = TOKEN.parse().unwrap();
     let console = Console::new(
@@ -704,8 +707,6 @@ async fn administration_roles_inspection_redrive_and_revisions() {
 
 #[tokio::test]
 async fn administration_target_filters_namespaces_and_invalidates_sessions_on_policy_change() {
-    use crate::broker::access::AccessConfig;
-
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("broker.db");
     let (store, worker) = start_message_store(database.clone()).await.unwrap();
@@ -735,42 +736,7 @@ async fn administration_target_filters_namespaces_and_invalidates_sessions_on_po
         transaction.commit().unwrap();
     }
 
-    let auth_file = directory.path().join("auth.toml");
-    let secret_file = directory.path().join("oidc-secret");
-    std::fs::write(&secret_file, "local-test-secret").unwrap();
-    std::fs::write(
-        &auth_file,
-        format!(
-            r#"version = 1
-[data.api_keys]
-enabled = true
-max_ttl = "2160h"
-[management]
-bind_addr = "127.0.0.1:3001"
-origin = "https://console.example"
-[management.oidc]
-issuer = "https://issuer.example/"
-client_id = "console"
-client_secret_file = "{}"
-idle_timeout = "30m"
-absolute_timeout = "8h"
-privileged_max_auth_age = "5m"
-privileged_acr = "strong"
-[management.oauth2]
-issuer = "https://issuer.example/"
-jwks_url = "https://issuer.example/jwks"
-audience = "https://console.example"
-max_token_ttl = "5m"
-[control]
-socket = "{}/control.sock"
-allowed_uids = [20001]
-"#,
-            secret_file.display(),
-            directory.path().display(),
-        ),
-    )
-    .unwrap();
-    let auth = Arc::new(AccessConfig::load(&auth_file).unwrap());
+    let auth = federated_config(directory.path());
     let management = auth.management.as_ref().unwrap();
     let settings = Settings::for_target(&management.origin, &management.oidc).unwrap();
     let policy = Access::start(store.clone(), auth).await.unwrap();
@@ -1065,4 +1031,43 @@ namespace = "demo"
     drop(policy);
     drop(store);
     worker.join().await.unwrap();
+}
+
+fn federated_config(directory: &std::path::Path) -> Arc<AccessConfig> {
+    let auth_file = directory.join("auth.toml");
+    let secret_file = directory.join("oidc-secret");
+    std::fs::write(&secret_file, "local-test-secret").unwrap();
+    std::fs::write(
+        &auth_file,
+        format!(
+            r#"version = 1
+[data.api_keys]
+enabled = true
+max_ttl = "2160h"
+[management]
+bind_addr = "127.0.0.1:3001"
+origin = "https://console.example"
+[management.oidc]
+issuer = "https://issuer.example/"
+client_id = "console"
+client_secret_file = "{}"
+idle_timeout = "30m"
+absolute_timeout = "8h"
+privileged_max_auth_age = "5m"
+privileged_acr = "strong"
+[management.oauth2]
+issuer = "https://issuer.example/"
+jwks_url = "https://issuer.example/jwks"
+audience = "https://console.example"
+max_token_ttl = "5m"
+[control]
+socket = "{}/control.sock"
+allowed_uids = [20001]
+"#,
+            secret_file.display(),
+            directory.display(),
+        ),
+    )
+    .unwrap();
+    Arc::new(AccessConfig::load(&auth_file).unwrap())
 }

@@ -76,8 +76,7 @@ async fn issue_key(
     Json(input): Json<KeyIssue>,
 ) -> Result<Json<Value>, AdminError> {
     let (actor, access_guard) =
-        state.authorize_namespace(&headers, Role::Admin, Some(&input.namespace), true, true)?;
-    state.require_recent(&actor)?;
+        state.authorize_privileged_admin(&headers, Some(&input.namespace))?;
     let namespace = input
         .namespace
         .parse()
@@ -125,8 +124,7 @@ async fn revoke_key(
     Query(query): Query<KeyList>,
 ) -> Result<StatusCode, AdminError> {
     let (actor, access_guard) =
-        state.authorize_namespace(&headers, Role::Admin, Some(&query.namespace), true, true)?;
-    state.require_recent(&actor)?;
+        state.authorize_privileged_admin(&headers, Some(&query.namespace))?;
     let namespace = query
         .namespace
         .parse()

@@ -599,7 +599,7 @@ test('discover scheduled deliveries and distinguish retry, readiness and missing
   }
 })
 
-test('target console navigation and security controls follow the session scope', async ({ page, context }) => {
+for (const mode of ['step-up', 'session'] as const) test(`target console navigation and security controls follow the session scope (${mode})`, async ({ page, context }) => {
   const console = 'https://spool-ops.example.net'
   let brokerRole: 'admin' | null = null
   let freshSignIn = false
@@ -622,7 +622,7 @@ test('target console navigation and security controls follow the session scope',
     }
     if (pathname === api + '/configuration') {
       if (route.request().method() === 'PUT') {
-        if (!freshSignIn) return route.fulfill({ status: 403, json: {
+        if (mode === 'step-up' && !freshSignIn) return route.fulfill({ status: 403, json: {
           code: 'reauthentication_required', message: 'Sign in again before making this change.',
         } })
         appliedCsrf = route.request().headers()['x-csrf-token']
@@ -691,23 +691,29 @@ test('target console navigation and security controls follow the session scope',
   await page.getByRole('button', { name: 'Apply changes' }).click()
   const confirmation = page.getByRole('dialog')
   await confirmation.getByRole('button', { name: 'Apply revision' }).click()
-  await expect(confirmation.getByRole('alert')).toHaveText('Sign in again before making this change.')
-  const newTab = context.waitForEvent('page')
-  await confirmation.getByRole('link', { name: /Sign in again for security changes/ }).click()
-  const result = await newTab
-  await expect(result).toHaveURL(/session\/reauthenticate$/)
-  await result.goto(console + '/admin/?auth=renewed')
-  await expect(result.getByRole('heading', { name: 'Security confirmation complete' })).toBeVisible()
-  expect(freshSignIn).toBe(true)
-  await result.close()
-  await expect(page).toHaveURL(/#configuration$/)
-  await expect(page.getByLabel('Statistics monitoring')).toHaveValue(draft)
-  await expect(confirmation.getByRole('link')).toHaveCount(0)
-  await expect(confirmation.getByRole('alert')).toHaveCount(0)
-  expect(appliedCsrf).toBeUndefined()
-  await confirmation.getByRole('button', { name: 'Apply revision' }).click()
+  if (mode === 'step-up') {
+    await expect(confirmation.getByRole('alert')).toHaveText('Sign in again before making this change.')
+    const newTab = context.waitForEvent('page')
+    await confirmation.getByRole('link', { name: /Sign in again for security changes/ }).click()
+    const result = await newTab
+    await expect(result).toHaveURL(/session\/reauthenticate$/)
+    await result.goto(console + '/admin/?auth=renewed')
+    await expect(result.getByRole('heading', { name: 'Security confirmation complete' })).toBeVisible()
+    expect(freshSignIn).toBe(true)
+    await result.close()
+    await expect(page).toHaveURL(/#configuration$/)
+    await expect(page.getByLabel('Statistics monitoring')).toHaveValue(draft)
+    await expect(confirmation.getByRole('link')).toHaveCount(0)
+    await expect(confirmation.getByRole('alert')).toHaveCount(0)
+    expect(appliedCsrf).toBeUndefined()
+    await confirmation.getByRole('button', { name: 'Apply revision' }).click()
+  } else {
+    await expect(confirmation).toBeHidden()
+    expect(context.pages()).toHaveLength(1)
+    expect(freshSignIn).toBe(false)
+  }
   await expect(page.getByRole('status').filter({ hasText: 'Revision 2 is active.' })).toBeVisible()
-  expect(appliedCsrf).toBe('renewed-csrf')
+  expect(appliedCsrf).toBe(mode === 'step-up' ? 'renewed-csrf' : 'test-csrf')
 
   await page.getByRole('link', { name: 'Access', exact: true }).click()
   await expect(page.getByRole('cell', { name: 'demo' })).toBeVisible()

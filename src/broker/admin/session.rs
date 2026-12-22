@@ -23,7 +23,7 @@ use crate::{
     config::ApiToken,
 };
 
-use super::AdminError;
+use super::{AdminError, authorization::PrivilegedAuthentication};
 
 const IDLE: Duration = Duration::from_secs(30 * 60);
 const ABSOLUTE: Duration = Duration::from_secs(8 * 60 * 60);
@@ -404,6 +404,7 @@ pub(in crate::broker) struct Settings {
     pub(in crate::broker) outbound: Vec<String>,
     pub(super) idle: Duration,
     pub(super) absolute: Duration,
+    pub(super) privileged_auth: PrivilegedAuthentication,
 }
 
 impl Settings {
@@ -417,6 +418,7 @@ impl Settings {
             outbound,
             idle: IDLE,
             absolute: ABSOLUTE,
+            privileged_auth: PrivilegedAuthentication::from_env()?,
         })
     }
 
@@ -444,6 +446,7 @@ impl Settings {
             outbound,
             idle: config.idle_timeout,
             absolute: config.absolute_timeout,
+            privileged_auth: PrivilegedAuthentication::from_env()?,
         })
     }
 
@@ -515,6 +518,7 @@ impl Settings {
             outbound,
             idle: IDLE,
             absolute: ABSOLUTE,
+            privileged_auth: PrivilegedAuthentication::from_env()?,
         }))
     }
 }
