@@ -45,6 +45,6 @@ Choose how the proxy reaches the broker.
 
 For deployed clients, terminate HTTPS at the proxy or load balancer and retain the original path and `Authorization` header. Keep the upstream connection private. Configure each hop's timeout to cover a receive that waits up to 30 seconds. A 60-second response timeout accommodates the SDK and network overhead. Disable generic proxy retries for broker writes, since a connection failure can follow a successful commit.
 
-To carry AMQP on the same TLS origin, enable [AMQP over secure WebSockets](amqp.md#amqp-over-secure-websockets) in `SPOOL_AUTH_CONFIG`. The data listener accepts `GET /amqp` upgrades only from configured proxy IPs with a single `X-Forwarded-Proto: https` value. Keep the upstream private and have the proxy overwrite that header.
+To carry AMQP on the same TLS origin, enable [AMQP over secure WebSockets](amqp.md#amqp-over-secure-websockets) in `SPOOL_AUTH_CONFIG`. The data listener accepts `GET /amqp` upgrades only from configured proxy IPs with exactly one `X-Forwarded-Proto` value of `https` or `wss`. Keep the upstream private. The proxy must discard client-supplied values and derive the header from the incoming TLS connection.
 
 Probe `/livez` for the HTTP server and `/readyz` for load-balancer routing. Use a graceful stop budget, such as the container's example `--stop-timeout 60`, to allow the runtime to drain and flush. [Runtime and readiness](runtime.md) · [Backup, restore and upgrade](operations.md#backup-and-restore)
