@@ -2728,7 +2728,7 @@ dependencies = [
 
 [[package]]
 name = "spool"
-version = "1.0.1-rc.4"
+version = "1.0.1-rc.5"
 dependencies = [
  "argon2",
  "axum",
