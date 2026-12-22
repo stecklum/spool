@@ -45,7 +45,9 @@ WSS uses the exact path `/amqp` without credentials, query or fragment. The SDK 
 
 WSS connections use AMQP heartbeats with a 30-second idle timeout. An empty queue keeps its connection. If the proxy stops forwarding traffic, the consumer reconnects with backoff. Recovery can take longer than the idle timeout, especially when an earlier delivery still has an active lease.
 
-The consumer retries temporary upgrade failures such as HTTP 408, 429 and 5xx. A permanent rejection such as HTTP 403 or 404 stops the consumer with a `SpoolProtocolException` and outcome `ReadFailed`. Check the status in the exception, the proxy route and the broker's trusted proxy list. A failed upgrade leaves a publish at `NotSubmitted`.
+The consumer reconnects with backoff after temporary upgrade failures such as HTTP 408, 429 and 5xx. During proxy startup the WebSocket upgrade can also return HTTP 403 before SASL. The consumer retries this response up to six times with exponential backoff and jitter, about 12 seconds of delay for consecutive 403s. Other temporary failures do not reset this limit. A verified AMQP connection to the matching control endpoint restores the retry budget, even on an empty queue.
+
+A seventh 403 before successful verification stops the consumer with a `SpoolProtocolException` and outcome `ReadFailed`. HTTP 401 and 404 still fail immediately. Check the exception's `StatusCode`, the proxy route, its TLS forwarding header and the broker's trusted proxies. The retry allowance applies only to consumer upgrades. TLS validation and SASL authentication remain mandatory. A failed upgrade leaves a publish at `NotSubmitted`.
 
 Both AMQP transports use the HTTP **data** listener for receipt reads and confirmed settlements with the same role credentials and resource permissions. Forward `Spool-Amqp-Instance` through any reverse proxy on that endpoint. The SDK verifies that both endpoints support the required capability and agree on the broker instance, namespace and application before the first transfer on a link.
 

@@ -27,7 +27,7 @@ Build the matching `spoolctl` first for the ignored restore test. Run `cargo tes
 
 The [AMQP interoperability test](../sdk/dotnet/Spool.Client.Tests/AmqpIntegrationTests.cs) uses both SDKs, a raw AMQPNetLite client over TLS, and `sqlite3` to check a shared broker. Enable it by building with `cargo build --locked --features amqp` and setting `SPOOL_AMQP_INTEGRATION_BINARY` to the absolute path of that binary. Build `spoolctl` into the same directory.
 
-The [WebSocket tests](../sdk/dotnet/Spool.Client.Tests/WebSocketIntegrationTests.cs) use the same AMQP binary. A loopback TLS proxy forwards upgrades and HTTPS control requests to a real broker. The suite checks a WebSocket-only deployment, the shared handshake budget, upgrade rejection, and the closing handshake. One test stops forwarding traffic on an open connection and waits for the worker to reconnect and settle the next delivery. Allow up to 90 seconds for that test.
+The [WebSocket tests](../sdk/dotnet/Spool.Client.Tests/WebSocketIntegrationTests.cs) use the same AMQP binary. A loopback TLS proxy forwards upgrades and HTTPS control requests to a real broker. The suite checks a WebSocket-only deployment, the shared handshake budget, upgrade rejection and the closing handshake. It also exercises HTTP 403 during startup and reconnection, bounded retries across mixed failures, shutdown during backoff and confirmed deliveries before and after a dropped connection. One test stops forwarding traffic on an open connection and waits for the worker to reconnect and settle the next delivery. Allow up to 90 seconds for that test.
 
 ```sh
 cargo build --locked --features amqp

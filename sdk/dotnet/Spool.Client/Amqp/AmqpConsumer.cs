@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Text.Json;
@@ -13,6 +14,10 @@ namespace Spool.Client.Amqp;
 internal sealed class AmqpConsumer(AmqpConnection connection, SpoolTransportSettings settings,
     IAmqpControl control, DeliveryTarget target, ConsumerOptions options, TimeProvider time, ILogger logger)
 {
+    // A restarting proxy can reject an upgrade before SASL. Bound this separately
+    // so interleaved connection failures cannot mask a persistent proxy rejection.
+    private const int MaxForbiddenUpgradeRetries = 6;
+
     internal async Task RunAsync<T>(Func<MessageContext<T>, CancellationToken, Task> handler, CancellationToken stopping)
     {
         using var processing = new CancellationTokenSource();
@@ -20,6 +25,7 @@ internal sealed class AmqpConsumer(AmqpConnection connection, SpoolTransportSett
         LeaseCoordinator? coordinator = null;
         AmqpLink<ReceiverLink>? receiver = null;
         int failures = 0;
+        int forbiddenRetries = 0;
         try
         {
             while (!stopping.IsCancellationRequested)
@@ -32,6 +38,7 @@ internal sealed class AmqpConsumer(AmqpConnection connection, SpoolTransportSett
                         var instance = await AmqpCapability.VerifyAsync(receiver.Response, control,
                             stopping, reconnectOnTemporaryFailure: true).ConfigureAwait(false);
                         coordinator = new LeaseCoordinator(control.ForAmqpInstance(instance), options, time, logger);
+                        forbiddenRetries = 0;
                     }
 
                     stopping.ThrowIfCancellationRequested();
@@ -52,26 +59,29 @@ internal sealed class AmqpConsumer(AmqpConnection connection, SpoolTransportSett
                     await AmqpConnection.CloseAsync(receiver.Connection).ConfigureAwait(false);
                     receiver = null;
                 }
-                catch (Exception error) when (!stopping.IsCancellationRequested
-                    && IsTransient(error))
+                catch (Exception error) when (ShouldReconnect(error, forbiddenRetries))
                 {
+                    stopping.ThrowIfCancellationRequested();
                     await AmqpConnection.CloseAsync(receiver?.Connection).ConfigureAwait(false);
                     receiver = null;
                     failures = Math.Min(5, failures + 1);
-                    if (error is AmqpWebSocketUpgradeException upgrade)
+                    if (error is AmqpWebSocketUpgradeException { StatusCode: HttpStatusCode.Forbidden })
+                    {
+                        forbiddenRetries++;
+                        logger.LogWarning("AMQP WebSocket upgrade returned HTTP 403. Retrying {Retry}/{Limit}.",
+                            forbiddenRetries, MaxForbiddenUpgradeRetries);
+                    }
+                    else if (error is AmqpWebSocketUpgradeException upgrade)
                         logger.LogWarning("AMQP receive will reconnect. {UpgradeFailure}", upgrade.Message);
                     else
                         logger.LogWarning("AMQP receive will reconnect after {FailureType}. Broker condition {Condition}.",
                             error.GetType().Name, AmqpDiagnostics.Condition((error as AmqpException)?.Error?.Condition?.ToString()));
                     await Task.Delay(RetryPolicy.Delay(failures), time, stopping).ConfigureAwait(false);
                 }
-                catch (Exception error) when (stopping.IsCancellationRequested && IsTransient(error))
-                {
-                    break;
-                }
                 catch (AmqpWebSocketUpgradeException error)
                 {
-                    throw new SpoolProtocolException(error.Message, SpoolFailureOutcome.ReadFailed);
+                    stopping.ThrowIfCancellationRequested();
+                    throw new SpoolProtocolException(error.Message, SpoolFailureOutcome.ReadFailed, error.StatusCode);
                 }
                 catch (AmqpException error)
                 {
@@ -117,9 +127,11 @@ internal sealed class AmqpConsumer(AmqpConnection connection, SpoolTransportSett
         throw new AmqpException(receiver.Link.Error ?? new Error(ErrorCode.DetachForced));
     }
 
-    private static bool IsTransient(Exception error) =>
+    private static bool ShouldReconnect(Exception error, int forbiddenRetries) =>
         error is IOException or TimeoutException or SocketException or ObjectDisposedException
             or AmqpWebSocketUpgradeException { IsTransient: true }
+        || error is AmqpWebSocketUpgradeException { StatusCode: HttpStatusCode.Forbidden }
+            && forbiddenRetries < MaxForbiddenUpgradeRetries
         || AmqpCapability.IsTemporary(error)
         || error is AmqpException amqp && AmqpTransferException.ErrorCondition(amqp) is
             "amqp:connection:forced" or "amqp:link:detach-forced" or "amqp:resource-limit-exceeded" or "amqp:internal-error";
