@@ -64,8 +64,7 @@ async fn config_apply(
     headers: HeaderMap,
     Json(input): Json<RevisionInput>,
 ) -> Result<Json<configuration::Revision>, AdminError> {
-    let (actor, access_guard) = state.authorize(&headers, Role::Admin, true, true)?;
-    state.require_recent(&actor)?;
+    let (actor, access_guard) = state.authorize_privileged_admin(&headers, None)?;
     let audit = make_audit(&actor, "configuration.apply", input.revision.to_string());
     Ok(Json(
         state
@@ -95,8 +94,7 @@ async fn config_restore(
     Path(id): Path<i64>,
     Json(input): Json<RestoreInput>,
 ) -> Result<Json<configuration::Revision>, AdminError> {
-    let (actor, access_guard) = state.authorize(&headers, Role::Admin, true, true)?;
-    state.require_recent(&actor)?;
+    let (actor, access_guard) = state.authorize_privileged_admin(&headers, None)?;
     let document = state
         .shared
         .reader

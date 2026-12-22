@@ -192,7 +192,7 @@ The data origin rejects a management token. The management origin rejects a data
 
 ## Console confirmation
 
-Issuing or revoking a key and applying or restoring configuration require recent evidence in the signed ID token. SPOOL uses the original sign-in if it already meets the configured authentication class and includes an `auth_time` within `privileged_max_auth_age` (at most five minutes). Otherwise, the action pauses. Follow the link in its dialog and sign in with the same account. SPOOL requests `prompt=login`, `max_age=0` and the configured `acr_values`. Submit the change again in the original tab once the prompt disappears.
+By default (`SPOOL_ADMIN_PRIVILEGED_AUTH=step-up`), issuing or revoking a key and applying or restoring configuration require fresh authentication. In the federated profile, this is checked using evidence in the signed ID token. SPOOL uses the original sign-in if it already meets the configured authentication class and includes an `auth_time` within `privileged_max_auth_age` (at most five minutes). Otherwise, the action pauses. Follow the link in its dialog and sign in with the same account. SPOOL requests `prompt=login`, `max_age=0` and the configured `acr_values`. Submit the change again in the original tab once the prompt disappears.
 
 For Auth0 tenants requiring general MFA, set this value in the existing `[management.oidc]` section and configure an [Auth0 post-login Action](https://auth0.com/docs/secure/multi-factor-authentication/step-up-authentication/configure-step-up-authentication-for-web-apps) to challenge the console client for that value. Disable remembered-browser bypass for the challenge.
 
@@ -201,6 +201,12 @@ privileged_acr = "http://schemas.openid.net/pape/policies/2007/06/multi-factor"
 ```
 
 Only this value allows an `amr` array containing `mfa` as an alternative to an exact `acr` match. Keep a specific class such as WebAuthn if your policy requires it. The provider must then return that exact `acr`. If confirmation fails after a successful provider login, check the broker warning for claim presence and verify the provider policy and authentication time. Never share tokens or authorization codes.
+
+### Use the existing Admin session
+
+Set `SPOOL_ADMIN_PRIVILEGED_AUTH=session` in the broker's startup environment (for Docker Compose, under the broker service's `environment`), then restart the broker or recreate its container to apply the environment. Sign in normally once after restart. Key issuance, key revocation, configuration apply and configuration restore no longer prompt for another password or IdP login while the session is valid. The console's ordinary action confirmations still apply.
+
+This works for local and federated consoles. Exact Admin grants, request origin and CSRF checks, session expiration, policy changes, logout and audit records still apply. The private recovery listener and machine management API are unchanged. Keep MFA required for initial sign-in if you rely on it: session mode accepts the login assurance from your provider without asking for a stronger or more recent authentication at action time. An authenticated Admin session therefore carries these privileges for its lifetime. Keep `step-up` if each sensitive action needs stronger or more recent authentication. Unset the variable or set it to `step-up` and restart to restore the default. Unknown values fail startup for an enabled console.
 
 ## Local policy changes and recovery
 

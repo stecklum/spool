@@ -6,6 +6,31 @@ use crate::broker::store::AccessGuard;
 use axum::http::{HeaderMap, header};
 use subtle::ConstantTimeEq;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PrivilegedAuthentication {
+    #[default]
+    StepUp,
+    Session,
+}
+
+impl PrivilegedAuthentication {
+    pub(super) fn from_env() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        match std::env::var("SPOOL_ADMIN_PRIVILEGED_AUTH") {
+            Ok(value) => Self::parse(&value).map_err(Into::into),
+            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
+            Err(error) => Err(format!("SPOOL_ADMIN_PRIVILEGED_AUTH: {error}").into()),
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, &'static str> {
+        match value {
+            "step-up" => Ok(Self::StepUp),
+            "session" => Ok(Self::Session),
+            _ => Err("SPOOL_ADMIN_PRIVILEGED_AUTH must be step-up or session"),
+        }
+    }
+}
+
 pub(super) struct Grants {
     pub(super) broker: Option<Role>,
     pub(super) namespaces: Vec<(String, Role)>,
@@ -201,7 +226,20 @@ impl Console {
         Ok((identity, csrf, grants))
     }
 
-    pub(super) fn require_recent(&self, identity: &Identity) -> Result<(), AdminError> {
+    pub(super) fn authorize_privileged_admin(
+        &self,
+        headers: &HeaderMap,
+        namespace: Option<&str>,
+    ) -> Result<(Identity, Option<AccessGuard>), AdminError> {
+        let authorized = self.authorize_namespace(headers, Role::Admin, namespace, true, true)?;
+        if self.recovery || self.shared.settings.privileged_auth == PrivilegedAuthentication::StepUp
+        {
+            self.require_recent(&authorized.0)?;
+        }
+        Ok(authorized)
+    }
+
+    fn require_recent(&self, identity: &Identity) -> Result<(), AdminError> {
         if self.shared.local.is_some()
             && !identity
                 .authenticated_at
@@ -219,5 +257,29 @@ impl Console {
             return Err(AdminError::Reauthenticate);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn privileged_auth_policy_defaults_to_step_up_and_rejects_unknown_values() {
+        assert_eq!(
+            PrivilegedAuthentication::default(),
+            PrivilegedAuthentication::StepUp
+        );
+        assert_eq!(
+            PrivilegedAuthentication::parse("step-up"),
+            Ok(PrivilegedAuthentication::StepUp)
+        );
+        assert_eq!(
+            PrivilegedAuthentication::parse("session"),
+            Ok(PrivilegedAuthentication::Session)
+        );
+        for value in ["", "false", "0", "SESSION"] {
+            assert!(PrivilegedAuthentication::parse(value).is_err());
+        }
     }
 }
