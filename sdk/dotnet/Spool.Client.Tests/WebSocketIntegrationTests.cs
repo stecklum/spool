@@ -392,13 +392,13 @@ public sealed partial class BrokerIntegrationTests
         var endpoint = new UriBuilder(broker.Address) { Scheme = "ws", Path = "/amqp" }.Uri;
 
         // Simulate the trusted proxy on the isolated loopback hop. No credentials are sent.
-        static ClientWebSocket Upgrade(string protocol = "amqp", bool https = true)
+        static ClientWebSocket Upgrade(string protocol = "amqp", string? forwardedProto = "https")
         {
             var socket = new ClientWebSocket();
             socket.Options.CollectHttpResponseDetails = true;
             socket.Options.AddSubProtocol(protocol);
-            if (https)
-                socket.Options.SetRequestHeader("X-Forwarded-Proto", "https");
+            if (forwardedProto is not null)
+                socket.Options.SetRequestHeader("X-Forwarded-Proto", forwardedProto);
             return socket;
         }
 
@@ -411,7 +411,8 @@ public sealed partial class BrokerIntegrationTests
             }
         }
 
-        await ExpectFailure(Upgrade(https: false), HttpStatusCode.Forbidden);
+        await ExpectFailure(Upgrade(forwardedProto: null), HttpStatusCode.Forbidden);
+        await ExpectFailure(Upgrade(forwardedProto: "ws"), HttpStatusCode.Forbidden);
         await ExpectFailure(Upgrade("AMQP"), HttpStatusCode.BadRequest);
 
         using var native = new TcpClient();
@@ -420,7 +421,9 @@ public sealed partial class BrokerIntegrationTests
             peer?.GetCertHashString() == certificate.GetCertHashString()
             && (errors & SslPolicyErrors.RemoteCertificateNameMismatch) == 0);
         await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = "127.0.0.1" }, ct);
-        var sockets = Enumerable.Range(0, 7).Select(_ => Upgrade()).ToArray();
+        // Exercise the binary AMQP handshake below with a TLS WebSocket proxy's scheme.
+        var sockets = Enumerable.Range(0, 7)
+            .Select(i => Upgrade(forwardedProto: i == 0 ? "wss" : "https")).ToArray();
         try
         {
             foreach (var socket in sockets)

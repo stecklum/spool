@@ -66,7 +66,9 @@ pub(super) fn routes(
 fn trusted_request(proxies: &[IpAddr], peer: IpAddr, headers: &HeaderMap) -> bool {
     let mut proto = headers.get_all("x-forwarded-proto").iter();
     proxies.contains(&peer.to_canonical())
-        && proto.next().is_some_and(|value| value == "https")
+        && proto
+            .next()
+            .is_some_and(|value| value == "https" || value == "wss")
         && proto.next().is_none()
         && !headers.contains_key(header::ORIGIN)
 }
@@ -321,20 +323,34 @@ fn upgrades_require_a_trusted_peer_and_unambiguous_tls_signal() {
     let mut headers = HeaderMap::new();
     headers.insert("x-forwarded-for", "127.0.0.1".parse().unwrap());
     assert!(!trusted_request(&[peer], peer, &headers));
-    for proto in ["http", "https,http", "https, https"] {
+    for proto in [
+        "",
+        "http",
+        "ws",
+        "WSS",
+        "https,http",
+        "https, https",
+        "wss, https",
+        "wss,ws",
+    ] {
         headers.insert("x-forwarded-proto", proto.parse().unwrap());
-        assert!(!trusted_request(&[peer], peer, &headers));
+        assert!(!trusted_request(&[peer], peer, &headers), "{proto:?}");
     }
-    headers.insert("x-forwarded-proto", "https".parse().unwrap());
-    assert!(trusted_request(&[peer], peer, &headers));
-    assert!(!trusted_request(
-        &[peer],
-        IpAddr::from([192, 0, 2, 1]),
-        &headers
-    ));
-    headers.append("x-forwarded-proto", "https".parse().unwrap());
-    assert!(!trusted_request(&[peer], peer, &headers));
-    headers.insert("x-forwarded-proto", "https".parse().unwrap());
-    headers.insert(header::ORIGIN, "https://example.test".parse().unwrap());
-    assert!(!trusted_request(&[peer], peer, &headers));
+    for proto in ["https", "wss"] {
+        headers.insert("x-forwarded-proto", proto.parse().unwrap());
+        assert!(trusted_request(&[peer], peer, &headers), "{proto}");
+        assert!(!trusted_request(
+            &[peer],
+            IpAddr::from([192, 0, 2, 1]),
+            &headers
+        ));
+        for extra in ["https", "wss", "http"] {
+            let mut duplicate = headers.clone();
+            duplicate.append("x-forwarded-proto", extra.parse().unwrap());
+            assert!(!trusted_request(&[peer], peer, &duplicate));
+        }
+        headers.insert(header::ORIGIN, "https://example.test".parse().unwrap());
+        assert!(!trusted_request(&[peer], peer, &headers));
+        headers.remove(header::ORIGIN);
+    }
 }
