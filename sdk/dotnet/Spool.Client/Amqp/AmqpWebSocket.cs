@@ -172,5 +172,6 @@ internal sealed class AmqpWebSocketUpgradeException(HttpStatusCode status) : Exc
     _ => $"The AMQP WebSocket upgrade failed with HTTP {(int)status}."
 })
 {
+    internal HttpStatusCode? StatusCode { get; } = status == 0 ? null : status;
     internal bool IsTransient { get; } = (int)status is 0 or 408 or 429 or >= 500 and <= 599;
 }
